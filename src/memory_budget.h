@@ -17,6 +17,7 @@ class VulkanDevice;
 namespace h3
 {
 class Lora;
+struct AttentionKernels;
 enum class Component
 {
     Vision,
@@ -106,6 +107,7 @@ const char* component_name(Component component);
 uint32_t flash_attention_output_limit(const ncnn::VulkanDevice* device, bool bf16);
 AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool bf16);
 MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn::VulkanDevice* device,
-    const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate);
+    const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate,
+    const AttentionKernels* attention = nullptr);
 void print_memory_plan(const MemoryPlan& plan, bool estimate);
 }

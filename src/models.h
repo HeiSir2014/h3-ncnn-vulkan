@@ -17,6 +17,7 @@ class VulkanDevice;
 namespace h3
 {
 class ReferenceKVCache;
+struct AttentionKernels;
 class Lora;
 
 class H3ModelSet
@@ -31,6 +32,7 @@ public:
     }
     const ncnn::VulkanDevice* device() const;
     ReferenceKVCache* reference_cache() const { return cache_.get(); }
+    const AttentionKernels* attention() const { return attention_.get(); }
     ncnn::Net* prepare(std::string& error, Component component);
     void release();
     void set_lora(const Lora* lora) { lora_ = lora; }
@@ -44,6 +46,7 @@ private:
     MemoryPlan memory_plan_ {};
     Component loaded_ = Component::Vision;
     std::unique_ptr<ReferenceKVCache> cache_;
+    std::unique_ptr<AttentionKernels> attention_;
     std::unique_ptr<ncnn::Net> net_;
 };
 

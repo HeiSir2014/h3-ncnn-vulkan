@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "attention_tiles.h"
+#include "h3attention_shaders.h"
 #include "memory_budget.h"
 
 #include <command.h>
@@ -7,12 +8,105 @@
 #include <layer.h>
 #include <net.h>
 #include <paramdict.h>
+#include <pipeline.h>
 
 #include <algorithm>
+#include <climits>
+#include <cmath>
 #include <memory>
 
 namespace h3
 {
+AttentionKernels::AttentionKernels() = default;
+AttentionKernels::~AttentionKernels() = default;
+
+void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevice* device)
+{
+    const auto& info = device->info;
+    const auto& limits = info.physicalDeviceProperties().limits;
+    ncnn::Option opt;
+    opt.vulkan_device_index = info.device_index();
+    opt.use_vulkan_compute = true;
+    opt.use_fp16_storage = opt.use_fp16_packed = opt.use_fp16_arithmetic = false;
+    opt.use_bf16_storage = info.support_bf16_storage();
+    opt.use_bf16_packed = info.support_bf16_packed();
+    if (!opt.use_bf16_storage && !opt.use_bf16_packed)
+        return;
+
+    const auto compile = [&](const char* shader, int threads, int sg, int rows, std::initializer_list<int> values)
+    {
+        if (unsigned(threads) > limits.maxComputeWorkGroupInvocations || unsigned(threads) > limits.maxComputeWorkGroupSize[0]
+            || limits.maxPerStageDescriptorStorageBuffers < 4 || limits.maxDescriptorSetStorageBuffers < 4
+            || limits.maxPushConstantsSize < 4 * (13 + 6))
+            return false;
+
+        std::vector<ncnn::vk_specialization_type> specs(values.size());
+        size_t index = 0;
+        for (int value : values)
+            specs[index++].u32 = value;
+        std::vector<uint32_t> spirv;
+        if (ncnn::compile_spirv_module(shader, opt, spirv) || spirv.empty())
+            return false;
+        auto pipeline = std::make_unique<ncnn::Pipeline>(device);
+        if (sg)
+            pipeline->set_subgroup_size(sg);
+        pipeline->set_local_size_xyz(threads, 1, 1);
+        if (pipeline->create(spirv.data(), spirv.size() * sizeof(uint32_t), specs)
+            || pipeline->shader_info().binding_count != 4 || pipeline->shader_info().push_constant_count != 13)
+            return false;
+        kernels.contiguous = std::move(pipeline);
+        kernels.query_tile = rows;
+        kernels.threads = threads;
+        return true;
+    };
+
+    const uint32_t ops = info.support_subgroup_ops();
+    const uint32_t reductions = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+    const uint32_t cm_ops = reductions | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+    if (opt.use_bf16_storage && info.support_bf16_cooperative_matrix() && info.support_VK_KHR_cooperative_matrix()
+        && (ops & cm_ops) == cm_ops && info.vendor_id() != 0x5143)
+    {
+        int m = 0, n = 0, k = 0, sg = 0;
+        info.get_optimal_cooperative_matrix_mnk(1024, 1024, 1024, VK_COMPONENT_TYPE_BFLOAT16_KHR,
+            VK_COMPONENT_TYPE_FLOAT32_KHR, VK_SCOPE_SUBGROUP_KHR, m, n, k, sg);
+        if (m > 0 && n >= 8 && !(n % 8) && n == k && sg >= n && !(kDiTHeadWidth % n) && kDiTHeadWidth / n <= 8)
+        {
+            int sm = 2, wm = 2, pn = std::min(4, sg / n);
+            for (;;)
+            {
+                const int rows = m * sm * wm;
+                const size_t shared = 16ull * (rows + pn * n) * (k / 8) + 4ull * rows * ((pn + 1) * n + 3);
+                if (shared <= limits.maxComputeSharedMemorySize && unsigned(wm) <= info.max_compute_workgroup_subgroups()
+                    && compile(attention_cm_shader, sg * wm, sg, rows, { m, n, k, sg, sm, wm, kDiTHeadWidth / n, pn }))
+                    return;
+                if (pn > 1)
+                    pn /= 2;
+                else if (wm > 1)
+                    wm = 1;
+                else if (sm > 1)
+                    sm = 1;
+                else
+                    break;
+            }
+        }
+    }
+
+    const int sg = info.subgroup_size();
+    if (sg <= 0 || sg > 128 || (sg & (sg - 1)))
+        return;
+    const int threads = sg * 4;
+    const size_t shared = 16 * (4 + 32) * 5 + 4 * (4 * 33 + 3 * 4);
+    const bool fixed = info.min_subgroup_size() == unsigned(sg) && info.max_subgroup_size() == unsigned(sg);
+    const bool can_set = info.support_subgroup_size_control()
+        && (info.querySubgroupSizeControlProperties().requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
+    if ((fixed || can_set) && (ops & reductions) == reductions && shared <= limits.maxComputeSharedMemorySize
+        && info.max_compute_workgroup_subgroups() >= 4
+        && compile(attention_sg_shader, threads, sg, 4, {4, 32, 32, sg, 4, 4}))
+        return;
+    if (shared + threads * sizeof(float) <= limits.maxComputeSharedMemorySize)
+        compile(attention_shader, threads, 0, 4, {4, 32, 32, sg, 4, 4});
+}
+
 AttentionTile attention_tile(int queries, int keys, int heads, size_t scalar_bytes, bool flash, bool packed)
 {
     constexpr int max_rows = 1024;
@@ -55,11 +149,93 @@ ncnn::VkMat attention_view(const ncnn::VkMat& tensor, int head, int heads, int r
     return view;
 }
 
+// Rebase a head view at an aligned descriptor offset. The shader adds the
+// remaining prefix in 16-byte units. Strides still refer to the original tensor.
+bool attention_binding(const ncnn::VkMat& src, int head, int count, size_t alignment, uint64_t limit,
+    ncnn::VkMat& view, uint32_t& base)
+{
+    const size_t pack = src.elempack;
+    if (size_t(head) % pack || size_t(count) % pack || src.cstep > INT_MAX
+        || src.cstep < uint64_t(src.w) * src.h || (src.cstep * src.elemsize) % 16)
+        return false;
+    const uint64_t first = uint64_t(head / pack) * src.cstep * src.elemsize;
+    const uint64_t bytes = ((count / pack - 1) * uint64_t(src.cstep) + uint64_t(src.h) * src.w) * src.elemsize;
+    if (src.offset > src.data->capacity || first > src.data->capacity - src.offset
+        || bytes > src.data->capacity - src.offset - first)
+        return false;
+    const size_t offset = src.offset + size_t(first);
+    const size_t prefix = (src.data->offset + offset) % alignment;
+    if (offset < prefix || prefix % 16 || bytes + prefix > limit)
+        return false;
+    view = src;
+    view.offset = offset - prefix;
+    view.c = count / pack;
+    view.nstep = size_t(bytes + prefix) / src.elemsize;
+    base = uint32_t(prefix / 16);
+    return true;
+}
+
+int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* device,
+    const std::vector<ncnn::VkMat>& inputs, ncnn::VkMat& output, ncnn::VkCompute& cmd,
+    const ncnn::Option& opt, float scale)
+{
+    const auto& q = inputs[0];
+    const auto& k = inputs[1];
+    const auto& v = inputs[2];
+    output.create(kDiTHeadWidth, q.h, kDiTHeads, size_t(2), 1, opt.blob_vkallocator);
+    if (output.empty())
+        return -100;
+
+    const auto& limits = device->info.physicalDeviceProperties().limits;
+    const uint64_t groups = (uint64_t(q.h) + kernels.query_tile - 1) / kernels.query_tile;
+    if (groups * kernels.threads > INT_MAX)
+        return -1;
+
+    const ncnn::VkMat* planes[] = { &q, &k, &v, &output };
+    const int pack = std::max({ q.elempack, k.elempack, v.elempack });
+    std::vector<ncnn::VkMat> bindings(4);
+    std::vector<ncnn::vk_constant_type> constants(13);
+    constants[0].f = scale;
+    constants[1].i = q.h;
+    constants[2].i = k.h;
+    constants[8].u32 = (q.elempack == 4 ? 1u : 0u) | (k.elempack == 4 ? 2u : 0u) | (v.elempack == 4 ? 4u : 0u);
+    for (int head = 0; head < kDiTHeads;)
+    {
+        int count = kDiTHeads - head;
+        for (; count >= pack; count -= pack)
+        {
+            bool valid = true;
+            for (size_t i = 0; i < bindings.size(); i++)
+            {
+                if (!attention_binding(*planes[i], head, count, size_t(limits.minStorageBufferOffsetAlignment),
+                    limits.maxStorageBufferRange, bindings[i], constants[9 + i].u32))
+                {
+                    valid = false;
+                    break;
+                }
+                constants[4 + i].i = int(planes[i]->cstep);
+            }
+            if (valid)
+                break;
+        }
+        if (count < pack)
+            return -1;
+        constants[3].i = count;
+        ncnn::VkMat dispatcher;
+        dispatcher.w = int(groups * kernels.threads);
+        dispatcher.h = 1;
+        dispatcher.c = count;
+        cmd.record_pipeline(kernels.contiguous.get(), bindings, constants, dispatcher);
+        head += count;
+    }
+    return 0;
+}
+
 class AttentionTiles : public ncnn::Layer
 {
 public:
-    AttentionTiles()
-        : sdpa_(ncnn::create_layer_vulkan("SDPA"))
+    explicit AttentionTiles(AttentionKernels* kernels)
+        : kernels_(kernels), sdpa_(ncnn::create_layer_vulkan("SDPA"))
     {
         one_blob_only = false;
         support_vulkan = true;
@@ -69,6 +245,9 @@ public:
 
     int load_param(const ncnn::ParamDict& params) override
     {
+        scale_ = params.get(6, 0.f);
+        if (scale_ == 0.f)
+            scale_ = 1.f / std::sqrt(float(kDiTHeadWidth));
         return sdpa_ ? sdpa_->load_param(params) : -1;
     }
 
@@ -98,6 +277,14 @@ public:
                 return -1;
         if (k.h != v.h)
             return -1;
+        if (kernels_ && kernels_->contiguous && (opt.use_bf16_storage || opt.use_bf16_packed)
+            && std::all_of(in.begin(), in.end(), [](const ncnn::VkMat& x)
+            {
+                return x.w == kDiTHeadWidth && (x.elempack == 1 || x.elempack == 4)
+                    && x.c == kDiTHeads / x.elempack && x.elemsize == size_t(x.elempack * 2);
+            }))
+            return direct_attention(*kernels_, vkdev, in, out[0], cmd, opt, scale_);
+
         const int heads = q.c * q.elempack;
         const size_t scalar = q.elemsize / q.elempack;
         const bool packed = q.elempack != 1 || k.elempack != 1 || v.elempack != 1;
@@ -167,18 +354,20 @@ public:
     }
 
 private:
+    AttentionKernels* kernels_;
     std::unique_ptr<ncnn::Layer> sdpa_;
+    float scale_ = 0.f;
     bool flash_attention_ = false;
 };
 
-ncnn::Layer* create_attention_tiles(void*)
+ncnn::Layer* create_attention_tiles(void* kernels)
 {
-    return new AttentionTiles;
+    return new AttentionTiles(static_cast<AttentionKernels*>(kernels));
 }
 }
 
-bool register_attention_tiles(ncnn::Net& net)
+bool register_attention_tiles(ncnn::Net& net, AttentionKernels* kernels)
 {
-    return net.register_custom_layer("H3AttentionTiles", create_attention_tiles) == 0;
+    return net.register_custom_layer("H3AttentionTiles", create_attention_tiles, nullptr, kernels) == 0;
 }
 }

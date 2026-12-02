@@ -55,6 +55,7 @@ struct AllocationLayout
     bool bf16 = false;
     bool discrete = true;
     bool subgroup_reductions = false;
+    bool direct_attention = false;
     uint32_t flash_output_limit = 0;
     uint32_t cpu_threads = 1;
     uint32_t cpu_vector_width = 1;

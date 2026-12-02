@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "memory_budget.h"
+#include "attention_tiles.h"
 #include "runtime.h"
 #include "h3_config.h"
 #include "lora.h"
@@ -219,7 +220,8 @@ const char* component_name(Component component)
 }
 
 MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn::VulkanDevice* device,
-    const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate)
+    const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate,
+    const AttentionKernels* attention)
 {
     const auto available = query_memory(error, device);
     if (!error.empty())
@@ -232,9 +234,10 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
                                      : available.vram_available;
     const auto retained = retained_other_clips(workloads);
     std::array<std::vector<StageRequest>, kComponents> requests;
-    const std::array<AllocationLayout, 2> layouts = {
+    std::array<AllocationLayout, 2> layouts = {
         query_allocation_layout(device, false), query_allocation_layout(device, true)
     };
+    layouts[1].direct_attention = attention && attention->contiguous;
 
     for (size_t i = 0; i < workloads.size(); i++)
     {

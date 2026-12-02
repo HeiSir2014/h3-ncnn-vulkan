@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+namespace h3
+{
+namespace
+{
+const char attention_shader[] = R"h3glsl(@h3attention@)h3glsl";
+const char attention_sg_shader[] = R"h3glsl(@h3attention_sg@)h3glsl";
+const char attention_cm_shader[] = R"h3glsl(@h3attention_cm@)h3glsl";
+}
+}

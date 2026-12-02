@@ -1063,6 +1063,16 @@ private:
         const int queries = int(q.dimensions[1]), keys = int(k.dimensions[1]), heads = int(q.dimensions[2]);
         const bool flash = layout_.bf16 && layout_.flash_output_limit && q.dimensions[0] % 8 == 0
             && v.dimensions[0] % 8 == 0 && v.dimensions[0] <= layout_.flash_output_limit;
+        if (node.type == "H3AttentionTiles" && layout_.direct_attention
+            && std::all_of(input.begin(), input.end(), [](const MemoryShape& s)
+            {
+                return s.dimensions[0] == kDiTHeadWidth && s.dimensions[2] == kDiTHeads && s.batch == 1
+                    && s.scalar_bytes == 2 && (s.packing == 1 || s.packing == 4);
+            }) && k.dimensions[1] == v.dimensions[1])
+        {
+            result.push_back(allocate(error, out[0], node.name));
+            return;
+        }
         AttentionTile tile { queries, heads };
         if (node.type == "H3AttentionTiles" && q.dimensions[0] == kDiTHeadWidth && k.dimensions[0] == kDiTHeadWidth
             && v.dimensions[0] == kDiTHeadWidth && q.dimensions[2] == k.dimensions[2]

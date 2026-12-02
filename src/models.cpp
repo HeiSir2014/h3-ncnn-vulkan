@@ -3,6 +3,7 @@
 #include "runtime.h"
 #include "lora.h"
 #include "reference_kv.h"
+#include "attention_tiles.h"
 #include "transformer_graph.h"
 #include "transformer_tiles.h"
 #include "snake.h"
@@ -98,11 +99,15 @@ H3ModelSet::H3ModelSet(std::string& error, const std::string& directory, int gpu
     gpu_ = gpu;
     if (kv_cache_limit)
         cache_ = std::make_unique<ReferenceKVCache>(rough_mode, kv_cache_limit);
+    attention_ = std::make_unique<AttentionKernels>();
+    attention_->cache = cache_.get();
+    create_attention_kernels(*attention_, device());
 }
 
 H3ModelSet::~H3ModelSet()
 {
     release();
+    attention_.reset();
     cache_.reset();
     if (gpu_ >= 0)
         ncnn::destroy_gpu_instance();
@@ -185,7 +190,7 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
         auto graph = *core;
         if (transformer)
         {
-            if (!register_transformer_tiles(*net))
+            if (!register_transformer_tiles(*net, attention_.get()))
             {
                 error = "cannot register transformer tiles";
                 return nullptr;

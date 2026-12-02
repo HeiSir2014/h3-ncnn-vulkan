@@ -505,7 +505,7 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
         workloads.push_back(clip.workload);
     }
     auto plan = plan_memory(
-        error, config.model, device, workloads, config.ram_budget, config.vram_budget, config.estimate_memory);
+        error, config.model, device, workloads, config.ram_budget, config.vram_budget, config.estimate_memory, models.attention());
     if (!error.empty())
         return false;
     print_memory_plan(plan, config.estimate_memory);

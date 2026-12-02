@@ -125,9 +125,9 @@ ncnn::Layer* create_tiles(void* net)
 }
 }
 
-bool register_transformer_tiles(ncnn::Net& net)
+bool register_transformer_tiles(ncnn::Net& net, AttentionKernels* kernels)
 {
-    return register_h3ffn(net) && register_attention_tiles(net)
+    return register_h3ffn(net) && register_attention_tiles(net, kernels)
         && net.register_custom_layer("H3TransformerTiles", create_tiles, nullptr, &net) == 0;
 }
 }
