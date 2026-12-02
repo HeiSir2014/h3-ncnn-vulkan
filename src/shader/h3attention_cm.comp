@@ -1,5 +1,5 @@
-// Copyright 2026 Tencent
-// SPDX-License-Identifier: BSD-3-Clause
+// Cooperative attention adapted from ncnn sdpa_fa_cm.comp, Copyright 2026 Tencent.
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
 #version 450
 
@@ -200,7 +200,7 @@ uvec4 load_v(uint head, uint row, uint col)
 const uint Nd8 = N / 8;
 const uint Kd8 = K / 8;
 
-shared uvec4 tmp_q[UNROLL_WG_M * UNROLL_SG_M * M * Kd8];
+shared uvec4 tmp_q[UNROLL_WG_M * UNROLL_SG_M * M * 16];
 shared uvec4 tmp_k[UNROLL_P_N * N * Kd8];
 // shared uvec4 tmp_v[UNROLL_P_N * N * Kd8];
 #define tmp_v tmp_k
@@ -330,6 +330,29 @@ void main()
     }
 #endif
 
+    // Retain the complete query tile while streaming every key and value tile.
+    [[unroll]] for (uint k = 0; k < embed_dim_d16; k++)
+    {
+        const uint q_off = k * UNROLL_WG_M * UNROLL_SG_M * M * Kd8;
+        [[unroll]] for (uint idx = si; idx < UNROLL_SG_M * M * Kd8; idx += subgroup_size)
+        {
+            const uint zm = idx / (M * Kd8);
+            const uint rowcol = idx % (M * Kd8);
+            const uint row = rowcol / Kd8;
+            const uint col = rowcol % Kd8;
+
+            const uint gm = (mi + zm) * M + row;
+            const uint gk = k * Kd8 + col;
+
+            uvec4 v = uvec4(0);
+            if (gm < p.src_seqlen)
+                v = load_q(gz, gm, gk);
+
+            tmp_q[q_off + ((sgi * UNROLL_SG_M + zm) * M + row) * Kd8 + col] = v;
+        }
+    }
+    barrier();
+
     // loop on dst_seqlen
 
     uint j = 0;
@@ -349,24 +372,6 @@ void main()
         [[dont_unroll]] for (uint k = 0; k < embed_dim_d16; k++)
         {
             barrier();
-
-            // load Q
-            [[unroll]] for (uint idx = si; idx < UNROLL_SG_M * M * Kd8; idx += subgroup_size)
-            {
-                const uint zm = idx / (M * Kd8);
-                const uint rowcol = idx % (M * Kd8);
-                const uint row = rowcol / Kd8;
-                const uint col = rowcol % Kd8;
-
-                const uint gm = (mi + zm) * M + row;
-                const uint gk = k * Kd8 + col;
-
-                uvec4 v = uvec4(0);
-                if (gm < p.src_seqlen)
-                    v = load_q(gz, gm, gk);
-
-                tmp_q[((sgi * UNROLL_SG_M + zm) * M + row) * Kd8 + col] = v;
-            }
 
             // load K
             [[unroll]] for (uint idx = li; idx < UNROLL_P_N * N * Kd8; idx += local_size)
@@ -393,7 +398,7 @@ void main()
 
             [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
             {
-                coopMatLoad(qm[zm], tmp_q, (sgi * UNROLL_SG_M + zm) * M * Kd8, Kd8 * coopmat_16bit_stride_scale, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(qm[zm], tmp_q, k * UNROLL_WG_M * UNROLL_SG_M * M * Kd8 + (sgi * UNROLL_SG_M + zm) * M * Kd8, Kd8 * coopmat_16bit_stride_scale, gl_CooperativeMatrixLayoutRowMajor);
             }
 
             [[unroll]] for (uint zp = 0; zp < UNROLL_P_N; zp++)
@@ -708,24 +713,6 @@ void main()
         {
             barrier();
 
-            // load Q
-            [[unroll]] for (uint idx = si; idx < UNROLL_SG_M * M * Kd8; idx += subgroup_size)
-            {
-                const uint zm = idx / (M * Kd8);
-                const uint rowcol = idx % (M * Kd8);
-                const uint row = rowcol / Kd8;
-                const uint col = rowcol % Kd8;
-
-                const uint gm = (mi + zm) * M + row;
-                const uint gk = k * Kd8 + col;
-
-                uvec4 v = uvec4(0);
-                if (gm < p.src_seqlen)
-                    v = load_q(gz, gm, gk);
-
-                tmp_q[((sgi * UNROLL_SG_M + zm) * M + row) * Kd8 + col] = v;
-            }
-
             // load K
             [[unroll]] for (uint idx = li; idx < N * Kd8; idx += local_size)
             {
@@ -751,7 +738,7 @@ void main()
 
             [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
             {
-                coopMatLoad(qm, tmp_q, (sgi * UNROLL_SG_M + zm) * M * Kd8, Kd8 * coopmat_16bit_stride_scale, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(qm, tmp_q, k * UNROLL_WG_M * UNROLL_SG_M * M * Kd8 + (sgi * UNROLL_SG_M + zm) * M * Kd8, Kd8 * coopmat_16bit_stride_scale, gl_CooperativeMatrixLayoutRowMajor);
 
                 qkm[zm] = coopMatMulAdd(qm, km, qkm[zm]);
             }

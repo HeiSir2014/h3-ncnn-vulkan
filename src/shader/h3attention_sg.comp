@@ -1,11 +1,14 @@
-// Copyright 2026 Tencent
-// SPDX-License-Identifier: BSD-3-Clause
+// Flash attention adapted from ncnn sdpa_fa.comp, Copyright 2026 Tencent.
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
 #version 450
 
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#if ncnn_subgroup_shuffle
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 
 layout(constant_id = 0) const uint M = 4;
 layout(constant_id = 1) const uint N = 32;
@@ -176,6 +179,18 @@ shared float tmp_s[M * Np];
 shared float smem_row_max[M];
 shared float smem_row_sum[M];
 shared float smem_correction[M];
+
+float reduce_row_sum(float value)
+{
+#if ncnn_subgroup_shuffle
+    // Match the reduction order of the portable ncnn Flash attention shader.
+    [[unroll]] for (uint offset = subgroup_size / 2; offset > 0; offset >>= 1)
+        value += subgroupShuffleXor(value, offset);
+    return value;
+#else
+    return subgroupAdd(value);
+#endif
+}
 
 void main()
 {
@@ -367,7 +382,7 @@ void main()
                     tmp_s[row_id * Np + col] = weight;
                     tile_sum += weight;
                 }
-                tile_sum = subgroupAdd(tile_sum);
+                tile_sum = reduce_row_sum(tile_sum);
                 if (subgroupElect())
                 {
                     smem_correction[row_id] = correction;

@@ -1066,8 +1066,7 @@ private:
         if (node.type == "H3AttentionTiles" && layout_.direct_attention
             && std::all_of(input.begin(), input.end(), [](const MemoryShape& s)
             {
-                return s.dimensions[0] == kDiTHeadWidth && s.dimensions[2] == kDiTHeads && s.batch == 1
-                    && s.scalar_bytes == 2 && (s.packing == 1 || s.packing == 4);
+                return direct_attention_plane(s.dimensions[0], s.dimensions[2], s.batch, s.scalar_bytes, s.packing);
             }) && k.dimensions[1] == v.dimensions[1])
         {
             result.push_back(allocate(error, out[0], node.name));

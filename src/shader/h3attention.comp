@@ -1,5 +1,5 @@
-// Copyright 2026 Tencent
-// SPDX-License-Identifier: BSD-3-Clause
+// Flash attention adapted from ncnn sdpa_fa.comp, Copyright 2026 Tencent.
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
 #version 450
 

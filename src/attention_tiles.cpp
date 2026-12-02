@@ -45,7 +45,7 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
         size_t index = 0;
         for (int value : values)
             specs[index++].u32 = value;
-        for (int segmented = 0; segmented <= 1; segmented++)
+        for (int segmented = 0; segmented <= int(kernels.cache != nullptr); segmented++)
         {
             const uint32_t buffers = segmented ? 8 : 4;
             const uint32_t words = segmented ? 24 : 13;
@@ -54,7 +54,12 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
                 break;
             std::string source(shader);
             if (segmented)
-                source.insert(source.find("#version 450\n") + sizeof("#version 450\n") - 1, "#define H3_SEGMENTED 1\n");
+            {
+                const auto version = source.find("#version 450\n");
+                if (version == std::string::npos)
+                    break;
+                source.insert(version + sizeof("#version 450\n") - 1, "#define H3_SEGMENTED 1\n");
+            }
             std::vector<uint32_t> spirv;
             if (ncnn::compile_spirv_module(source.c_str(), opt, spirv) || spirv.empty())
                 break;
@@ -78,6 +83,7 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
     const uint32_t reductions = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
     const uint32_t cm_ops = reductions | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
     if (opt.use_bf16_storage && info.support_bf16_cooperative_matrix() && info.support_VK_KHR_cooperative_matrix()
+        && (info.querySubgroupProperties().supportedStages & VK_SHADER_STAGE_COMPUTE_BIT)
         && (ops & cm_ops) == cm_ops && info.vendor_id() != 0x5143)
     {
         int m = 0, n = 0, k = 0, sg = 0;
@@ -89,7 +95,9 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
             for (;;)
             {
                 const int rows = m * sm * wm;
-                const size_t shared = 16ull * (rows + pn * n) * (k / 8) + 4ull * rows * ((pn + 1) * n + 3);
+                // Keep all 128 features of Q in shared memory during the key scan.
+                const size_t shared = 2ull * rows * kDiTHeadWidth + 16ull * pn * n * (k / 8)
+                    + 4ull * rows * ((pn + 1) * n + 3);
                 if (shared <= limits.maxComputeSharedMemorySize && unsigned(wm) <= info.max_compute_workgroup_subgroups()
                     && compile(attention_cm_shader, sg * wm, sg, rows, { m, n, k, sg, sm, wm, kDiTHeadWidth / n, pn }))
                     return;
@@ -115,12 +123,18 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
     const bool fixed = info.min_subgroup_size() == unsigned(sg) && info.max_subgroup_size() == unsigned(sg);
     const bool can_set = info.support_subgroup_size_control()
         && (info.querySubgroupSizeControlProperties().requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
-    if ((fixed || can_set) && (ops & reductions) == reductions && sg_shared <= limits.maxComputeSharedMemorySize
+    if ((fixed || can_set) && (info.querySubgroupProperties().supportedStages & VK_SHADER_STAGE_COMPUTE_BIT)
+        && (ops & reductions) == reductions && sg_shared <= limits.maxComputeSharedMemorySize
         && info.max_compute_workgroup_subgroups() >= 4
         && compile(attention_sg_shader, threads, sg, 32, {32, 32, 32, sg, 4, 4}))
         return;
     if (portable_shared <= limits.maxComputeSharedMemorySize)
         compile(attention_shader, threads, 0, 4, {4, 32, 32, sg, 4, 4});
+}
+
+bool direct_attention_plane(uint64_t width, uint64_t heads, uint64_t batch, size_t scalar_bytes, unsigned pack)
+{
+    return width == kDiTHeadWidth && heads == kDiTHeads && batch == 1 && scalar_bytes == 2 && (pack == 1 || pack == 4);
 }
 
 AttentionTile attention_tile(int queries, int keys, int heads, size_t scalar_bytes, bool flash, bool packed)
@@ -167,15 +181,15 @@ ncnn::VkMat attention_view(const ncnn::VkMat& tensor, int head, int heads, int r
 
 // Rebase a head view at an aligned descriptor offset. The shader adds the
 // remaining prefix in 16-byte units. Strides still refer to the original tensor.
-bool attention_binding(const ncnn::VkMat& src, int head, int count, size_t alignment, uint64_t limit,
+bool attention_binding(const ncnn::VkMat& src, int head, int count, int row, int rows, size_t alignment, uint64_t limit,
     ncnn::VkMat& view, uint32_t& base)
 {
     const size_t pack = src.elempack;
     if (size_t(head) % pack || size_t(count) % pack || src.cstep > INT_MAX
         || src.cstep < uint64_t(src.w) * src.h || (src.cstep * src.elemsize) % 16)
         return false;
-    const uint64_t first = uint64_t(head / pack) * src.cstep * src.elemsize;
-    const uint64_t bytes = ((count / pack - 1) * uint64_t(src.cstep) + uint64_t(src.h) * src.w) * src.elemsize;
+    const uint64_t first = (uint64_t(head / pack) * src.cstep + uint64_t(row) * src.w) * src.elemsize;
+    const uint64_t bytes = ((count / pack - 1) * uint64_t(src.cstep) + uint64_t(rows) * src.w) * src.elemsize;
     if (src.offset > src.data->capacity || first > src.data->capacity - src.offset
         || bytes > src.data->capacity - src.offset - first)
         return false;
@@ -185,6 +199,7 @@ bool attention_binding(const ncnn::VkMat& src, int head, int count, size_t align
         return false;
     view = src;
     view.offset = offset - prefix;
+    view.h = rows;
     view.c = count / pack;
     view.nstep = size_t(bytes + prefix) / src.elemsize;
     base = uint32_t(prefix / 16);
@@ -202,9 +217,6 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
         return -100;
 
     const auto& limits = device->info.physicalDeviceProperties().limits;
-    const uint64_t groups = (uint64_t(q.h) + kernels.query_tile - 1) / kernels.query_tile;
-    if (groups * kernels.threads > INT_MAX)
-        return -1;
 
     const ncnn::VkMat* planes[] = { &q, &kv.active[0], &kv.active[1], &output,
         &kv.prefix[0], &kv.prefix[1], &kv.reference_audio[0], &kv.reference_audio[1] };
@@ -215,6 +227,7 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
     constants[0].f = scale;
     constants[1].i = q.h;
     constants[2].i = keys;
+    constants[8].u32 = 0;
     if (segmented)
     {
         constants[9].i = kv.rows.prefix;
@@ -231,35 +244,59 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
             constants[8].u32 |= 1u << (i < 3 ? i : i - 1);
         constants[i < 4 ? 4 + i : 8 + i].i = int(planes[i]->cstep);
     }
+    // Very long single dispatches can reset a display GPU. Keep all keys and
+    // prefer complete query planes, then split query rows if one packed plane
+    // exceeds the work of an approximately 8K-by-8K, 56-head forward.
+    constexpr uint64_t max_pairs = uint64_t(1) << 32;
+    const uint64_t pairs = uint64_t(q.h) * keys;
+    const int head_limit = std::max(pack, int(std::min<uint64_t>(kDiTHeads, max_pairs / pairs)) / pack * pack);
     for (int head = 0; head < kDiTHeads;)
     {
-        int count = kDiTHeads - head;
-        for (; count >= pack; count -= pack)
+        int count = std::min(head_limit, kDiTHeads - head);
+        const uint64_t group_rows = std::min<uint64_t>(max_pairs / (uint64_t(count) * keys),
+            uint64_t(INT_MAX / kernels.threads) * kernels.query_tile);
+        int row_limit = int(std::min<uint64_t>(q.h, std::max<uint64_t>(1, group_rows)));
+        if (row_limit < q.h && row_limit >= kernels.query_tile)
+            row_limit = row_limit / kernels.query_tile * kernels.query_tile;
+        for (int row = 0; row < q.h;)
         {
-            bool valid = true;
-            for (size_t i = 0; i < bindings.size(); i++)
+            const int rows = std::min(q.h - row, row_limit);
+            for (; count >= pack; count -= pack)
             {
-                // ncnn supplies its dummy storage buffer for an empty reference audio segment.
-                if (planes[i]->empty())
-                    continue;
-                if (!attention_binding(*planes[i], head, count, size_t(limits.minStorageBufferOffsetAlignment),
-                    limits.maxStorageBufferRange, bindings[i], constants[base_index + i].u32))
+                bool valid = true;
+                for (size_t i = 0; i < bindings.size(); i++)
                 {
-                    valid = false;
-                    break;
+                    // ncnn binds its dummy buffer when the reference audio is empty.
+                    if (planes[i]->empty())
+                        continue;
+                    const bool query_plane = i == 0 || i == 3;
+                    if (!attention_binding(*planes[i], head, count, query_plane ? row : 0,
+                        query_plane ? rows : planes[i]->h, size_t(limits.minStorageBufferOffsetAlignment),
+                        limits.maxStorageBufferRange, bindings[i], constants[base_index + i].u32))
+                    {
+                        valid = false;
+                        break;
+                    }
                 }
+                if (valid)
+                    break;
+                // A later query slice must use the same heads as its first slice.
+                if (row)
+                    return -1;
             }
-            if (valid)
-                break;
+            if (count < pack)
+                return -1;
+            constants[1].i = rows;
+            constants[3].i = count;
+            ncnn::VkMat dispatcher;
+            dispatcher.w = int((uint64_t(rows) + kernels.query_tile - 1) / kernels.query_tile * kernels.threads);
+            dispatcher.h = 1;
+            dispatcher.c = count;
+            cmd.record_pipeline(segmented ? kernels.segmented.get() : kernels.contiguous.get(), bindings, constants, dispatcher);
+            row += rows;
+            if ((row < q.h || head + count < kDiTHeads) && (cmd.submit_and_wait() || cmd.reset()))
+                return -1;
         }
-        if (count < pack)
-            return -1;
-        constants[3].i = count;
-        ncnn::VkMat dispatcher;
-        dispatcher.w = int(groups * kernels.threads);
-        dispatcher.h = 1;
-        dispatcher.c = count;
-        cmd.record_pipeline(segmented ? kernels.segmented.get() : kernels.contiguous.get(), bindings, constants, dispatcher);
         head += count;
     }
     return 0;
@@ -332,8 +369,7 @@ public:
         if (kernels_ && kernels_->contiguous && (opt.use_bf16_storage || opt.use_bf16_packed)
             && std::all_of(in.begin(), in.end(), [](const ncnn::VkMat& x)
             {
-                return x.w == kDiTHeadWidth && (x.elempack == 1 || x.elempack == 4)
-                    && x.c == kDiTHeads / x.elempack && x.elemsize == size_t(x.elempack * 2);
+                return direct_attention_plane(x.w, uint64_t(x.c) * x.elempack, x.n, x.elemsize / x.elempack, x.elempack);
             }))
         {
             ReferenceKVInputs kv;

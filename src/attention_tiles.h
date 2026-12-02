@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 
 namespace ncnn
@@ -35,6 +36,7 @@ struct AttentionKernels
 };
 
 void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevice* device);
+bool direct_attention_plane(uint64_t width, uint64_t heads, uint64_t batch, size_t scalar_bytes, unsigned pack);
 AttentionTile attention_tile(int queries, int keys, int heads, size_t scalar_bytes, bool flash, bool packed);
 bool register_attention_tiles(ncnn::Net& net, AttentionKernels* kernels = nullptr);
 }

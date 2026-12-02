@@ -100,14 +100,15 @@ void segment_reference_kv(std::vector<MemoryNode>& nodes)
         if (cache.type != "H3ReferenceKV" || !tiled_attention(attention) || cache.inputs.size() != 2
             || cache.outputs.size() != 2 || attention.inputs[1] != cache.outputs[0] || attention.inputs[2] != cache.outputs[1])
             continue;
-        if (uses[cache.inputs[0]] != 1 || uses[cache.inputs[1]] != 1 || uses[cache.outputs[0]] != 1
+        const auto slot = cache.parameters.find(0);
+        if (slot == cache.parameters.end() || uses[cache.inputs[0]] != 1 || uses[cache.inputs[1]] != 1 || uses[cache.outputs[0]] != 1
             || uses[cache.outputs[1]] != 1)
             continue;
 
         attention.type = "H3AttentionTiles";
         attention.inputs[1] = cache.inputs[0];
         attention.inputs[2] = cache.inputs[1];
-        attention.parameters[19] = cache.parameters.at(0);
+        attention.parameters[19] = slot->second;
         cache.type.clear();
     }
     nodes.erase(std::remove_if(nodes.begin(), nodes.end(), [](const MemoryNode& node) { return node.type.empty(); }), nodes.end());
