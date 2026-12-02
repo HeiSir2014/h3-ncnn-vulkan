@@ -96,39 +96,18 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
 
     const uint32_t ops = info.support_subgroup_ops();
     const uint32_t reductions = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
-    const uint32_t cm_ops = reductions | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
-    if (opt.use_bf16_storage && info.support_bf16_cooperative_matrix() && info.support_VK_KHR_cooperative_matrix()
-        && (info.querySubgroupProperties().supportedStages & VK_SHADER_STAGE_COMPUTE_BIT)
-        && (ops & cm_ops) == cm_ops && info.vendor_id() != 0x5143)
+    if (opt.use_bf16_storage && info.support_VK_KHR_cooperative_matrix()
+        && (info.querySubgroupProperties().supportedStages & VK_SHADER_STAGE_COMPUTE_BIT))
     {
-        int m = 0, n = 0, k = 0, sg = 0;
-        info.get_optimal_cooperative_matrix_mnk(1024, 1024, 1024, VK_COMPONENT_TYPE_BFLOAT16_KHR,
-            VK_COMPONENT_TYPE_FLOAT32_KHR, VK_SCOPE_SUBGROUP_KHR, m, n, k, sg);
-        if (m > 0 && n >= 8 && !(n % 8) && n == k && sg >= n && !(kDiTHeadWidth % n) && kDiTHeadWidth / n <= 8)
+        const auto native = flash_attention_tile(device, true);
+        const int m = native.m, n = native.n, k = native.k, sg = native.subgroup, pn = native.key_tiles;
+        if (pn && !(kDiTHeadWidth % n) && kDiTHeadWidth / n <= 8)
         {
             const auto fits = [&](size_t shared, int wm)
             {
                 return shared <= limits.maxComputeSharedMemorySize && unsigned(wm) <= info.max_compute_workgroup_subgroups()
                     && unsigned(sg * wm) <= limits.maxComputeWorkGroupInvocations && unsigned(sg * wm) <= limits.maxComputeWorkGroupSize[0];
             };
-            // Use the native Flash key grouping. It determines where probabilities round to BF16.
-            int sm = 2, wm = 2, pn = std::min(4, sg / n);
-            for (;;)
-            {
-                const int rows = m * sm * wm;
-                const size_t shared = 16ull * (rows + pn * n) * (k / 8) + 4ull * rows * ((pn + 1) * n + 3);
-                if (fits(shared, wm))
-                    break;
-                if (pn > 1)
-                    pn /= 2;
-                else if (wm > 1)
-                    wm = 1;
-                else if (sm > 1)
-                    sm = 1;
-                else
-                    break;
-            }
-
             bool conversions = false, reductions = false;
             const auto fragment_features = [&](const auto& f)
             {
@@ -153,6 +132,7 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
                     && compile(attention_cm_pack1_shader, sg * groups, sg, rows, { m, n, k, sg, 1, groups, kDiTHeadWidth / n, pn }, true))
                     break;
             }
+            int sm = native.subgroup_m, wm = native.workgroup_m;
             for (;;)
             {
                 const int rows = m * sm * wm;
@@ -297,6 +277,7 @@ bool attention_binding(const AttentionPlane& src, int head, int count, int row, 
     return true;
 }
 
+// Bound work per submission for display drivers in addition to Vulkan grid and descriptor limits.
 constexpr uint64_t attention_max_pairs = uint64_t(1) << 32;
 
 int attention_window(const std::vector<AttentionPlane>& planes, int keys, const AttentionDispatchLimits& limits,
@@ -604,7 +585,7 @@ public:
         }
         sdpa_->vkdev = vkdev;
         const bool bf16 = opt.use_bf16_storage || opt.use_bf16_packed;
-        flash_attention_ = flash_attention_output_limit(vkdev, bf16) >= kDiTHeadWidth;
+        flash_attention_ = flash_attention_tile(vkdev, bf16).output_limit >= kDiTHeadWidth;
         return sdpa_->create_pipeline(opt);
     }
 

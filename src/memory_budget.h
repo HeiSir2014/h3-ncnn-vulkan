@@ -106,7 +106,13 @@ const char* model_path(Component component);
 bool model_bf16(Component component);
 bool model_subgroup_ops(Component component, const ncnn::VulkanDevice* device);
 const char* component_name(Component component);
-uint32_t flash_attention_output_limit(const ncnn::VulkanDevice* device, bool bf16);
+struct FlashAttentionTile
+{
+    int m = 0, n = 0, k = 0, subgroup = 0;
+    int subgroup_m = 2, workgroup_m = 2, key_tiles = 0;
+    uint32_t output_limit = 0;
+};
+FlashAttentionTile flash_attention_tile(const ncnn::VulkanDevice* device, bool bf16);
 AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool bf16);
 MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn::VulkanDevice* device,
     const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate,
