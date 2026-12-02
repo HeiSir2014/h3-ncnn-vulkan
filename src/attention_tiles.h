@@ -34,7 +34,8 @@ struct AttentionKernels
     std::unique_ptr<ncnn::Pipeline> unpacked;
     std::unique_ptr<ncnn::Pipeline> unpacked_segmented;
     bool prefer_unpacked = false;
-    bool use_unpacked = false;
+    int unpack_heads = 0;
+    int unpacked_tile = 0, unpacked_threads = 0;
     int query_tile = 0;
     int threads = 0;
     ReferenceKVCache* cache = nullptr;
@@ -52,11 +53,11 @@ struct AttentionDispatchLimits
     uint64_t alignment = 0, range = 0;
     uint32_t max_x = 0, max_z = 0;
     int tile = 0, threads = 0;
-    bool unpack = false;
+    int unpack_heads = 0;
 };
 
 // Order: Q, active K/V, output, optionally prefix K/V and reference audio K/V.
-AttentionDispatchLimits attention_dispatch_limits(const AttentionKernels& kernels, const ncnn::VulkanDevice* device);
+AttentionDispatchLimits attention_dispatch_limits(const AttentionKernels& kernels, const ncnn::VulkanDevice* device, int unpack_heads = 0);
 bool attention_head_groups(const std::vector<AttentionPlane>& planes, int keys, const AttentionDispatchLimits& limits,
     std::vector<int>& head_counts);
 

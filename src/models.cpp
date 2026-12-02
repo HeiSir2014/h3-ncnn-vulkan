@@ -115,7 +115,7 @@ H3ModelSet::~H3ModelSet()
 
 void H3ModelSet::set_memory_plan(MemoryPlan plan)
 {
-    attention_->use_unpacked = plan.unpack_attention;
+    attention_->unpack_heads = plan.attention_unpack_heads;
     memory_plan_ = std::move(plan);
 }
 

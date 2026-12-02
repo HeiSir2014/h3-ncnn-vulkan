@@ -1094,7 +1094,7 @@ private:
                     }
                     valid_keys = int(full);
                     const uint64_t prefix = full - request_.kv_active_video - request_.kv_active_audio - request_.kv_cached_audio;
-                    const unsigned cache_pack = layout_.direct_attention.unpack ? 1 : 4;
+                    const unsigned cache_pack = layout_.direct_attention.unpack_heads ? 1 : 4;
                     for (uint64_t rows : { prefix, request_.kv_cached_audio })
                         planes.insert(planes.end(), 2, plane(rows, cache_pack));
                 }
@@ -1106,14 +1106,14 @@ private:
             auto limits = layout_.direct_attention;
             if (!attention_head_groups(planes, valid_keys, limits, groups))
             {
-                limits.unpack = false;
+                limits = layout_.compact_attention;
                 if (!attention_head_groups(planes, valid_keys, limits, groups))
                 {
                     error = node.name + " has no legal attention head and query group for this device";
                     return;
                 }
             }
-            if (layout_.direct_attention.unpack && node.integer(error, 19, -1) >= 0 && !request_.kv_full_rows)
+            if (layout_.direct_attention.unpack_heads && node.integer(error, 19, -1) >= 0 && !request_.kv_full_rows)
             {
                 // The cache owns the final pack1 planes. The refresh Crop writes
                 // a temporary pack4 plane before converting it into the cache.
@@ -1128,7 +1128,7 @@ private:
                         }
             }
             result.push_back(allocate(error, out[0], node.name, false));
-            if (limits.unpack)
+            if (limits.unpack_heads)
                 for (int count : groups)
                 {
                     std::vector<Value> copies;
