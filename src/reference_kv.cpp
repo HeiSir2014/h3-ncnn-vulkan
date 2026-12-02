@@ -6,6 +6,7 @@
 #include <net.h>
 #include <paramdict.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <limits>
 
@@ -94,6 +95,21 @@ bool slice_rows(ncnn::Layer& crop, const ncnn::VkMat& source, int start, int cou
     params.set(4, count);
     params.set(5, kDiTHeads);
     return crop.load_param(params) == 0 && crop.forward(source, target, command, options) == 0 && !target.empty();
+}
+
+bool capture_rows(ncnn::Layer& crop, const ncnn::VkMat& source, int start, int count, ncnn::VkMat& target,
+    bool pack_reference, ncnn::VkCompute& command, const ncnn::Option& options)
+{
+    if (!pack_reference)
+        return slice_rows(crop, source, start, count, target, command, options);
+
+    auto scratch = options;
+    scratch.blob_vkallocator = options.workspace_vkallocator;
+    ncnn::VkMat rows;
+    if (!slice_rows(crop, source, start, count, rows, command, scratch))
+        return false;
+    crop.vkdev->convert_packing(rows, target, 1, command, options);
+    return !target.empty();
 }
 }
 
@@ -196,7 +212,7 @@ int ReferenceKVRows::spans(std::array<ReferenceKVSpan, 4>& spans) const
 }
 
 int ReferenceKVCache::prepare(int index, const ncnn::VkMat& key, const ncnn::VkMat& value,
-    ReferenceKVInputs& kv, ncnn::Layer& crop, ncnn::VkCompute& command, const ncnn::Option& options)
+    ReferenceKVInputs& kv, ncnn::Layer& crop, ncnn::VkCompute& command, const ncnn::Option& options, bool pack_reference)
 {
     if (index != visited_ || index < 0 || index >= kDiTBlocks || !allocator_)
     {
@@ -221,9 +237,9 @@ int ReferenceKVCache::prepare(int index, const ncnn::VkMat& key, const ncnn::VkM
         {
             auto store = options;
             store.blob_vkallocator = allocator_.get();
-            if (!slice_rows(crop, input, 0, prefix, entry.prefix[i], command, store)
-                || (reference_audio && !slice_rows(crop, input, prefix + video, reference_audio,
-                                           entry.reference_audio[i], command, store)))
+            if (!capture_rows(crop, input, 0, prefix, entry.prefix[i], pack_reference, command, store)
+                || (reference_audio && !capture_rows(crop, input, prefix + video, reference_audio,
+                                           entry.reference_audio[i], pack_reference, command, store)))
                 return -100;
             bytes_ += entry.prefix[i].buffer_capacity();
             if (reference_audio)
@@ -266,10 +282,11 @@ int materialize_reference_kv(const ReferenceKVInputs& kv, std::vector<ncnn::VkMa
     for (int i = 0; i < 2; i++)
     {
         ncnn::VkMat active = kv.active[i];
-        if (active.elempack != kv.prefix[i].elempack)
+        const int pack = std::max(active.elempack, kv.prefix[i].elempack);
+        if (active.elempack != pack)
         {
             ncnn::VkMat packed;
-            concat.vkdev->convert_packing(active, packed, kv.prefix[i].elempack, command, options);
+            concat.vkdev->convert_packing(active, packed, pack, command, options);
             if (packed.empty())
                 return -100;
             active = packed;
@@ -296,6 +313,14 @@ int materialize_reference_kv(const ReferenceKVInputs& kv, std::vector<ncnn::VkMa
                     parts[j].h = span.rows;
                     parts[j].nstep = (size_t(active.c) - 1) * active.cstep + size_t(span.rows) * active.w;
                 }
+            }
+            if (parts[j].elempack != pack)
+            {
+                ncnn::VkMat packed;
+                concat.vkdev->convert_packing(parts[j], packed, pack, command, options);
+                if (packed.empty())
+                    return -100;
+                parts[j] = packed;
             }
         }
         std::vector<ncnn::VkMat> joined(1);

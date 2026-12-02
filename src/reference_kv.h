@@ -54,7 +54,7 @@ public:
     static int query_rows(int active) { return (active + 3) & ~3; }
 
     int prepare(int index, const ncnn::VkMat& key, const ncnn::VkMat& value, ReferenceKVInputs& kv,
-        ncnn::Layer& crop, ncnn::VkCompute& command, const ncnn::Option& options);
+        ncnn::Layer& crop, ncnn::VkCompute& command, const ncnn::Option& options, bool pack_reference = false);
 
 private:
     struct Entry
