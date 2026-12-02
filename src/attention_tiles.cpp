@@ -437,7 +437,6 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
         &kv.prefix[0], &kv.prefix[1], &kv.reference_audio[0], &kv.reference_audio[1] };
     const size_t count_bindings = segmented ? 8 : 4;
     const size_t base_index = segmented ? 16 : 9;
-    std::vector<ncnn::VkMat> bindings(count_bindings);
     std::vector<ncnn::vk_constant_type> constants(base_index + count_bindings);
     constants[0].f = scale;
     constants[1].i = q.h;
@@ -476,6 +475,7 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
     int head = 0;
     for (int count : head_counts)
     {
+        std::vector<ncnn::VkMat> bindings(count_bindings);
         std::vector<ncnn::VkMat> group(count_bindings);
         std::vector<AttentionPlane> group_geometry(count_bindings);
         constants[8].u32 = 0;
