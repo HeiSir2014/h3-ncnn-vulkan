@@ -70,6 +70,8 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
             if (sg)
                 pipeline->set_subgroup_size(sg);
             pipeline->set_local_size_xyz(threads, 1, 1);
+            if (pipeline->local_size_x() != unsigned(threads) || pipeline->local_size_y() != 1 || pipeline->local_size_z() != 1)
+                break;
             if (pipeline->create(spirv.data(), spirv.size() * sizeof(uint32_t), specs)
                 || pipeline->shader_info().binding_count != int(buffers) || pipeline->shader_info().push_constant_count != int(words))
                 break;
