@@ -12,6 +12,7 @@
 #include <pipeline.h>
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cmath>
 #include <memory>
@@ -192,33 +193,154 @@ ncnn::VkMat attention_view(const ncnn::VkMat& tensor, int head, int heads, int r
     return view;
 }
 
-// Rebase a head view at an aligned descriptor offset. The shader adds the
-// remaining prefix in 16-byte units. Strides still refer to the original tensor.
-bool attention_binding(const ncnn::VkMat& src, int head, int count, int row, int rows, size_t alignment, uint64_t limit,
-    ncnn::VkMat& view, uint32_t& base)
+bool attention_plane(const ncnn::VkMat& tensor, AttentionPlane& plane)
 {
-    const size_t pack = src.elempack;
-    if (size_t(head) % pack || size_t(count) % pack || src.cstep > INT_MAX
-        || src.cstep < uint64_t(src.w) * src.h || (src.cstep * src.elemsize) % 16)
+    if (!tensor.data || !tensor.data->buffer || tensor.dims != 3 || tensor.n != 1 || tensor.w != kDiTHeadWidth
+        || (tensor.elempack != 1 && tensor.elempack != 4) || tensor.elemsize != size_t(2 * tensor.elempack))
         return false;
-    const uint64_t first = (uint64_t(head / pack) * src.cstep + uint64_t(row) * src.w) * src.elemsize;
-    const uint64_t bytes = ((count / pack - 1) * uint64_t(src.cstep) + uint64_t(rows) * src.w) * src.elemsize;
-    if (src.offset > src.data->capacity || first > src.data->capacity - src.offset
-        || bytes > src.data->capacity - src.offset - first)
-        return false;
-    const size_t offset = src.offset + size_t(first);
-    const size_t prefix = (src.data->offset + offset) % alignment;
-    if (offset < prefix || prefix % 16 || bytes + prefix > limit)
-        return false;
-    view = src;
-    view.offset = offset - prefix;
-    view.h = rows;
-    view.c = count / pack;
-    view.nstep = size_t(bytes + prefix) / src.elemsize;
-    base = uint32_t(prefix / 16);
+    plane = { tensor.h, tensor.c, tensor.elempack, tensor.cstep, tensor.nstep,
+        tensor.data->offset, tensor.offset, tensor.data->capacity };
     return true;
 }
 
+struct AttentionBinding
+{
+    uint64_t offset, bytes;
+    uint32_t base;
+    int rows;
+};
+
+// End the aligned descriptor at the final visible row, retaining padding between heads.
+bool attention_binding(const AttentionPlane& src, int head, int count, int row, int rows,
+    const AttentionDispatchLimits& limits, AttentionBinding& binding)
+{
+    const int pack = src.pack;
+    if (!limits.alignment || (limits.alignment & (limits.alignment - 1)) || (pack != 1 && pack != 4) || src.rows <= 0 || src.channels <= 0 || head < 0 || count <= 0
+        || head % pack || count % pack || head / pack > src.channels || count / pack > src.channels - head / pack
+        || row < 0 || rows <= 0 || row > src.rows || rows > src.rows - row || src.cstep > INT_MAX)
+        return false;
+
+    const uint64_t elemsize = 2 * pack;
+    const uint64_t plane = uint64_t(kDiTHeadWidth) * src.rows;
+    const uint64_t stride = src.cstep * elemsize;
+    if (src.cstep < plane || stride % 16 || src.nstep < uint64_t(src.channels - 1) * src.cstep + plane
+        || src.offset > src.capacity || src.nstep > (src.capacity - src.offset) / elemsize
+        || src.buffer_offset > SIZE_MAX || src.capacity > SIZE_MAX - src.buffer_offset)
+        return false;
+
+    const uint64_t row_bytes = kDiTHeadWidth * elemsize;
+    const uint64_t offset = src.offset + (head / pack) * stride + row * row_bytes;
+    const uint64_t absolute = src.buffer_offset + offset;
+    const uint64_t prefix = absolute % limits.alignment;
+    const uint64_t gap = uint64_t(count / pack - 1) * stride;
+    if (absolute % 16 || offset < prefix || prefix / 16 > UINT32_MAX || prefix > limits.range || gap > limits.range - prefix)
+        return false;
+
+    const int visible = int(std::min<uint64_t>(rows, (limits.range - prefix - gap) / row_bytes));
+    if (!visible)
+        return false;
+    binding = { offset - prefix, prefix + gap + visible * row_bytes, uint32_t(prefix / 16), visible };
+    return true;
+}
+
+constexpr uint64_t attention_max_pairs = uint64_t(1) << 32;
+
+int attention_window(const std::vector<AttentionPlane>& planes, int keys, const AttentionDispatchLimits& limits,
+    int head, int count, int row, std::array<AttentionBinding, 8>& bindings)
+{
+    const uint64_t max_groups = std::min<uint64_t>(limits.max_x, INT_MAX / limits.threads);
+    const uint64_t group_rows = std::min(attention_max_pairs / (uint64_t(count) * keys), max_groups * limits.tile);
+    int rows = int(std::min<uint64_t>(planes[0].rows - row, std::max<uint64_t>(1, group_rows)));
+    for (size_t i = 0; i < planes.size(); i++)
+    {
+        if (!planes[i].rows)
+            continue;
+        const bool query_plane = i == 0 || i == 3;
+        if (!attention_binding(planes[i], head, count, query_plane ? row : 0, query_plane ? rows : planes[i].rows,
+                limits, bindings[i]))
+            return 0;
+        if (query_plane)
+            rows = bindings[i].rows;
+        else if (bindings[i].rows != planes[i].rows)
+            return 0;
+    }
+    if (rows < planes[0].rows - row && rows >= limits.tile)
+        rows = rows / limits.tile * limits.tile;
+    for (size_t i : { size_t(0), size_t(3) })
+    {
+        bindings[i].bytes -= uint64_t(bindings[i].rows - rows) * kDiTHeadWidth * 2 * planes[i].pack;
+        bindings[i].rows = rows;
+    }
+    return rows;
+}
+}
+
+bool attention_head_groups(const std::vector<AttentionPlane>& planes, int keys, const AttentionDispatchLimits& limits,
+    std::vector<int>& head_counts)
+{
+    head_counts.clear();
+    if ((planes.size() != 4 && planes.size() != 8) || keys <= 0 || planes[0].rows <= 0
+        || planes[1].rows <= 0 || planes[1].rows != planes[2].rows || planes[0].rows != planes[3].rows || planes[3].pack != 1
+        || (planes.size() == 4 && keys != planes[1].rows)
+        || (planes.size() == 8 && (planes[4].rows < 0 || planes[6].rows < 0 || planes[4].rows != planes[5].rows
+            || planes[6].rows != planes[7].rows || keys < int64_t(planes[4].rows) + planes[6].rows
+            || keys > int64_t(planes[4].rows) + planes[6].rows + planes[1].rows))
+        || !limits.alignment || (limits.alignment & (limits.alignment - 1)) || !limits.range
+        || !limits.max_x || !limits.max_z || limits.threads <= 0 || limits.tile <= 0)
+        return false;
+    int pack = 1;
+    for (const AttentionPlane& plane : planes)
+    {
+        if (!plane.rows)
+            continue;
+        if ((plane.pack != 1 && plane.pack != 4) || plane.channels != kDiTHeads / plane.pack)
+            return false;
+        pack = std::max(pack, plane.pack);
+    }
+    const int max_heads = int(std::min<unsigned>(kDiTHeads, limits.max_z));
+    if (max_heads < pack)
+        return false;
+    const uint64_t pairs = uint64_t(planes[0].rows) * keys;
+    const int head_limit = std::max(pack, int(std::min<uint64_t>(max_heads, attention_max_pairs / pairs)) / pack * pack);
+
+    // Check every window up front. Its alignment prefix may change at each row start.
+    std::array<AttentionBinding, 8> bindings;
+    for (int head = 0; head < kDiTHeads;)
+    {
+        int count = std::min(head_limit, kDiTHeads - head);
+        for (; count >= pack; count -= pack)
+        {
+            int row = 0;
+            while (row < planes[0].rows)
+            {
+                const int rows = attention_window(planes, keys, limits, head, count, row, bindings);
+                if (!rows)
+                    break;
+                row += rows;
+                // Both query and output origins repeat when pack1 row bytes are aligned.
+                // The remaining windows have the same limits, apart from the shorter tail.
+                if ((uint64_t(row) * kDiTHeadWidth * 2) % limits.alignment == 0)
+                {
+                    row = planes[0].rows;
+                    break;
+                }
+            }
+            if (row == planes[0].rows)
+                break;
+        }
+        if (count < pack)
+        {
+            head_counts.clear();
+            return false;
+        }
+        head_counts.push_back(count);
+        head += count;
+    }
+    return true;
+}
+
+namespace
+{
 int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* device,
     const ncnn::VkMat& q, const ReferenceKVInputs& kv, ncnn::VkMat& output, ncnn::VkCompute& cmd,
     const ncnn::Option& opt, float scale)
@@ -247,58 +369,49 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
         constants[10].i = kv.rows.video;
         constants[11].i = kv.rows.cached_audio;
     }
-    int pack = 1;
+    std::vector<AttentionPlane> geometry(count_bindings);
     for (size_t i = 0; i < count_bindings; i++)
     {
-        if (planes[i]->empty())
+        const auto& tensor = *planes[i];
+        if (tensor.empty())
             continue;
-        pack = std::max(pack, planes[i]->elempack);
-        if (planes[i]->elempack == 4)
-            constants[8].u32 |= 1u << (i < 3 ? i : i - 1);
-        constants[i < 4 ? 4 + i : 8 + i].i = int(planes[i]->cstep);
+        if (!attention_plane(tensor, geometry[i]))
+            return -1;
     }
-    // Very long single dispatches can reset a display GPU. Keep all keys and
-    // prefer complete query planes, then split query rows if one packed plane
-    // exceeds the work of an approximately 8K-by-8K, 56-head forward.
-    constexpr uint64_t max_pairs = uint64_t(1) << 32;
-    const uint64_t pairs = uint64_t(q.h) * keys;
-    const int head_limit = std::max(pack, int(std::min<uint64_t>(kDiTHeads, max_pairs / pairs)) / pack * pack);
-    for (int head = 0; head < kDiTHeads;)
+    const AttentionDispatchLimits dispatch_limits { limits.minStorageBufferOffsetAlignment, limits.maxStorageBufferRange,
+        limits.maxComputeWorkGroupCount[0], limits.maxComputeWorkGroupCount[2], kernels.query_tile, kernels.threads };
+    std::vector<int> head_counts;
+    if (!limits.maxComputeWorkGroupCount[1] || !attention_head_groups(geometry, keys, dispatch_limits, head_counts))
+        return -1;
+    for (size_t i = 0; i < count_bindings; i++)
     {
-        int count = std::min(head_limit, kDiTHeads - head);
-        const uint64_t group_rows = std::min<uint64_t>(max_pairs / (uint64_t(count) * keys),
-            uint64_t(INT_MAX / kernels.threads) * kernels.query_tile);
-        int row_limit = int(std::min<uint64_t>(q.h, std::max<uint64_t>(1, group_rows)));
-        if (row_limit < q.h && row_limit >= kernels.query_tile)
-            row_limit = row_limit / kernels.query_tile * kernels.query_tile;
+        if (geometry[i].pack == 4)
+            constants[8].u32 |= 1u << (i < 3 ? i : i - 1);
+        constants[i < 4 ? 4 + i : 8 + i].i = int(geometry[i].cstep);
+    }
+
+    std::array<AttentionBinding, 8> ranges;
+    int head = 0;
+    for (int count : head_counts)
+    {
         for (int row = 0; row < q.h;)
         {
-            const int rows = std::min(q.h - row, row_limit);
-            for (; count >= pack; count -= pack)
-            {
-                bool valid = true;
-                for (size_t i = 0; i < bindings.size(); i++)
-                {
-                    // ncnn binds its dummy buffer when the reference audio is empty.
-                    if (planes[i]->empty())
-                        continue;
-                    const bool query_plane = i == 0 || i == 3;
-                    if (!attention_binding(*planes[i], head, count, query_plane ? row : 0,
-                        query_plane ? rows : planes[i]->h, size_t(limits.minStorageBufferOffsetAlignment),
-                        limits.maxStorageBufferRange, bindings[i], constants[base_index + i].u32))
-                    {
-                        valid = false;
-                        break;
-                    }
-                }
-                if (valid)
-                    break;
-                // A later query slice must use the same heads as its first slice.
-                if (row)
-                    return -1;
-            }
-            if (count < pack)
+            const int rows = attention_window(geometry, keys, dispatch_limits, head, count, row, ranges);
+            if (!rows)
                 return -1;
+            for (size_t i = 0; i < bindings.size(); i++)
+            {
+                // ncnn supplies a dummy descriptor for an absent reference span.
+                if (!geometry[i].rows)
+                    continue;
+                auto& view = bindings[i];
+                view = *planes[i];
+                view.offset = size_t(ranges[i].offset);
+                view.h = ranges[i].rows;
+                view.c = count / view.elempack;
+                view.nstep = size_t(ranges[i].bytes) / view.elemsize;
+                constants[base_index + i].u32 = ranges[i].base;
+            }
             constants[1].i = rows;
             constants[3].i = count;
             ncnn::VkMat dispatcher;
@@ -375,7 +488,9 @@ public:
         const auto& k = in[1];
         const auto& v = in[2];
         for (const auto& tensor : in)
-            if (tensor.empty() || tensor.dims != 3 || tensor.n != 1 || tensor.h <= 0 || tensor.c <= 0)
+            if (tensor.empty() || tensor.dims != 3 || tensor.n != 1 || tensor.w <= 0 || tensor.h <= 0 || tensor.c <= 0
+                || tensor.elempack <= 0 || uint64_t(tensor.c) * tensor.elempack > INT_MAX
+                || !tensor.elemsize || tensor.elemsize % tensor.elempack)
                 return -1;
         if (k.h != v.h)
             return -1;

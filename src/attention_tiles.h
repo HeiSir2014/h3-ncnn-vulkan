@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace ncnn
 {
@@ -35,6 +36,24 @@ struct AttentionKernels
     int threads = 0;
     ReferenceKVCache* cache = nullptr;
 };
+
+struct AttentionPlane
+{
+    int rows = 0, channels = 0, pack = 0;
+    // cstep and nstep are packed elements. Offsets and capacity are bytes.
+    uint64_t cstep = 0, nstep = 0, buffer_offset = 0, offset = 0, capacity = 0;
+};
+
+struct AttentionDispatchLimits
+{
+    uint64_t alignment = 0, range = 0;
+    uint32_t max_x = 0, max_z = 0;
+    int tile = 0, threads = 0;
+};
+
+// Order: Q, active K/V, output, optionally prefix K/V and reference audio K/V.
+bool attention_head_groups(const std::vector<AttentionPlane>& planes, int keys, const AttentionDispatchLimits& limits,
+    std::vector<int>& head_counts);
 
 void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevice* device);
 bool direct_attention_plane(uint64_t width, uint64_t heads, uint64_t batch, size_t scalar_bytes, unsigned pack);
