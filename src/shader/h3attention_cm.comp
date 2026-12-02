@@ -108,70 +108,114 @@ uvec4 load_q(uint head, uint row, uint col)
 }
 
 #if H3_SEGMENTED
-// Return the physical K/V pair and its row in [prefix, video, reference audio, audio] order.
-uint key_segment(inout uint row)
+struct KeyTile
 {
-    if (row < uint(p.prefix_rows))
-        return 1;
-    row -= uint(p.prefix_rows);
-    if (row < uint(p.video_rows))
-        return 0;
-    if (row < uint(p.video_rows + p.reference_rows))
+    uint source;
+    uint origin;
+    uint key_base;
+    uint value_base;
+    uint packs;
+};
+
+// The outer key loop resolves a whole group of N tiles once. Only a group
+// crossing a segment boundary uses the per-row lookup.
+KeyTile key_tile(uint head, uint first, uint rows)
+{
+    const uint end = min(first + rows, uint(p.dst_seqlen));
+    const uint pv = uint(p.prefix_rows + p.video_rows);
+    const uint pvr = pv + uint(p.reference_rows);
+    KeyTile tile;
+    uint kc = uint(p.K_cstep);
+    uint vc = uint(p.V_cstep);
+    tile.key_base = p.K_base;
+    tile.value_base = p.V_base;
+    tile.packs = (p.packs >> 1) & 3u;
+    if (end <= uint(p.prefix_rows))
     {
-        row -= uint(p.video_rows);
-        return 2;
+        tile.source = 1;
+        tile.origin = 0;
+        kc = uint(p.PK_cstep);
+        vc = uint(p.PV_cstep);
+        tile.key_base = p.PK_base;
+        tile.value_base = p.PV_base;
+        tile.packs = (p.packs >> 3) & 3u;
     }
-    row -= uint(p.reference_rows);
-    return 0;
+    else if (first >= pv && end <= pvr)
+    {
+        tile.source = 2;
+        tile.origin = pv;
+        kc = uint(p.RK_cstep);
+        vc = uint(p.RV_cstep);
+        tile.key_base = p.RK_base;
+        tile.value_base = p.RV_base;
+        tile.packs = (p.packs >> 5) & 3u;
+    }
+    else if (first >= uint(p.prefix_rows) && (p.reference_rows == 0 || end <= pv))
+    {
+        tile.source = 0;
+        tile.origin = uint(p.prefix_rows);
+    }
+    else if (first >= pvr)
+    {
+        tile.source = 0;
+        tile.origin = uint(p.prefix_rows + p.reference_rows);
+    }
+    else
+    {
+        tile.source = 3;
+        tile.origin = 0;
+    }
+    tile.key_base += (tile.packs & 1u) != 0 ? (head / 4) * (kc / 2) : head * (kc / 8);
+    tile.value_base += (tile.packs & 2u) != 0 ? (head / 4) * (vc / 2) : head * (vc / 8);
+    return tile;
 }
 
-uvec4 load_pk(uint head, uint row, uint col)
+uvec4 load_k(uint head, uint row, uint col, KeyTile tile)
 {
-    if ((p.packs & 8u) == 0)
-        return PK_blob_data[p.PK_base + head * (uint(p.PK_cstep) / 8) + row * 16 + col];
-
-    const uint i = p.PK_base + (head / 4) * (uint(p.PK_cstep) / 2) + row * 64 + col * 4;
-    return gather_head(PK_blob_data[i], PK_blob_data[i + 1], PK_blob_data[i + 2], PK_blob_data[i + 3], head);
+    if (tile.source == 3)
+        tile = key_tile(head, row, 1);
+    uint i = (row - tile.origin) * 16 + col;
+    if ((tile.packs & 1u) == 0)
+    {
+        i += tile.key_base;
+        if (tile.source == 1)
+            return PK_blob_data[i];
+        if (tile.source == 2)
+            return RK_blob_data[i];
+        return K_blob_data[i];
+    }
+    i = tile.key_base + i * 4;
+    if (tile.source == 1)
+        return gather_head(PK_blob_data[i], PK_blob_data[i + 1], PK_blob_data[i + 2], PK_blob_data[i + 3], head);
+    if (tile.source == 2)
+        return gather_head(RK_blob_data[i], RK_blob_data[i + 1], RK_blob_data[i + 2], RK_blob_data[i + 3], head);
+    return gather_head(K_blob_data[i], K_blob_data[i + 1], K_blob_data[i + 2], K_blob_data[i + 3], head);
 }
 
-uvec4 load_pv(uint head, uint row, uint col)
+uvec4 load_v(uint head, uint row, uint col, KeyTile tile)
 {
-    if ((p.packs & 16u) == 0)
-        return PV_blob_data[p.PV_base + head * (uint(p.PV_cstep) / 8) + row * 16 + col];
-
-    const uint i = p.PV_base + (head / 4) * (uint(p.PV_cstep) / 2) + row * 64 + col * 4;
-    return gather_head(PV_blob_data[i], PV_blob_data[i + 1], PV_blob_data[i + 2], PV_blob_data[i + 3], head);
+    if (tile.source == 3)
+        tile = key_tile(head, row, 1);
+    uint i = (row - tile.origin) * 16 + col;
+    if ((tile.packs & 2u) == 0)
+    {
+        i += tile.value_base;
+        if (tile.source == 1)
+            return PV_blob_data[i];
+        if (tile.source == 2)
+            return RV_blob_data[i];
+        return V_blob_data[i];
+    }
+    i = tile.value_base + i * 4;
+    if (tile.source == 1)
+        return gather_head(PV_blob_data[i], PV_blob_data[i + 1], PV_blob_data[i + 2], PV_blob_data[i + 3], head);
+    if (tile.source == 2)
+        return gather_head(RV_blob_data[i], RV_blob_data[i + 1], RV_blob_data[i + 2], RV_blob_data[i + 3], head);
+    return gather_head(V_blob_data[i], V_blob_data[i + 1], V_blob_data[i + 2], V_blob_data[i + 3], head);
 }
-
-uvec4 load_rk(uint head, uint row, uint col)
-{
-    if ((p.packs & 32u) == 0)
-        return RK_blob_data[p.RK_base + head * (uint(p.RK_cstep) / 8) + row * 16 + col];
-
-    const uint i = p.RK_base + (head / 4) * (uint(p.RK_cstep) / 2) + row * 64 + col * 4;
-    return gather_head(RK_blob_data[i], RK_blob_data[i + 1], RK_blob_data[i + 2], RK_blob_data[i + 3], head);
-}
-
-uvec4 load_rv(uint head, uint row, uint col)
-{
-    if ((p.packs & 64u) == 0)
-        return RV_blob_data[p.RV_base + head * (uint(p.RV_cstep) / 8) + row * 16 + col];
-
-    const uint i = p.RV_base + (head / 4) * (uint(p.RV_cstep) / 2) + row * 64 + col * 4;
-    return gather_head(RV_blob_data[i], RV_blob_data[i + 1], RV_blob_data[i + 2], RV_blob_data[i + 3], head);
-}
-
-#endif
-
+#else
 uvec4 load_k(uint head, uint row, uint col)
 {
-#if H3_SEGMENTED
-    const uint segment = key_segment(row);
-    if (segment == 1)
-        return load_pk(head, row, col);
-    if (segment == 2)
-        return load_rk(head, row, col);
-#endif
     if ((p.packs & 2u) == 0)
         return K_blob_data[p.K_base + head * (uint(p.K_cstep) / 8) + row * 16 + col];
 
@@ -181,19 +225,13 @@ uvec4 load_k(uint head, uint row, uint col)
 
 uvec4 load_v(uint head, uint row, uint col)
 {
-#if H3_SEGMENTED
-    const uint segment = key_segment(row);
-    if (segment == 1)
-        return load_pv(head, row, col);
-    if (segment == 2)
-        return load_rv(head, row, col);
-#endif
     if ((p.packs & 4u) == 0)
         return V_blob_data[p.V_base + head * (uint(p.V_cstep) / 8) + row * 16 + col];
 
     const uint i = p.V_base + (head / 4) * (uint(p.V_cstep) / 2) + row * 64 + col * 4;
     return gather_head(V_blob_data[i], V_blob_data[i + 1], V_blob_data[i + 2], V_blob_data[i + 3], head);
 }
+#endif
 
 // assert N == K
 
@@ -359,6 +397,9 @@ void main()
 
     [[dont_unroll]] for (; j + (UNROLL_P_N - 1) < dst_seqlen_d16; j += UNROLL_P_N)
     {
+#if H3_SEGMENTED
+        const KeyTile tile = key_tile(gz, j * N, UNROLL_P_N * N);
+#endif
         coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> qkm[UNROLL_SG_M][UNROLL_P_N];
         [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
         {
@@ -386,7 +427,13 @@ void main()
 
                 uvec4 v = uvec4(0);
                 if (gn < p.dst_seqlen)
+                {
+#if H3_SEGMENTED
+                    v = load_k(gz, gn, gk, tile);
+#else
                     v = load_k(gz, gn, gk);
+#endif
+                }
 
                 tmp_k[(zp * N + row) * Kd8 + col] = v;
             }
@@ -678,7 +725,13 @@ void main()
 
                 uvec4 v = uvec4(0);
                 if (gn < p.dst_seqlen)
+                {
+#if H3_SEGMENTED
+                    v = load_v(gz, gn, gk, tile);
+#else
                     v = load_v(gz, gn, gk);
+#endif
+                }
 
                 tmp_v[(zp * N + row) * Nd8 + col] = v;
             }
@@ -702,6 +755,9 @@ void main()
 
     [[dont_unroll]] for (; j < dst_seqlen_d16; j++)
     {
+#if H3_SEGMENTED
+        const KeyTile tile = key_tile(gz, j * N, N);
+#endif
         coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> qkm[UNROLL_SG_M];
         [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
         {
@@ -724,7 +780,13 @@ void main()
 
                 uvec4 v = uvec4(0);
                 if (gn < p.dst_seqlen)
+                {
+#if H3_SEGMENTED
+                    v = load_k(gz, gn, gk, tile);
+#else
                     v = load_k(gz, gn, gk);
+#endif
+                }
 
                 tmp_k[row * Kd8 + col] = v;
             }
@@ -975,7 +1037,13 @@ void main()
 
                 uvec4 v = uvec4(0);
                 if (gn < p.dst_seqlen)
+                {
+#if H3_SEGMENTED
+                    v = load_v(gz, gn, gk, tile);
+#else
                     v = load_v(gz, gn, gk);
+#endif
+                }
 
                 tmp_v[row * Nd8 + col] = v;
             }
