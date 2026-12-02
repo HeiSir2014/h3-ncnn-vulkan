@@ -2,6 +2,7 @@
 #include "attention_tiles.h"
 #include "h3attention_shaders.h"
 #include "memory_budget.h"
+#include "reference_kv.h"
 
 #include <command.h>
 #include <gpu.h>
@@ -44,17 +45,30 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
         size_t index = 0;
         for (int value : values)
             specs[index++].u32 = value;
-        std::vector<uint32_t> spirv;
-        if (ncnn::compile_spirv_module(shader, opt, spirv) || spirv.empty())
+        for (int segmented = 0; segmented <= 1; segmented++)
+        {
+            const uint32_t buffers = segmented ? 8 : 4;
+            const uint32_t words = segmented ? 24 : 13;
+            if (buffers > limits.maxPerStageDescriptorStorageBuffers || buffers > limits.maxDescriptorSetStorageBuffers
+                || 4 * (words + 6) > limits.maxPushConstantsSize)
+                break;
+            std::string source(shader);
+            if (segmented)
+                source.insert(source.find("#version 450\n") + sizeof("#version 450\n") - 1, "#define H3_SEGMENTED 1\n");
+            std::vector<uint32_t> spirv;
+            if (ncnn::compile_spirv_module(source.c_str(), opt, spirv) || spirv.empty())
+                break;
+            auto pipeline = std::make_unique<ncnn::Pipeline>(device);
+            if (sg)
+                pipeline->set_subgroup_size(sg);
+            pipeline->set_local_size_xyz(threads, 1, 1);
+            if (pipeline->create(spirv.data(), spirv.size() * sizeof(uint32_t), specs)
+                || pipeline->shader_info().binding_count != int(buffers) || pipeline->shader_info().push_constant_count != int(words))
+                break;
+            (segmented ? kernels.segmented : kernels.contiguous) = std::move(pipeline);
+        }
+        if (!kernels.contiguous)
             return false;
-        auto pipeline = std::make_unique<ncnn::Pipeline>(device);
-        if (sg)
-            pipeline->set_subgroup_size(sg);
-        pipeline->set_local_size_xyz(threads, 1, 1);
-        if (pipeline->create(spirv.data(), spirv.size() * sizeof(uint32_t), specs)
-            || pipeline->shader_info().binding_count != 4 || pipeline->shader_info().push_constant_count != 13)
-            return false;
-        kernels.contiguous = std::move(pipeline);
         kernels.query_tile = rows;
         kernels.threads = threads;
         return true;
@@ -95,15 +109,17 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
     if (sg <= 0 || sg > 128 || (sg & (sg - 1)))
         return;
     const int threads = sg * 4;
-    const size_t shared = 16 * (4 + 32) * 5 + 4 * (4 * 33 + 3 * 4);
+    // The subgroup kernel reuses each K/V tile across 32 query rows.
+    const size_t sg_shared = 16 * (32 + 32) * 5 + 4 * 32 * (33 + 3);
+    const size_t portable_shared = 16 * (4 + 32) * 5 + 4 * 4 * (33 + 3) + threads * sizeof(float);
     const bool fixed = info.min_subgroup_size() == unsigned(sg) && info.max_subgroup_size() == unsigned(sg);
     const bool can_set = info.support_subgroup_size_control()
         && (info.querySubgroupSizeControlProperties().requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
-    if ((fixed || can_set) && (ops & reductions) == reductions && shared <= limits.maxComputeSharedMemorySize
+    if ((fixed || can_set) && (ops & reductions) == reductions && sg_shared <= limits.maxComputeSharedMemorySize
         && info.max_compute_workgroup_subgroups() >= 4
-        && compile(attention_sg_shader, threads, sg, 4, {4, 32, 32, sg, 4, 4}))
+        && compile(attention_sg_shader, threads, sg, 32, {32, 32, 32, sg, 4, 4}))
         return;
-    if (shared + threads * sizeof(float) <= limits.maxComputeSharedMemorySize)
+    if (portable_shared <= limits.maxComputeSharedMemorySize)
         compile(attention_shader, threads, 0, 4, {4, 32, 32, sg, 4, 4});
 }
 
@@ -176,12 +192,11 @@ bool attention_binding(const ncnn::VkMat& src, int head, int count, size_t align
 }
 
 int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* device,
-    const std::vector<ncnn::VkMat>& inputs, ncnn::VkMat& output, ncnn::VkCompute& cmd,
+    const ncnn::VkMat& q, const ReferenceKVInputs& kv, ncnn::VkMat& output, ncnn::VkCompute& cmd,
     const ncnn::Option& opt, float scale)
 {
-    const auto& q = inputs[0];
-    const auto& k = inputs[1];
-    const auto& v = inputs[2];
+    const bool segmented = kv.rows.prefix != 0;
+    const int keys = kv.rows.prefix + kv.rows.video + kv.rows.cached_audio + kv.rows.audio;
     output.create(kDiTHeadWidth, q.h, kDiTHeads, size_t(2), 1, opt.blob_vkallocator);
     if (output.empty())
         return -100;
@@ -191,14 +206,31 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
     if (groups * kernels.threads > INT_MAX)
         return -1;
 
-    const ncnn::VkMat* planes[] = { &q, &k, &v, &output };
-    const int pack = std::max({ q.elempack, k.elempack, v.elempack });
-    std::vector<ncnn::VkMat> bindings(4);
-    std::vector<ncnn::vk_constant_type> constants(13);
+    const ncnn::VkMat* planes[] = { &q, &kv.active[0], &kv.active[1], &output,
+        &kv.prefix[0], &kv.prefix[1], &kv.reference_audio[0], &kv.reference_audio[1] };
+    const size_t count_bindings = segmented ? 8 : 4;
+    const size_t base_index = segmented ? 16 : 9;
+    std::vector<ncnn::VkMat> bindings(count_bindings);
+    std::vector<ncnn::vk_constant_type> constants(base_index + count_bindings);
     constants[0].f = scale;
     constants[1].i = q.h;
-    constants[2].i = k.h;
-    constants[8].u32 = (q.elempack == 4 ? 1u : 0u) | (k.elempack == 4 ? 2u : 0u) | (v.elempack == 4 ? 4u : 0u);
+    constants[2].i = keys;
+    if (segmented)
+    {
+        constants[9].i = kv.rows.prefix;
+        constants[10].i = kv.rows.video;
+        constants[11].i = kv.rows.cached_audio;
+    }
+    int pack = 1;
+    for (size_t i = 0; i < count_bindings; i++)
+    {
+        if (planes[i]->empty())
+            continue;
+        pack = std::max(pack, planes[i]->elempack);
+        if (planes[i]->elempack == 4)
+            constants[8].u32 |= 1u << (i < 3 ? i : i - 1);
+        constants[i < 4 ? 4 + i : 8 + i].i = int(planes[i]->cstep);
+    }
     for (int head = 0; head < kDiTHeads;)
     {
         int count = kDiTHeads - head;
@@ -207,13 +239,15 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
             bool valid = true;
             for (size_t i = 0; i < bindings.size(); i++)
             {
+                // ncnn supplies its dummy storage buffer for an empty reference audio segment.
+                if (planes[i]->empty())
+                    continue;
                 if (!attention_binding(*planes[i], head, count, size_t(limits.minStorageBufferOffsetAlignment),
-                    limits.maxStorageBufferRange, bindings[i], constants[9 + i].u32))
+                    limits.maxStorageBufferRange, bindings[i], constants[base_index + i].u32))
                 {
                     valid = false;
                     break;
                 }
-                constants[4 + i].i = int(planes[i]->cstep);
             }
             if (valid)
                 break;
@@ -225,7 +259,7 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
         dispatcher.w = int(groups * kernels.threads);
         dispatcher.h = 1;
         dispatcher.c = count;
-        cmd.record_pipeline(kernels.contiguous.get(), bindings, constants, dispatcher);
+        cmd.record_pipeline(segmented ? kernels.segmented.get() : kernels.contiguous.get(), bindings, constants, dispatcher);
         head += count;
     }
     return 0;
@@ -245,6 +279,9 @@ public:
 
     int load_param(const ncnn::ParamDict& params) override
     {
+        block_ = params.get(19, -1);
+        if (block_ < -1 || block_ >= kDiTBlocks || (block_ >= 0 && (!kernels_ || !kernels_->cache || !kernels_->segmented)))
+            return -1;
         scale_ = params.get(6, 0.f);
         if (scale_ == 0.f)
             scale_ = 1.f / std::sqrt(float(kDiTHeadWidth));
@@ -253,6 +290,19 @@ public:
 
     int create_pipeline(const ncnn::Option& opt) override
     {
+        if (block_ >= 0)
+        {
+            crop_.reset(ncnn::create_layer_vulkan("Crop"));
+            if (!crop_)
+                return -1;
+            crop_->vkdev = vkdev;
+            ncnn::ParamDict params;
+            params.set(3, kDiTHeadWidth);
+            params.set(4, -233);
+            params.set(5, kDiTHeads);
+            if (crop_->load_param(params) || crop_->create_pipeline(opt))
+                return -1;
+        }
         sdpa_->vkdev = vkdev;
         const bool bf16 = opt.use_bf16_storage || opt.use_bf16_packed;
         flash_attention_ = flash_attention_output_limit(vkdev, bf16) >= kDiTHeadWidth;
@@ -261,6 +311,8 @@ public:
 
     int destroy_pipeline(const ncnn::Option& opt) override
     {
+        if (crop_)
+            crop_->destroy_pipeline(opt);
         return sdpa_ ? sdpa_->destroy_pipeline(opt) : 0;
     }
 
@@ -283,7 +335,23 @@ public:
                 return x.w == kDiTHeadWidth && (x.elempack == 1 || x.elempack == 4)
                     && x.c == kDiTHeads / x.elempack && x.elemsize == size_t(x.elempack * 2);
             }))
-            return direct_attention(*kernels_, vkdev, in, out[0], cmd, opt, scale_);
+        {
+            ReferenceKVInputs kv;
+            if (block_ >= 0)
+            {
+                const int ret = kernels_->cache->prepare(block_, k, v, kv, *crop_, cmd, opt);
+                if (ret)
+                    return ret;
+            }
+            else
+            {
+                kv.rows.video = k.h;
+                kv.active = { k, v };
+            }
+            return direct_attention(*kernels_, vkdev, q, kv, out[0], cmd, opt, scale_);
+        }
+        if (block_ >= 0)
+            return -1;
 
         const int heads = q.c * q.elempack;
         const size_t scalar = q.elemsize / q.elempack;
@@ -356,6 +424,8 @@ public:
 private:
     AttentionKernels* kernels_;
     std::unique_ptr<ncnn::Layer> sdpa_;
+    std::unique_ptr<ncnn::Layer> crop_;
+    int block_ = -1;
     float scale_ = 0.f;
     bool flash_attention_ = false;
 };

@@ -48,6 +48,13 @@ layout(binding = 1) readonly buffer K_blob { uvec4 K_blob_data[]; };
 layout(binding = 2) readonly buffer V_blob { uvec4 V_blob_data[]; };
 layout(binding = 3) writeonly buffer top_blob { uvec4 top_blob_data[]; };
 
+#if H3_SEGMENTED
+layout(binding = 4) readonly buffer PK_blob { uvec4 PK_blob_data[]; };
+layout(binding = 5) readonly buffer PV_blob { uvec4 PV_blob_data[]; };
+layout(binding = 6) readonly buffer RK_blob { uvec4 RK_blob_data[]; };
+layout(binding = 7) readonly buffer RV_blob { uvec4 RV_blob_data[]; };
+#endif
+
 layout(push_constant) uniform parameter
 {
     float scale;
@@ -59,10 +66,25 @@ layout(push_constant) uniform parameter
     int V_cstep;
     int out_cstep;
     uint packs;
+#if H3_SEGMENTED
+    int prefix_rows;
+    int video_rows;
+    int reference_rows;
+    int PK_cstep;
+    int PV_cstep;
+    int RK_cstep;
+    int RV_cstep;
+#endif
     uint Q_base;
     uint K_base;
     uint V_base;
     uint out_base;
+#if H3_SEGMENTED
+    uint PK_base;
+    uint PV_base;
+    uint RK_base;
+    uint RV_base;
+#endif
 } p;
 
 // Each pack4 contains four heads at the same feature. Extract eight features
@@ -85,8 +107,71 @@ uvec4 load_q(uint head, uint row, uint col)
     return gather_head(Q_blob_data[i], Q_blob_data[i + 1], Q_blob_data[i + 2], Q_blob_data[i + 3], head);
 }
 
+#if H3_SEGMENTED
+// Return the physical K/V pair and its row in [prefix, video, reference audio, audio] order.
+uint key_segment(inout uint row)
+{
+    if (row < uint(p.prefix_rows))
+        return 1;
+    row -= uint(p.prefix_rows);
+    if (row < uint(p.video_rows))
+        return 0;
+    if (row < uint(p.video_rows + p.reference_rows))
+    {
+        row -= uint(p.video_rows);
+        return 2;
+    }
+    row -= uint(p.reference_rows);
+    return 0;
+}
+
+uvec4 load_pk(uint head, uint row, uint col)
+{
+    if ((p.packs & 8u) == 0)
+        return PK_blob_data[p.PK_base + head * (uint(p.PK_cstep) / 8) + row * 16 + col];
+
+    const uint i = p.PK_base + (head / 4) * (uint(p.PK_cstep) / 2) + row * 64 + col * 4;
+    return gather_head(PK_blob_data[i], PK_blob_data[i + 1], PK_blob_data[i + 2], PK_blob_data[i + 3], head);
+}
+
+uvec4 load_pv(uint head, uint row, uint col)
+{
+    if ((p.packs & 16u) == 0)
+        return PV_blob_data[p.PV_base + head * (uint(p.PV_cstep) / 8) + row * 16 + col];
+
+    const uint i = p.PV_base + (head / 4) * (uint(p.PV_cstep) / 2) + row * 64 + col * 4;
+    return gather_head(PV_blob_data[i], PV_blob_data[i + 1], PV_blob_data[i + 2], PV_blob_data[i + 3], head);
+}
+
+uvec4 load_rk(uint head, uint row, uint col)
+{
+    if ((p.packs & 32u) == 0)
+        return RK_blob_data[p.RK_base + head * (uint(p.RK_cstep) / 8) + row * 16 + col];
+
+    const uint i = p.RK_base + (head / 4) * (uint(p.RK_cstep) / 2) + row * 64 + col * 4;
+    return gather_head(RK_blob_data[i], RK_blob_data[i + 1], RK_blob_data[i + 2], RK_blob_data[i + 3], head);
+}
+
+uvec4 load_rv(uint head, uint row, uint col)
+{
+    if ((p.packs & 64u) == 0)
+        return RV_blob_data[p.RV_base + head * (uint(p.RV_cstep) / 8) + row * 16 + col];
+
+    const uint i = p.RV_base + (head / 4) * (uint(p.RV_cstep) / 2) + row * 64 + col * 4;
+    return gather_head(RV_blob_data[i], RV_blob_data[i + 1], RV_blob_data[i + 2], RV_blob_data[i + 3], head);
+}
+
+#endif
+
 uvec4 load_k(uint head, uint row, uint col)
 {
+#if H3_SEGMENTED
+    const uint segment = key_segment(row);
+    if (segment == 1)
+        return load_pk(head, row, col);
+    if (segment == 2)
+        return load_rk(head, row, col);
+#endif
     if ((p.packs & 2u) == 0)
         return K_blob_data[p.K_base + head * (uint(p.K_cstep) / 8) + row * 16 + col];
 
@@ -96,6 +181,13 @@ uvec4 load_k(uint head, uint row, uint col)
 
 uvec4 load_v(uint head, uint row, uint col)
 {
+#if H3_SEGMENTED
+    const uint segment = key_segment(row);
+    if (segment == 1)
+        return load_pv(head, row, col);
+    if (segment == 2)
+        return load_rv(head, row, col);
+#endif
     if ((p.packs & 4u) == 0)
         return V_blob_data[p.V_base + head * (uint(p.V_cstep) / 8) + row * 16 + col];
 

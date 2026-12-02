@@ -341,36 +341,39 @@ void main()
 
             barrier();
 
-            const uint threads_per_row = local_size / M;
-            const uint row_id = li / threads_per_row;
-            const uint lane = li % threads_per_row;
+            [[unroll]] for (uint zr = 0; zr < M / UNROLL_WG_M; zr++)
+            {
+                const uint threads_per_row = subgroup_size;
+                const uint row_id = zr * UNROLL_WG_M + gl_SubgroupID;
+                const uint lane = gl_SubgroupInvocationID;
 
-            const uint gm = wgi * M + row_id;
-            float tile_max = -3.402823e+38f;
-            for (uint col = lane; col < N; col += threads_per_row)
-            {
-                if (gm < p.src_seqlen && j * N + col < p.dst_seqlen)
-                    tile_max = max(tile_max, tmp_s[row_id * Np + col]);
-            }
-            tile_max = subgroupMax(tile_max);
-            const float old_max = smem_row_max[row_id];
-            const float new_max = max(old_max, tile_max);
-            const float correction = exp(old_max - new_max);
-            float tile_sum = 0.f;
-            for (uint col = lane; col < N; col += threads_per_row)
-            {
-                float weight = 0.f;
-                if (gm < p.src_seqlen && j * N + col < p.dst_seqlen)
-                    weight = exp(tmp_s[row_id * Np + col] - new_max);
-                tmp_s[row_id * Np + col] = weight;
-                tile_sum += weight;
-            }
-            tile_sum = subgroupAdd(tile_sum);
-            if (subgroupElect())
-            {
-                smem_correction[row_id] = correction;
-                smem_row_max[row_id] = new_max;
-                smem_row_sum[row_id] = smem_row_sum[row_id] * correction + tile_sum;
+                const uint gm = wgi * M + row_id;
+                float tile_max = -3.402823e+38f;
+                for (uint col = lane; col < N; col += threads_per_row)
+                {
+                    if (gm < p.src_seqlen && j * N + col < p.dst_seqlen)
+                        tile_max = max(tile_max, tmp_s[row_id * Np + col]);
+                }
+                tile_max = subgroupMax(tile_max);
+                const float old_max = smem_row_max[row_id];
+                const float new_max = max(old_max, tile_max);
+                const float correction = exp(old_max - new_max);
+                float tile_sum = 0.f;
+                for (uint col = lane; col < N; col += threads_per_row)
+                {
+                    float weight = 0.f;
+                    if (gm < p.src_seqlen && j * N + col < p.dst_seqlen)
+                        weight = exp(tmp_s[row_id * Np + col] - new_max);
+                    tmp_s[row_id * Np + col] = weight;
+                    tile_sum += weight;
+                }
+                tile_sum = subgroupAdd(tile_sum);
+                if (subgroupElect())
+                {
+                    smem_correction[row_id] = correction;
+                    smem_row_max[row_id] = new_max;
+                    smem_row_sum[row_id] = smem_row_sum[row_id] * correction + tile_sum;
+                }
             }
             barrier();
         }

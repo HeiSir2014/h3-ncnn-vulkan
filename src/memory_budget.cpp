@@ -481,7 +481,7 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
         MemoryGraph inventory = *graph;
         if (component == Component::TransformerCore || component == Component::ReferenceTransformerCore)
         {
-            prepare_transformer_graph(error, inventory, requests.front().rough);
+            prepare_transformer_graph(error, inventory, requests.front().rough, 1024, 3, attention && attention->segmented);
             if (!error.empty())
                 return false;
         }
