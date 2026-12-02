@@ -353,9 +353,11 @@ bool attention_head_groups(const std::vector<AttentionPlane>& planes, int keys, 
 
     // Check every window up front. Its alignment prefix may change at each row start.
     std::array<AttentionBinding, 8> bindings;
+    std::array<int, kDiTHeads> remaining;
+    remaining.fill(head_limit);
     for (int head = 0; head < kDiTHeads;)
     {
-        int count = std::min(head_limit, kDiTHeads - head);
+        int count = std::min(remaining[head], kDiTHeads - head);
         for (; count >= pack; count -= pack)
         {
             // Packing reads complete source planes and writes a tight group of heads.
@@ -395,9 +397,15 @@ bool attention_head_groups(const std::vector<AttentionPlane>& planes, int keys, 
         }
         if (count < pack)
         {
-            head_counts.clear();
-            return false;
+            // A smaller preceding group may put the next Packing view on an aligned offset.
+            remaining[head] = 0;
+            if (head_counts.empty())
+                return false;
+            head -= head_counts.back();
+            head_counts.pop_back();
+            continue;
         }
+        remaining[head] = count - pack;
         head_counts.push_back(count);
         head += count;
     }
