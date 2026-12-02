@@ -13,9 +13,11 @@
 #include <layer.h>
 #include <net.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <thread>
 
 namespace h3
 {
@@ -134,14 +136,31 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
     const auto& plan = memory_plan_.stages[static_cast<size_t>(component)].selected;
     if (plan.vram)
     {
-        const auto available = query_memory(error, device());
-        if (!error.empty())
-            return nullptr;
-        if (available.vram_available < plan.vram || available.ram_available < plan.ram
-            || available.host_visible_available < plan.host_visible
-            || (available.shared_heap && available.ram_available < plan.ram + plan.vram))
+        for (int attempt = 0; ; attempt++)
         {
-            error = std::string("available memory fell below the planned peak for ") + component_name(component);
+            const auto available = query_memory(error, device());
+            if (!error.empty())
+                return nullptr;
+            const uint64_t ram = available.shared_heap ? plan.ram + plan.vram : plan.ram;
+            if (available.ram_available >= ram && available.vram_available >= plan.vram
+                && available.host_visible_available >= plan.host_visible)
+                break;
+
+            // The driver can update its heap budget after the previous net has been released.
+            if (attempt == 0 && loaded_ != Component::Count)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                continue;
+            }
+
+            char message[384];
+            std::snprintf(message, sizeof(message),
+                "available memory fell below the planned peak for %s (available/required bytes: "
+                "RAM %llu/%llu, VRAM %llu/%llu, host-visible %llu/%llu)",
+                component_name(component), (unsigned long long)available.ram_available, (unsigned long long)ram,
+                (unsigned long long)available.vram_available, (unsigned long long)plan.vram,
+                (unsigned long long)available.host_visible_available, (unsigned long long)plan.host_visible);
+            error = message;
             return nullptr;
         }
     }
