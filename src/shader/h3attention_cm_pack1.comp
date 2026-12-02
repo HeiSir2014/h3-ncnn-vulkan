@@ -304,7 +304,23 @@ void main()
             }
         }
 
-        // P = QK
+        // P = QK. Keep the next K fragment in registers during the multiply.
+        uvec4 prefetch_k[(UNROLL_P_N * N * Kd8 + local_size - 1) / local_size];
+        [[unroll]] for (uint q = 0; q < (UNROLL_P_N * N * Kd8 + local_size - 1) / local_size; q++)
+        {
+            const uint idx = q * local_size + li;
+            if (idx < UNROLL_P_N * N * Kd8)
+            {
+                const uint gn = j * N + idx / Kd8;
+                const uint gk = idx % Kd8;
+#if H3_SEGMENTED
+                prefetch_k[q] = gn < p.dst_seqlen ? load_k(gz, gn, gk, tile) : uvec4(0);
+#else
+                prefetch_k[q] = gn < p.dst_seqlen ? load_k(gz, gn, gk) : uvec4(0);
+#endif
+            }
+        }
+
         [[dont_unroll]] for (uint k = 0; k < embed_dim_d16; k++)
         {
             barrier();
@@ -327,29 +343,32 @@ void main()
                 tmp_q[((sgi * UNROLL_SG_M + zm) * M + row) * Kd8 + col] = v;
             }
 
-            // load K
-            [[unroll]] for (uint idx = li; idx < UNROLL_P_N * N * Kd8; idx += local_size)
+            [[unroll]] for (uint q = 0; q < (UNROLL_P_N * N * Kd8 + local_size - 1) / local_size; q++)
             {
-                const uint zp = idx / (N * Kd8);
-                const uint rowcol = idx % (N * Kd8);
-                const uint row = rowcol / Kd8;
-                const uint col = rowcol % Kd8;
-
-                const uint gn = (j + zp) * N + row;
-                const uint gk = k * Kd8 + col;
-
-                uvec4 v = uvec4(0);
-                if (gn < p.dst_seqlen)
-#if H3_SEGMENTED
-                    v = load_k(gz, gn, gk, tile);
-#else
-                    v = load_k(gz, gn, gk);
-#endif
-
-                tmp_k[(zp * N + row) * Kd8 + col] = v;
+                const uint idx = q * local_size + li;
+                if (idx < UNROLL_P_N * N * Kd8)
+                    tmp_k[idx] = prefetch_k[q];
             }
 
             barrier();
+
+            if (k + 1 < embed_dim_d16)
+            {
+                [[unroll]] for (uint q = 0; q < (UNROLL_P_N * N * Kd8 + local_size - 1) / local_size; q++)
+                {
+                    const uint idx = q * local_size + li;
+                    if (idx < UNROLL_P_N * N * Kd8)
+                    {
+                        const uint gn = j * N + idx / Kd8;
+                        const uint gk = (k + 1) * Kd8 + idx % Kd8;
+#if H3_SEGMENTED
+                        prefetch_k[q] = gn < p.dst_seqlen ? load_k(gz, gn, gk, tile) : uvec4(0);
+#else
+                        prefetch_k[q] = gn < p.dst_seqlen ? load_k(gz, gn, gk) : uvec4(0);
+#endif
+                    }
+                }
+            }
 
             coopmat<bfloat16_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA> qm[UNROLL_SG_M];
             coopmat<bfloat16_t, gl_ScopeSubgroup, K, N, gl_MatrixUseB> km;
@@ -619,33 +638,53 @@ void main()
         }
 #endif
 
-        // O += PV
+        // O += PV. Prefetch the next V fragment before consuming this one.
+        uvec4 prefetch_v[(UNROLL_P_N * K * Nd8 + local_size - 1) / local_size];
+        [[unroll]] for (uint q = 0; q < (UNROLL_P_N * K * Nd8 + local_size - 1) / local_size; q++)
+        {
+            const uint idx = q * local_size + li;
+            if (idx < UNROLL_P_N * K * Nd8)
+            {
+                const uint gn = j * N + idx / Nd8;
+                const uint gk = idx % Nd8;
+#if H3_SEGMENTED
+                prefetch_v[q] = gn < p.dst_seqlen ? load_v(gz, gn, gk, tile) : uvec4(0);
+#else
+                prefetch_v[q] = gn < p.dst_seqlen ? load_v(gz, gn, gk) : uvec4(0);
+#endif
+            }
+        }
+
         [[unroll]] for (uint c = 0; c < MAX_OUT_CHUNKS; c++)
         {
             barrier();
 
-            for (uint idx = li; idx < UNROLL_P_N * K * Nd8; idx += local_size)
+            [[unroll]] for (uint q = 0; q < (UNROLL_P_N * K * Nd8 + local_size - 1) / local_size; q++)
             {
-                const uint zp = idx / (K * Nd8);
-                const uint rowcol = idx % (K * Nd8);
-                const uint row = rowcol / Nd8;
-                const uint col = rowcol % Nd8;
-
-                const uint gn = (j + zp) * N + row;
-                const uint gk = c * Nd8 + col;
-
-                uvec4 v = uvec4(0);
-                if (gn < p.dst_seqlen)
-#if H3_SEGMENTED
-                    v = load_v(gz, gn, gk, tile);
-#else
-                    v = load_v(gz, gn, gk);
-#endif
-
-                tmp_v[(zp * N + row) * Nd8 + col] = v;
+                const uint idx = q * local_size + li;
+                if (idx < UNROLL_P_N * K * Nd8)
+                    tmp_v[idx] = prefetch_v[q];
             }
 
             barrier();
+
+            if (c + 1 < MAX_OUT_CHUNKS)
+            {
+                [[unroll]] for (uint q = 0; q < (UNROLL_P_N * K * Nd8 + local_size - 1) / local_size; q++)
+                {
+                    const uint idx = q * local_size + li;
+                    if (idx < UNROLL_P_N * K * Nd8)
+                    {
+                        const uint gn = j * N + idx / Nd8;
+                        const uint gk = (c + 1) * Nd8 + idx % Nd8;
+#if H3_SEGMENTED
+                        prefetch_v[q] = gn < p.dst_seqlen ? load_v(gz, gn, gk, tile) : uvec4(0);
+#else
+                        prefetch_v[q] = gn < p.dst_seqlen ? load_v(gz, gn, gk) : uvec4(0);
+#endif
+                    }
+                }
+            }
 
             // load V
             coopmat<bfloat16_t, gl_ScopeSubgroup, K, N, gl_MatrixUseB> vm;
@@ -673,7 +712,23 @@ void main()
             qkm[zm] = coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(0.f);
         }
 
-        // P = QK
+        // P = QK. Keep the next K fragment in registers during the multiply.
+        uvec4 prefetch_k[(N * Kd8 + local_size - 1) / local_size];
+        [[unroll]] for (uint q = 0; q < (N * Kd8 + local_size - 1) / local_size; q++)
+        {
+            const uint idx = q * local_size + li;
+            if (idx < N * Kd8)
+            {
+                const uint gn = j * N + idx / Kd8;
+                const uint gk = idx % Kd8;
+#if H3_SEGMENTED
+                prefetch_k[q] = gn < p.dst_seqlen ? load_k(gz, gn, gk, tile) : uvec4(0);
+#else
+                prefetch_k[q] = gn < p.dst_seqlen ? load_k(gz, gn, gk) : uvec4(0);
+#endif
+            }
+        }
+
         for (uint k = 0; k < embed_dim_d16; k++)
         {
             barrier();
@@ -696,27 +751,32 @@ void main()
                 tmp_q[((sgi * UNROLL_SG_M + zm) * M + row) * Kd8 + col] = v;
             }
 
-            // load K
-            [[unroll]] for (uint idx = li; idx < N * Kd8; idx += local_size)
+            [[unroll]] for (uint q = 0; q < (N * Kd8 + local_size - 1) / local_size; q++)
             {
-                const uint row = idx / Kd8;
-                const uint col = idx % Kd8;
-
-                const uint gn = j * N + row;
-                const uint gk = k * Kd8 + col;
-
-                uvec4 v = uvec4(0);
-                if (gn < p.dst_seqlen)
-#if H3_SEGMENTED
-                    v = load_k(gz, gn, gk, tile);
-#else
-                    v = load_k(gz, gn, gk);
-#endif
-
-                tmp_k[row * Kd8 + col] = v;
+                const uint idx = q * local_size + li;
+                if (idx < N * Kd8)
+                    tmp_k[idx] = prefetch_k[q];
             }
 
             barrier();
+
+            if (k + 1 < embed_dim_d16)
+            {
+                [[unroll]] for (uint q = 0; q < (N * Kd8 + local_size - 1) / local_size; q++)
+                {
+                    const uint idx = q * local_size + li;
+                    if (idx < N * Kd8)
+                    {
+                        const uint gn = j * N + idx / Kd8;
+                        const uint gk = (k + 1) * Kd8 + idx % Kd8;
+#if H3_SEGMENTED
+                        prefetch_k[q] = gn < p.dst_seqlen ? load_k(gz, gn, gk, tile) : uvec4(0);
+#else
+                        prefetch_k[q] = gn < p.dst_seqlen ? load_k(gz, gn, gk) : uvec4(0);
+#endif
+                    }
+                }
+            }
 
             coopmat<bfloat16_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA> qm;
             coopmat<bfloat16_t, gl_ScopeSubgroup, K, N, gl_MatrixUseB> km;
@@ -947,31 +1007,53 @@ void main()
         }
 #endif
 
-        // O += PV
+        // O += PV. Prefetch the next V fragment before consuming this one.
+        uvec4 prefetch_v[(K * Nd8 + local_size - 1) / local_size];
+        [[unroll]] for (uint q = 0; q < (K * Nd8 + local_size - 1) / local_size; q++)
+        {
+            const uint idx = q * local_size + li;
+            if (idx < K * Nd8)
+            {
+                const uint gn = j * N + idx / Nd8;
+                const uint gk = idx % Nd8;
+#if H3_SEGMENTED
+                prefetch_v[q] = gn < p.dst_seqlen ? load_v(gz, gn, gk, tile) : uvec4(0);
+#else
+                prefetch_v[q] = gn < p.dst_seqlen ? load_v(gz, gn, gk) : uvec4(0);
+#endif
+            }
+        }
+
         [[unroll]] for (uint c = 0; c < MAX_OUT_CHUNKS; c++)
         {
             barrier();
 
-            [[unroll]] for (uint idx = li; idx < K * Nd8; idx += local_size)
+            [[unroll]] for (uint q = 0; q < (K * Nd8 + local_size - 1) / local_size; q++)
             {
-                const uint row = idx / Nd8;
-                const uint col = idx % Nd8;
-
-                const uint gn = j * N + row;
-                const uint gk = c * Nd8 + col;
-
-                uvec4 v = uvec4(0);
-                if (gn < p.dst_seqlen)
-#if H3_SEGMENTED
-                    v = load_v(gz, gn, gk, tile);
-#else
-                    v = load_v(gz, gn, gk);
-#endif
-
-                tmp_v[row * Nd8 + col] = v;
+                const uint idx = q * local_size + li;
+                if (idx < K * Nd8)
+                    tmp_v[idx] = prefetch_v[q];
             }
 
             barrier();
+
+            if (c + 1 < MAX_OUT_CHUNKS)
+            {
+                [[unroll]] for (uint q = 0; q < (K * Nd8 + local_size - 1) / local_size; q++)
+                {
+                    const uint idx = q * local_size + li;
+                    if (idx < K * Nd8)
+                    {
+                        const uint gn = j * N + idx / Nd8;
+                        const uint gk = (c + 1) * Nd8 + idx % Nd8;
+#if H3_SEGMENTED
+                        prefetch_v[q] = gn < p.dst_seqlen ? load_v(gz, gn, gk, tile) : uvec4(0);
+#else
+                        prefetch_v[q] = gn < p.dst_seqlen ? load_v(gz, gn, gk) : uvec4(0);
+#endif
+                    }
+                }
+            }
 
             // load V
             coopmat<bfloat16_t, gl_ScopeSubgroup, K, N, gl_MatrixUseB> vm;
