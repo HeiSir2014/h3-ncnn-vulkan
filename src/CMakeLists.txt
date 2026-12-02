@@ -44,7 +44,7 @@ add_executable(h3-ncnn-vulkan
     reference_input.cpp
     pipeline.cpp)
 # Embed the GLSL sources so installed binaries can compile for the selected device.
-foreach(shader h3ffn h3ffn_sg h3ffn_cm h3attention h3attention_sg h3attention_cm)
+foreach(shader h3ffn h3ffn_sg h3ffn_cm h3attention h3attention_sg h3attention_cm h3attention_cm_pack1)
     set(source "${CMAKE_CURRENT_SOURCE_DIR}/shader/${shader}.comp")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
     file(READ "${source}" ${shader})

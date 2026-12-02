@@ -219,27 +219,16 @@ const char* component_name(Component component)
     return "";
 }
 
-MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn::VulkanDevice* device,
+static MemoryPlan plan_attention_memory(std::string& error, const std::string& model, const ncnn::VulkanDevice* device,
     const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate,
-    const AttentionKernels* attention)
+    const AttentionKernels* attention, bool unpack)
 {
-    if (attention && attention->prefer_native)
-    {
-        // Try the faster native Flash graph first. Direct attention may still fit
-        // when unpacking heads and materializing reference K/V exceed the budget.
-        std::string native_error;
-        auto native = plan_memory(native_error, model, device, workloads, ram_budget, vram_budget, estimate, nullptr);
-        if (native_error.empty() && native.feasible)
-        {
-            native.native_attention = true;
-            return native;
-        }
-    }
     const auto available = query_memory(error, device);
     if (!error.empty())
         return {};
 
     MemoryPlan result;
+    result.unpack_attention = unpack;
     result.ram_budget = ram_budget ? (estimate ? ram_budget : std::min(ram_budget, available.ram_available))
                                    : available.ram_available;
     result.vram_budget = vram_budget ? (estimate ? vram_budget : std::min(vram_budget, available.vram_available))
@@ -250,7 +239,10 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
         query_allocation_layout(device, false), query_allocation_layout(device, true)
     };
     if (attention && attention->contiguous)
+    {
         layouts[1].direct_attention = attention_dispatch_limits(*attention, device);
+        layouts[1].direct_attention.unpack = unpack;
+    }
 
     for (size_t i = 0; i < workloads.size(); i++)
     {
@@ -428,6 +420,8 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
 
         if (rough)
         {
+            dit.kv_prefix_rows = prefix;
+            dit.kv_cached_audio = audio_prefix;
             auto reuse = dit;
             reuse.executions = w.rough_mode == 3 ? dit.executions - 1 : dit.executions / 2;
             dit.executions -= reuse.executions;
@@ -438,7 +432,6 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
             reuse.kv_full_rows = rows;
             reuse.kv_active_video = active_video;
             reuse.kv_active_audio = active_audio;
-            reuse.kv_cached_audio = audio_prefix;
             reuse.inputs.erase("text");
             reuse.inputs.find("video")->second.dimensions[1] = active_video;
             reuse.inputs.find("audio")->second.dimensions[1] = queries - active_video;
@@ -702,6 +695,39 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
             return {};
 
     return result;
+}
+
+MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn::VulkanDevice* device,
+    const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate,
+    const AttentionKernels* attention)
+{
+    if (attention && attention->prefer_unpacked)
+    {
+        const bool grouped = attention->unpacked && (!attention->cache || attention->unpacked_segmented);
+        // Compact direct inputs need fewer temporary heads. Try them if the faster
+        // grouped Flash path exceeds the budget or a descriptor cannot be packed.
+        std::string preferred_error;
+        auto preferred = plan_attention_memory(preferred_error, model, device, workloads, ram_budget, vram_budget,
+            estimate, grouped ? attention : nullptr, grouped);
+        if (preferred_error.empty() && preferred.feasible)
+        {
+            preferred.native_attention = !grouped;
+            if (!estimate)
+                return preferred;
+        }
+        auto compact = plan_attention_memory(error, model, device, workloads, ram_budget, vram_budget, estimate, attention, false);
+        if (!preferred_error.empty() || !preferred.feasible)
+            return compact;
+        if (error.empty())
+        {
+            for (size_t i = 0; i < preferred.stages.size(); i++)
+                if (compact.stages[i].minimum.vram < preferred.stages[i].minimum.vram)
+                    preferred.stages[i].minimum = compact.stages[i].minimum;
+        }
+        error.clear();
+        return preferred;
+    }
+    return plan_attention_memory(error, model, device, workloads, ram_budget, vram_budget, estimate, attention, false);
 }
 
 void print_memory_plan(const MemoryPlan& plan, bool estimate)

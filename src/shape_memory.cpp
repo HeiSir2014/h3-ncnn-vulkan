@@ -1094,21 +1094,53 @@ private:
                     }
                     valid_keys = int(full);
                     const uint64_t prefix = full - request_.kv_active_video - request_.kv_active_audio - request_.kv_cached_audio;
-                    // Crop packs the 56 head channels into four at refresh.
+                    const unsigned cache_pack = layout_.direct_attention.unpack ? 1 : 4;
                     for (uint64_t rows : { prefix, request_.kv_cached_audio })
-                        planes.insert(planes.end(), 2, plane(rows, 4));
+                        planes.insert(planes.end(), 2, plane(rows, cache_pack));
                 }
                 else if (!storage_buffer_fits(error, layout_, k.storage_bytes(error), node.name + " key cache crop")
                     || !storage_buffer_fits(error, layout_, v.storage_bytes(error), node.name + " value cache crop"))
                     return;
             }
             std::vector<int> groups;
-            if (!attention_head_groups(planes, valid_keys, layout_.direct_attention, groups))
+            auto limits = layout_.direct_attention;
+            if (!attention_head_groups(planes, valid_keys, limits, groups))
             {
-                error = node.name + " has no legal attention head and query group for this device";
-                return;
+                limits.unpack = false;
+                if (!attention_head_groups(planes, valid_keys, limits, groups))
+                {
+                    error = node.name + " has no legal attention head and query group for this device";
+                    return;
+                }
+            }
+            if (layout_.direct_attention.unpack && node.integer(error, 19, -1) >= 0 && !request_.kv_full_rows)
+            {
+                // The cache owns the final pack1 planes. The refresh Crop writes
+                // a temporary pack4 plane before converting it into the cache.
+                for (int i = 0; i < 2; i++)
+                    for (uint64_t rows : {request_.kv_prefix_rows, request_.kv_cached_audio})
+                        if (rows)
+                        {
+                            auto crop = allocate(error, shape({kDiTHeadWidth, rows, kDiTHeads}, 2, true), node.name + " cache crop");
+                            if (!error.empty())
+                                return;
+                            release(error, crop);
+                        }
             }
             result.push_back(allocate(error, out[0], node.name, false));
+            if (limits.unpack)
+                for (int count : groups)
+                {
+                    std::vector<Value> copies;
+                    for (const auto& p : planes)
+                        if (p.rows && p.pack == 4)
+                            copies.push_back(allocate(error, shape({kDiTHeadWidth, uint64_t(p.rows), uint64_t(count)}, 2, false),
+                                node.name + " head unpack"));
+                    if (!error.empty())
+                        return;
+                    for (auto& copy : copies)
+                        release(error, copy);
+                }
             return;
         }
         for (const auto& s : input)

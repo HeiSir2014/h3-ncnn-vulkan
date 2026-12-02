@@ -114,6 +114,7 @@ struct GraphMemoryRequest
     std::map<std::string, MemoryShape> inputs;
     std::set<std::string> raw_inputs;
     uint64_t kv_full_rows = 0;
+    uint64_t kv_prefix_rows = 0;
     uint64_t kv_active_video = 0;
     uint64_t kv_active_audio = 0;
     uint64_t kv_cached_audio = 0;

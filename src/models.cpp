@@ -113,6 +113,12 @@ H3ModelSet::~H3ModelSet()
         ncnn::destroy_gpu_instance();
 }
 
+void H3ModelSet::set_memory_plan(MemoryPlan plan)
+{
+    attention_->use_unpacked = plan.unpack_attention;
+    memory_plan_ = std::move(plan);
+}
+
 const ncnn::VulkanDevice* H3ModelSet::device() const
 {
     return ncnn::get_gpu_device(gpu_);

@@ -37,7 +37,7 @@ public:
     void release();
     void set_lora(const Lora* lora) { lora_ = lora; }
     const Lora* lora() const { return lora_; }
-    void set_memory_plan(MemoryPlan plan) { memory_plan_ = std::move(plan); }
+    void set_memory_plan(MemoryPlan plan);
 
 private:
     std::string directory_;

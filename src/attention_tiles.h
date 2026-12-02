@@ -31,7 +31,10 @@ struct AttentionKernels
 
     std::unique_ptr<ncnn::Pipeline> contiguous;
     std::unique_ptr<ncnn::Pipeline> segmented;
-    bool prefer_native = false;
+    std::unique_ptr<ncnn::Pipeline> unpacked;
+    std::unique_ptr<ncnn::Pipeline> unpacked_segmented;
+    bool prefer_unpacked = false;
+    bool use_unpacked = false;
     int query_tile = 0;
     int threads = 0;
     ReferenceKVCache* cache = nullptr;
@@ -49,6 +52,7 @@ struct AttentionDispatchLimits
     uint64_t alignment = 0, range = 0;
     uint32_t max_x = 0, max_z = 0;
     int tile = 0, threads = 0;
+    bool unpack = false;
 };
 
 // Order: Q, active K/V, output, optionally prefix K/V and reference audio K/V.

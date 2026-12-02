@@ -65,6 +65,7 @@ struct MemoryPlan
     uint64_t vram_budget = 0;
     uint64_t kv_bytes = 0;
     bool native_attention = false;
+    bool unpack_attention = false;
     bool feasible = true;
     std::string failure;
 };
