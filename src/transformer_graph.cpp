@@ -83,7 +83,7 @@ bool parameter_enabled(const MemoryNode& node, int key)
 bool tiled_attention(const MemoryNode& node)
 {
     return node.type == "SDPA" && node.inputs.size() == 3 && node.outputs.size() == 1 && !parameter_enabled(node, 5)
-        && !parameter_enabled(node, 7) && !parameter_enabled(node, 18);
+        && !parameter_enabled(node, 7) && !parameter_enabled(node, 18) && !node.parameters.count(19);
 }
 
 void segment_reference_kv(std::vector<MemoryNode>& nodes)
@@ -101,9 +101,10 @@ void segment_reference_kv(std::vector<MemoryNode>& nodes)
             || cache.outputs.size() != 2 || attention.inputs[1] != cache.outputs[0] || attention.inputs[2] != cache.outputs[1])
             continue;
         if (uses[cache.inputs[0]] != 1 || uses[cache.inputs[1]] != 1 || uses[cache.outputs[0]] != 1
-            || uses[cache.outputs[1]] != 1 || attention.parameters.count(19))
+            || uses[cache.outputs[1]] != 1)
             continue;
 
+        attention.type = "H3AttentionTiles";
         attention.inputs[1] = cache.inputs[0];
         attention.inputs[2] = cache.inputs[1];
         attention.parameters[19] = cache.parameters.at(0);
