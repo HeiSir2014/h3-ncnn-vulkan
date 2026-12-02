@@ -157,6 +157,9 @@ uint key_span(uint row, out int offset, out uint end)
 #endif
 
 const uint Kd8 = K / 8;
+const uint row_lanes = subgroup_size * UNROLL_WG_M / M;
+const uint native_lanes = subgroup_size < N ? subgroup_size : N;
+const uint values_per_lane = (native_lanes + row_lanes - 1) / row_lanes;
 const uint Nd8 = N / 8;
 
 // avoid bank conflict
@@ -386,23 +389,40 @@ void main()
             barrier();
 
             // exp(val - new_max), partial sum
-            float local_sum = 0.f;
+            float values[values_per_lane];
             if (row_id < M)
             {
                 const uint gm = wgi * M + row_id;
                 const float new_max = smem_row_max[row_id];
-
-                for (uint col = lane; col < N; col += threads_per_row)
+                [[unroll]] for (uint i = 0; i < values_per_lane; i++)
                 {
-                    float val = 0.f;
-                    if (gm < p.src_seqlen && (j * N + col) < p.dst_seqlen)
+                    const uint first_col = lane + i * threads_per_row;
+                    float sum = 0.f;
+                    if (first_col < native_lanes)
                     {
-                        val = exp(tmp_s[row_id * Np + col] - new_max);
+                        // Accumulate the columns owned by one lane of the ncnn Flash shader.
+                        [[unroll]] for (uint jcol = 0; jcol < (N + subgroup_size - 1) / subgroup_size; jcol++)
+                        {
+                            const uint col = first_col + jcol * subgroup_size;
+                            if (col < N)
+                            {
+                                float val = 0.f;
+                                if (gm < p.src_seqlen && (j * N + col) < p.dst_seqlen)
+                                    val = exp(tmp_s[row_id * Np + col] - new_max);
+                                tmp_s[row_id * Np + col] = val;
+                                sum += val;
+                            }
+                        }
                     }
-                    tmp_s[row_id * Np + col] = val;
-                    local_sum += val;
+                    values[i] = sum;
                 }
-                tmp_scratch[row_id * threads_per_row + lane] = local_sum;
+                // Reduce the private columns in the same tree order as the shared lanes.
+                [[unroll]] for (uint n = values_per_lane / 2; n > 0; n >>= 1)
+                {
+                    [[unroll]] for (uint i = 0; i < n; i++)
+                        values[i] += values[i + n];
+                }
+                tmp_scratch[row_id * threads_per_row + lane] = values[0];
             }
 
             barrier();
