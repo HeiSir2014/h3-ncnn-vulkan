@@ -221,10 +221,10 @@ int ReferenceKVCache::forward(int index, const std::vector<ncnn::VkMat>& inputs,
         }
         else if (value.h != active_rows)
         {
-            ncnn::VkMat active;
-            if (!slice_rows(crop, value, 0, active_rows, active, command, options))
-                return -100;
-            parts[1] = active;
+            // Concat reads h rows per head using the original channel stride.
+            // The prefix starts at the same aligned offset as the padded input.
+            parts[1].h = active_rows;
+            parts[1].nstep = (size_t(value.c) - 1) * value.cstep + size_t(active_rows) * value.w;
         }
         std::vector<ncnn::VkMat> joined(1);
         if (concat.forward(parts, joined, command, options) || joined[0].empty())

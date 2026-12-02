@@ -78,6 +78,10 @@ struct AllocationLayout
     std::function<uint64_t(std::string&, uint64_t, bool)> memory_requirement;
     uint64_t allocation_bytes(std::string& error, uint64_t size, bool staging = false) const;
 };
+struct BufferRange
+{
+    uint64_t offset, bytes;
+};
 // Same first-fit splitting/coalescing and block sizing as VkBlobAllocator.
 // It stores offsets and byte counts only, never tensor payloads.
 class AllocationPool
@@ -91,19 +95,15 @@ public:
     uint64_t peak_live_bytes() const;
 
 private:
-    struct Range
-    {
-        uint64_t offset, bytes;
-    };
     struct Allocation
     {
         size_t block;
-        Range range;
+        BufferRange range;
         bool active;
     };
     AllocationLayout layout_;
     uint64_t block_size_, allocated_ = 0, live_ = 0, peak_live_ = 0;
-    std::vector<std::vector<Range>> free_;
+    std::vector<std::vector<BufferRange>> free_;
     std::vector<Allocation> allocations_;
 };
 struct GraphMemoryRequest

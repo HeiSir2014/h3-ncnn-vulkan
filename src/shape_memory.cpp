@@ -17,6 +17,36 @@ namespace h3
 namespace
 {
 constexpr uint64_t MiB = 1024 * 1024;
+void release_range(std::vector<BufferRange>& ranges, BufferRange value)
+{
+    // VkBlobAllocator searches ranges in insertion order on the next allocation.
+    auto left = ranges.end(), right = ranges.end();
+    for (auto it = ranges.begin(); it != ranges.end(); ++it)
+    {
+        if (it->offset + it->bytes == value.offset)
+            left = it;
+        else if (value.offset + value.bytes == it->offset)
+            right = it;
+    }
+    if (left != ranges.end())
+    {
+        left->bytes += value.bytes;
+        if (right != ranges.end())
+        {
+            left->bytes += right->bytes;
+            ranges.erase(right);
+        }
+    }
+    else if (right != ranges.end())
+    {
+        right->offset = value.offset;
+        right->bytes += value.bytes;
+    }
+    else if (value.offset == 0)
+        ranges.insert(ranges.begin(), value);
+    else
+        ranges.push_back(value);
+}
 uint64_t add(std::string& error, uint64_t a, uint64_t b)
 {
     if (a > std::numeric_limits<uint64_t>::max() - b)
@@ -1294,7 +1324,7 @@ private:
         if (layout_.gpu)
             for (size_t i = 0; i < input_shapes.size(); i++)
             {
-                auto desired = node.type == "H3AttentionTiles" || node.type == "H3FFN"
+                auto desired = node.type == "Gemm" || node.type == "H3AttentionTiles" || node.type == "H3FFN"
                     ? input_shapes[i] : input_shapes[i].packed(node.type != "SDPA");
                 if (layout_.bf16 && (node.integer(error, 31) & 4) && node.type != "Packing")
                     desired.scalar_bytes = 4;
@@ -1342,7 +1372,6 @@ private:
                     result.push_back(alias(error, inputs[i]));
                     continue;
                 }
-                const uint64_t active = request_.kv_active_video + request_.kv_active_audio;
                 std::vector<Value> slices;
                 auto shape = input_shapes[i];
                 if (request_.kv_has_cached_audio)
@@ -1351,11 +1380,6 @@ private:
                     slices.push_back(allocate(error, shape, node.name + " generated video K/V"));
                     shape.dimensions[1] = request_.kv_active_audio;
                     slices.push_back(allocate(error, shape, node.name + " generated audio K/V"));
-                }
-                else if (active != shape.dimensions[1])
-                {
-                    shape.dimensions[1] = active;
-                    slices.push_back(allocate(error, shape, node.name + " cropped padding K/V"));
                 }
                 shape.dimensions[1] = request_.kv_full_rows;
                 result.push_back(allocate(error, shape, node.name + " concatenated K/V"));
@@ -2141,7 +2165,7 @@ size_t AllocationPool::allocate(std::string& error, uint64_t bytes)
         for (auto range = free_[i].begin(); range != free_[i].end(); ++range)
             if (range->bytes >= bytes)
             {
-                const Range chosen { range->offset, bytes };
+                const BufferRange chosen { range->offset, bytes };
                 range->offset += bytes;
                 range->bytes -= bytes;
                 if (!range->bytes)
@@ -2187,17 +2211,7 @@ void AllocationPool::release(std::string& error, size_t id)
     if (!error.empty())
         return;
 
-    ranges.push_back(value.range);
-    std::sort(ranges.begin(), ranges.end(), [](const Range& a, const Range& b) { return a.offset < b.offset; });
-
-    for (size_t i = 1; i < ranges.size();)
-        if (ranges[i - 1].offset + ranges[i - 1].bytes == ranges[i].offset)
-        {
-            ranges[i - 1].bytes += ranges[i].bytes;
-            ranges.erase(ranges.begin() + static_cast<std::ptrdiff_t>(i));
-        }
-        else
-            i++;
+    release_range(ranges, value.range);
 }
 uint64_t AllocationPool::allocated_bytes() const
 {
@@ -2583,7 +2597,7 @@ struct StreamRange
 struct StreamBlock
 {
     uint64_t capacity;
-    std::vector<std::pair<uint64_t, uint64_t>> free;
+    std::vector<BufferRange> free;
 };
 struct StreamState
 {
@@ -2595,17 +2609,7 @@ struct StreamState
         if (!error.empty())
             return;
 
-        ranges.emplace_back(value.offset, value.bytes);
-        std::sort(ranges.begin(), ranges.end());
-
-        for (size_t i = 1; i < ranges.size();)
-            if (ranges[i - 1].first + ranges[i - 1].second == ranges[i].first)
-            {
-                ranges[i - 1].second += ranges[i].second;
-                ranges.erase(ranges.begin() + static_cast<std::ptrdiff_t>(i));
-            }
-            else
-                i++;
+        release_range(ranges, { value.offset, value.bytes });
     }
     StreamRange allocate(std::string& error, uint64_t bytes, const AllocationLayout& layout)
     {
@@ -2615,19 +2619,19 @@ struct StreamState
 
         for (size_t block = 0; block < blocks.size(); block++)
             for (auto range = blocks[block].free.begin(); range != blocks[block].free.end(); ++range)
-                if (range->second >= bytes)
+                if (range->bytes >= bytes)
                 {
-                    const StreamRange result { block, range->first, bytes };
-                    range->first += bytes;
-                    range->second -= bytes;
-                    if (!range->second)
+                    const StreamRange result { block, range->offset, bytes };
+                    range->offset += bytes;
+                    range->bytes -= bytes;
+                    if (!range->bytes)
                         blocks[block].free.erase(range);
                     return result;
                 }
         const uint64_t capacity = std::max<uint64_t>(16 * MiB, bytes);
         blocks.push_back({ capacity, {} });
         if (capacity > bytes)
-            blocks.back().free.emplace_back(bytes, capacity - bytes);
+            blocks.back().free.push_back({ bytes, capacity - bytes });
         return { blocks.size() - 1, 0, bytes };
     }
     std::string key() const
@@ -2645,9 +2649,9 @@ struct StreamState
 
             for (const auto& range : block.free)
             {
-                append(range.first);
+                append(range.offset);
 
-                append(range.second);
+                append(range.bytes);
             }
         }
         append(current.size());
