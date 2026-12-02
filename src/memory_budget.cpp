@@ -223,6 +223,18 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
     const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate,
     const AttentionKernels* attention)
 {
+    if (attention && attention->prefer_native)
+    {
+        // Try the faster native Flash graph first. Direct attention may still fit
+        // when unpacking heads and materializing reference K/V exceed the budget.
+        std::string native_error;
+        auto native = plan_memory(native_error, model, device, workloads, ram_budget, vram_budget, estimate, nullptr);
+        if (native_error.empty() && native.feasible)
+        {
+            native.native_attention = true;
+            return native;
+        }
+    }
     const auto available = query_memory(error, device);
     if (!error.empty())
         return {};

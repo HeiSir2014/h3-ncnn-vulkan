@@ -190,12 +190,13 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
         auto graph = *core;
         if (transformer)
         {
-            if (!register_transformer_tiles(*net, attention_.get()))
+            auto* attention = memory_plan_.native_attention ? nullptr : attention_.get();
+            if (!register_transformer_tiles(*net, attention))
             {
                 error = "cannot register transformer tiles";
                 return nullptr;
             }
-            prepare_transformer_graph(error, graph, rough, plan.ffn_rows, plan.ffn_keep_weights, bool(attention_->segmented));
+            prepare_transformer_graph(error, graph, rough, plan.ffn_rows, plan.ffn_keep_weights, attention && attention->segmented);
             if (!error.empty())
                 return nullptr;
         }

@@ -30,6 +30,7 @@ struct AttentionKernels
 
     std::unique_ptr<ncnn::Pipeline> contiguous;
     std::unique_ptr<ncnn::Pipeline> segmented;
+    bool prefer_native = false;
     int query_tile = 0;
     int threads = 0;
     ReferenceKVCache* cache = nullptr;

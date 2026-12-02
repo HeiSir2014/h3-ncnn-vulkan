@@ -100,7 +100,20 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
                     + 4ull * rows * ((pn + 1) * n + 3);
                 if (shared <= limits.maxComputeSharedMemorySize && unsigned(wm) <= info.max_compute_workgroup_subgroups()
                     && compile(attention_cm_shader, sg * wm, sg, rows, { m, n, k, sg, sm, wm, kDiTHeadWidth / n, pn }))
+                {
+                    // Native Flash with unpacked heads is faster with shared-memory score reductions.
+                    const auto has_fragment_ops = [](const auto& f)
+                    {
+                        return f.cooperativeMatrixReductions && f.cooperativeMatrixPerElementOperations
+                            && f.cooperativeMatrixConversions;
+                    };
+                    const bool fragment_ops = info.support_VK_EXT_cooperative_matrix_maintenance1()
+                        ? has_fragment_ops(info.queryCooperativeMatrixMaintenance1Features())
+                        : info.support_VK_NV_cooperative_matrix2() && info.queryMaintenance4Features().maintenance4
+                            && has_fragment_ops(info.queryCooperativeMatrix2FeaturesNV());
+                    kernels.prefer_native = !fragment_ops;
                     return;
+                }
                 if (pn > 1)
                     pn /= 2;
                 else if (wm > 1)
