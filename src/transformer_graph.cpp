@@ -3,6 +3,7 @@
 #include "transformer_tiles.h"
 #include "h3_config.h"
 
+#include <algorithm>
 #include <sstream>
 
 namespace h3
@@ -73,7 +74,45 @@ bool add_fanout(std::string& error, MemoryGraph& result, std::vector<MemoryNode>
     return true;
 }
 
-MemoryGraph make_rough_graph(std::string& error, const MemoryGraph& core)
+bool parameter_enabled(const MemoryNode& node, int key)
+{
+    const auto it = node.parameters.find(key);
+    return it != node.parameters.end() && it->second != "0";
+}
+
+bool tiled_attention(const MemoryNode& node)
+{
+    return node.type == "SDPA" && node.inputs.size() == 3 && node.outputs.size() == 1 && !parameter_enabled(node, 5)
+        && !parameter_enabled(node, 7) && !parameter_enabled(node, 18);
+}
+
+void segment_reference_kv(std::vector<MemoryNode>& nodes)
+{
+    std::map<std::string, size_t> uses;
+    for (const auto& node : nodes)
+        for (const auto& input : node.inputs)
+            uses[input]++;
+
+    for (size_t i = 0; i + 1 < nodes.size(); i++)
+    {
+        auto& cache = nodes[i];
+        auto& attention = nodes[i + 1];
+        if (cache.type != "H3ReferenceKV" || !tiled_attention(attention) || cache.inputs.size() != 2
+            || cache.outputs.size() != 2 || attention.inputs[1] != cache.outputs[0] || attention.inputs[2] != cache.outputs[1])
+            continue;
+        if (uses[cache.inputs[0]] != 1 || uses[cache.inputs[1]] != 1 || uses[cache.outputs[0]] != 1
+            || uses[cache.outputs[1]] != 1 || attention.parameters.count(19))
+            continue;
+
+        attention.inputs[1] = cache.inputs[0];
+        attention.inputs[2] = cache.inputs[1];
+        attention.parameters[19] = cache.parameters.at(0);
+        cache.type.clear();
+    }
+    nodes.erase(std::remove_if(nodes.begin(), nodes.end(), [](const MemoryNode& node) { return node.type.empty(); }), nodes.end());
+}
+
+MemoryGraph make_rough_graph(std::string& error, const MemoryGraph& core, bool segmented)
 {
     std::vector<MemoryNode> nodes;
     std::map<std::string, std::string> aliases;
@@ -167,15 +206,11 @@ MemoryGraph make_rough_graph(std::string& error, const MemoryGraph& core)
     }
     MemoryGraph result;
     result.loading_source_mapping = core.loading_source_mapping;
+    if (segmented)
+        segment_reference_kv(nodes);
     if (!add_fanout(error, result, nodes))
         return { };
     return result;
-}
-
-bool parameter_enabled(const MemoryNode& node, int key)
-{
-    const auto it = node.parameters.find(key);
-    return it != node.parameters.end() && it->second != "0";
 }
 
 bool row_gemm(const MemoryNode& node)
@@ -255,11 +290,11 @@ bool fusable_ffn(const std::vector<MemoryNode>& nodes, size_t i)
 }
 }
 
-void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool rough, int ffn_rows, int keep_weights)
+void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool rough, int ffn_rows, int keep_weights, bool segmented)
 {
     if (rough)
     {
-        graph = make_rough_graph(error, graph);
+        graph = make_rough_graph(error, graph, segmented);
         if (!error.empty())
             return;
     }
@@ -274,8 +309,7 @@ void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool roug
     for (size_t i = 0; i < source.size();)
     {
         auto& node = source[i];
-        if (node.type == "SDPA" && node.inputs.size() == 3 && node.outputs.size() == 1 && !parameter_enabled(node, 5)
-            && !parameter_enabled(node, 7) && !parameter_enabled(node, 18))
+        if (tiled_attention(node))
             node.type = "H3AttentionTiles";
         size_t n = tiled_region_length(source, i);
         // The tile exposes only the last layer's outputs. Keep the original graph
