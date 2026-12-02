@@ -86,6 +86,35 @@ bool tiled_attention(const MemoryNode& node)
         && !parameter_enabled(node, 7) && !parameter_enabled(node, 18) && !node.parameters.count(19);
 }
 
+// Keep RoPE and normalization in their original layouts. Only change a
+// single-use producer immediately before an attention K or V input.
+void pack_attention_inputs(MemoryGraph& graph)
+{
+    std::map<std::string, size_t> uses;
+    for (const auto& node : graph.nodes)
+        for (const auto& input : node.inputs)
+            uses[input]++;
+    for (const auto& node : graph.nodes)
+    {
+        if (!tiled_attention(node) && !(node.type == "H3AttentionTiles" && node.inputs.size() == 3))
+            continue;
+        for (unsigned i = 1; i <= 2; i++)
+        {
+            const auto& name = node.inputs[i];
+            const auto producer = graph.producers.find(name);
+            if (uses[name] != 1 || producer == graph.producers.end())
+                continue;
+            auto& source = graph.nodes[producer->second];
+            const bool permute = source.type == "Permute" && source.inputs.size() == 1;
+            if ((!permute && (i != 1 || source.type != "Concat" || source.inputs.size() != 2))
+                || source.outputs.size() != 1 || source.parameters != std::map<int, std::string> { { 0, "2" } })
+                continue;
+            source.type = "H3AttentionLayout";
+            source.parameters[1] = permute ? "1" : "0";
+        }
+    }
+}
+
 void segment_reference_kv(std::vector<MemoryNode>& nodes)
 {
     std::map<std::string, size_t> uses;
@@ -292,7 +321,7 @@ bool fusable_ffn(const std::vector<MemoryNode>& nodes, size_t i)
 }
 }
 
-void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool rough, int ffn_rows, int keep_weights, bool segmented)
+void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool rough, int ffn_rows, int keep_weights, bool segmented, bool pack_kv)
 {
     if (rough)
     {
@@ -300,6 +329,9 @@ void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool roug
         if (!error.empty())
             return;
     }
+
+    if (pack_kv)
+        pack_attention_inputs(graph);
 
     std::vector<MemoryNode> source;
     source.swap(graph.nodes);

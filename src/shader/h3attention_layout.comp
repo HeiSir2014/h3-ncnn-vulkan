@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#version 450
+
+layout(constant_id = 0) const bool permute = false;
+
+layout(binding = 0) readonly buffer a_blob { uvec4 a_data[]; };
+layout(binding = 1) readonly buffer b_blob { uvec4 b_data[]; };
+layout(binding = 2) writeonly buffer top_blob { uvec4 top_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    uint rows;
+    uint a_width;
+    uint a_cstep;
+    uint b_cstep;
+    uint top_cstep;
+    uint a_pack;
+    uint b_pack;
+    uint a_base;
+    uint b_base;
+    uint top_base;
+    uint first_group_row;
+} p;
+
+// Transpose eight consecutive features of four interleaved planes.
+uvec4 gather4(uvec4 a, uvec4 b, uvec4 c, uvec4 d, uint i)
+{
+    uint j = i / 2u;
+    uint shift = (i & 1u) * 16u;
+    uvec4 lo = uvec4(a[j], b[j], c[j], d[j]);
+    uvec4 hi = uvec4(a[j + 2u], b[j + 2u], c[j + 2u], d[j + 2u]);
+    return ((lo >> shift) & 65535u) | ((hi >> shift) << 16u);
+}
+
+void main()
+{
+    const uint d = gl_GlobalInvocationID.x * 8u;
+    const uint y = p.first_group_row + gl_GlobalInvocationID.y;
+    const uint z = gl_GlobalInvocationID.z;
+
+    if (permute)
+    {
+        if (y >= p.rows / p.a_pack)
+            return;
+
+        const uint src = p.a_base + ((y * p.a_cstep + z * 128u + d) * p.a_pack) / 8u;
+        const uint dst = p.top_base + (z * p.top_cstep + y * p.a_pack * 128u + d) / 8u;
+        if (p.a_pack == 1u)
+            top_data[dst] = a_data[src];
+        else
+        {
+            uvec4 a = a_data[src];
+            uvec4 b = a_data[src + 1u];
+            uvec4 c = a_data[src + 2u];
+            uvec4 e = a_data[src + 3u];
+            for (uint i = 0; i < 4; i++)
+                top_data[dst + i * 16u] = gather4(a, b, c, e, i);
+        }
+        return;
+    }
+
+    if (y >= p.rows)
+        return;
+
+    const bool first = d < p.a_width;
+    const uint pack = first ? p.a_pack : p.b_pack;
+    const uint width = first ? p.a_width : 128u - p.a_width;
+    const uint cstep = first ? p.a_cstep : p.b_cstep;
+    const uint column = first ? d : d - p.a_width;
+    const uint src = (first ? p.a_base : p.b_base) + (z * (4u / pack) * cstep + y * width + column) * pack / 8u;
+    const uint dst = p.top_base + (z * 4u * p.top_cstep + y * 128u + d) / 8u;
+    if (pack == 1u)
+    {
+        for (uint i = 0; i < 4; i++)
+            top_data[dst + i * (p.top_cstep / 8u)] = first ? a_data[src + i * (cstep / 8u)] : b_data[src + i * (cstep / 8u)];
+    }
+    else
+    {
+        uvec4 a, b, c, e;
+        if (first)
+        {
+            a = a_data[src];
+            b = a_data[src + 1u];
+            c = a_data[src + 2u];
+            e = a_data[src + 3u];
+        }
+        else
+        {
+            a = b_data[src];
+            b = b_data[src + 1u];
+            c = b_data[src + 2u];
+            e = b_data[src + 3u];
+        }
+        for (uint i = 0; i < 4; i++)
+            top_data[dst + i * (p.top_cstep / 8u)] = gather4(a, b, c, e, i);
+    }
+}

@@ -484,7 +484,8 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
         MemoryGraph inventory = *graph;
         if (component == Component::TransformerCore || component == Component::ReferenceTransformerCore)
         {
-            prepare_transformer_graph(error, inventory, requests.front().rough, 1024, 3, attention && attention->segmented);
+            prepare_transformer_graph(error, inventory, requests.front().rough, 1024, 3, attention && attention->segmented,
+                attention && attention->pack_keys_values());
             if (!error.empty())
                 return false;
         }

@@ -668,7 +668,8 @@ private:
             result.batch = batch;
             return { result };
         }
-        if (node.type == "Permute")
+        const bool pack_kv = node.type == "H3AttentionLayout";
+        if (node.type == "Permute" || (pack_kv && get(1)))
         {
             // In ncnn each group moves one axis to the outermost position, then
             // permutes the remaining inner axes in the same order as rank 3.
@@ -696,7 +697,7 @@ private:
                 error = "unsupported permutation at " + node.name;
                 return {};
             }
-            return { make(std::move(dimensions)) };
+            return { make(std::move(dimensions), !pack_kv) };
         }
         if (node.type == "Slice")
         {
@@ -737,7 +738,7 @@ private:
             }
             return result;
         }
-        if (node.type == "Concat")
+        if (node.type == "Concat" || pack_kv)
         {
             auto dimensions = first.dimensions;
             const size_t axis = axis_index(error, first, get(0));
@@ -752,7 +753,7 @@ private:
                     return {};
             }
 
-            return { make(std::move(dimensions)) };
+            return { make(std::move(dimensions), !pack_kv) };
         }
         if (node.type == "Crop")
         {
@@ -1094,9 +1095,13 @@ private:
                     }
                     valid_keys = int(full);
                     const uint64_t prefix = full - request_.kv_active_video - request_.kv_active_audio - request_.kv_cached_audio;
-                    const unsigned cache_pack = layout_.direct_attention.unpack_heads ? 1 : 4;
+
                     for (uint64_t rows : { prefix, request_.kv_cached_audio })
-                        planes.insert(planes.end(), 2, plane(rows, cache_pack));
+                        for (const auto* tensor : { &k, &v })
+                        {
+                            const bool pack1 = layout_.direct_attention.unpack_heads || (layout_.direct_attention.pack_kv && tensor->packing == 1);
+                            planes.push_back(plane(rows, pack1 ? 1 : 4));
+                        }
                 }
                 else if (!storage_buffer_fits(error, layout_, k.storage_bytes(error), node.name + " key cache crop")
                     || !storage_buffer_fits(error, layout_, v.storage_bytes(error), node.name + " value cache crop"))
@@ -1115,11 +1120,11 @@ private:
             }
             if (layout_.direct_attention.unpack_heads && node.integer(error, 19, -1) >= 0 && !request_.kv_full_rows)
             {
-                // The cache owns the final pack1 planes. The refresh Crop writes
-                // a temporary pack4 plane before converting it into the cache.
-                for (int i = 0; i < 2; i++)
+                // A pack1 producer writes the cache directly. Other layouts
+                // use a temporary pack4 Crop before the persistent pack1 copy.
+                for (const auto* tensor : { &k, &v })
                     for (uint64_t rows : {request_.kv_prefix_rows, request_.kv_cached_audio})
-                        if (rows)
+                        if (rows && !(layout_.direct_attention.pack_kv && tensor->packing == 1))
                         {
                             auto crop = allocate(error, shape({kDiTHeadWidth, rows, kDiTHeads}, 2, true), node.name + " cache crop");
                             if (!error.empty())
@@ -1413,6 +1418,7 @@ private:
             for (size_t i = 0; i < input_shapes.size(); i++)
             {
                 auto desired = node.type == "Gemm" || node.type == "H3AttentionTiles" || node.type == "H3FFN"
+                    || node.type == "H3AttentionLayout"
                     ? input_shapes[i] : input_shapes[i].packed(node.type != "SDPA");
                 if (layout_.bf16 && (node.integer(error, 31) & 4) && node.type != "Packing")
                     desired.scalar_bytes = 4;

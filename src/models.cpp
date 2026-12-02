@@ -202,7 +202,8 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
                 error = "cannot register transformer tiles";
                 return nullptr;
             }
-            prepare_transformer_graph(error, graph, rough, plan.ffn_rows, plan.ffn_keep_weights, attention && attention->segmented);
+            prepare_transformer_graph(error, graph, rough, plan.ffn_rows, plan.ffn_keep_weights, attention && attention->segmented,
+                attention && attention->pack_keys_values());
             if (!error.empty())
                 return nullptr;
         }

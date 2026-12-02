@@ -36,6 +36,9 @@ struct AttentionKernels
     bool prefer_unpacked = false;
     int unpack_heads = 0;
     int unpacked_tile = 0, unpacked_threads = 0;
+    std::unique_ptr<ncnn::Pipeline> permute;
+    std::unique_ptr<ncnn::Pipeline> concat;
+    bool pack_keys_values() const { return contiguous && permute && concat; }
     int query_tile = 0;
     int threads = 0;
     ReferenceKVCache* cache = nullptr;
@@ -54,6 +57,7 @@ struct AttentionDispatchLimits
     uint32_t max_x = 0, max_z = 0;
     int tile = 0, threads = 0;
     int unpack_heads = 0;
+    bool pack_kv = false;
 };
 
 // Order: Q, active K/V, output, optionally prefix K/V and reference audio K/V.

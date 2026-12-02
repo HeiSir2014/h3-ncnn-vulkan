@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "reference_kv.h"
+#include "attention_layout.h"
+#include "attention_tiles.h"
 
 #include <command.h>
 #include <layer.h>
@@ -98,8 +100,11 @@ bool slice_rows(ncnn::Layer& crop, const ncnn::VkMat& source, int start, int cou
 }
 
 bool capture_rows(ncnn::Layer& crop, const ncnn::VkMat& source, int start, int count, ncnn::VkMat& target,
-    bool pack_reference, ncnn::VkCompute& command, const ncnn::Option& options)
+    bool pack_reference, const AttentionKernels* layout, ncnn::VkCompute& command, const ncnn::Option& options)
 {
+    if (source.elempack == 1 && layout && layout->pack_keys_values())
+        return store_attention_rows(*layout, crop.vkdev, source, start, count, target, command, options);
+
     if (!pack_reference)
         return slice_rows(crop, source, start, count, target, command, options);
 
@@ -212,7 +217,8 @@ int ReferenceKVRows::spans(std::array<ReferenceKVSpan, 4>& spans) const
 }
 
 int ReferenceKVCache::prepare(int index, const ncnn::VkMat& key, const ncnn::VkMat& value,
-    ReferenceKVInputs& kv, ncnn::Layer& crop, ncnn::VkCompute& command, const ncnn::Option& options, bool pack_reference)
+    ReferenceKVInputs& kv, ncnn::Layer& crop, ncnn::VkCompute& command, const ncnn::Option& options, bool pack_reference,
+    const AttentionKernels* layout)
 {
     if (index != visited_ || index < 0 || index >= kDiTBlocks || !allocator_)
     {
@@ -237,9 +243,9 @@ int ReferenceKVCache::prepare(int index, const ncnn::VkMat& key, const ncnn::VkM
         {
             auto store = options;
             store.blob_vkallocator = allocator_.get();
-            if (!capture_rows(crop, input, 0, prefix, entry.prefix[i], pack_reference, command, store)
+            if (!capture_rows(crop, input, 0, prefix, entry.prefix[i], pack_reference, layout, command, store)
                 || (reference_audio && !capture_rows(crop, input, prefix + video, reference_audio,
-                                           entry.reference_audio[i], pack_reference, command, store)))
+                                           entry.reference_audio[i], pack_reference, layout, command, store)))
                 return -100;
             bytes_ += entry.prefix[i].buffer_capacity();
             if (reference_audio)

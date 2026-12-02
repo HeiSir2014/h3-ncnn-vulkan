@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "attention_tiles.h"
+#include "attention_layout.h"
 #include "h3attention_shaders.h"
 #include "memory_budget.h"
 #include "reference_kv.h"
@@ -86,6 +87,7 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
         }
         else
         {
+            create_attention_layout(kernels, device, opt);
             kernels.query_tile = rows;
             kernels.threads = threads;
         }
@@ -300,7 +302,7 @@ AttentionDispatchLimits attention_dispatch_limits(const AttentionKernels& kernel
     const auto& limits = device->info.physicalDeviceProperties().limits;
     return { limits.minStorageBufferOffsetAlignment, limits.maxStorageBufferRange, limits.maxComputeWorkGroupCount[0],
         limits.maxComputeWorkGroupCount[1] ? limits.maxComputeWorkGroupCount[2] : 0,
-        unpack_heads ? kernels.unpacked_tile : kernels.query_tile, unpack_heads ? kernels.unpacked_threads : kernels.threads, unpack_heads };
+        unpack_heads ? kernels.unpacked_tile : kernels.query_tile, unpack_heads ? kernels.unpacked_threads : kernels.threads, unpack_heads, kernels.pack_keys_values() };
 }
 
 bool attention_head_groups(const std::vector<AttentionPlane>& planes, int keys, const AttentionDispatchLimits& limits,
@@ -605,7 +607,7 @@ public:
             ReferenceKVInputs kv;
             if (block_ >= 0)
             {
-                const int ret = kernels_->cache->prepare(block_, k, v, kv, *crop_, cmd, opt, kernels_->unpack_heads && kernels_->unpacked_segmented);
+                const int ret = kernels_->cache->prepare(block_, k, v, kv, *crop_, cmd, opt, kernels_->unpack_heads && kernels_->unpacked_segmented, kernels_);
                 if (ret)
                     return ret;
             }
