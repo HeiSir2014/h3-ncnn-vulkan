@@ -39,16 +39,16 @@ minimax-h3 text-to-video 832x480, 124 frames, 14GiB RAM budget
 |dit transformer 2nd step(s/it) less is better|RX9060XT|RTX3060|
 |:-:|:-:|:-:|
 |stable-diffusion.cpp (vulkan) 20261127|83.81|375.59|
-|h3-ncnn-vulkan 20261201|51.15|101.46|
+|h3-ncnn-vulkan 20261202|40.85|89.49|
 
 minimax-h3 FL2VA 832x480, 56 frames, 14GiB RAM budget
 |dit transformer step(s/it) less is better|RX9060XT|
 |:-:|:-:|
 |stable-diffusion.cpp (vulkan) 20261127|46.19|
-|h3-ncnn-vulkan 20261201 rough-mode 0|25.50|
-|h3-ncnn-vulkan 20261201 rough-mode 1|23.54|
-|h3-ncnn-vulkan 20261201 rough-mode 2|22.53|
-|h3-ncnn-vulkan 20261201 rough-mode 3|19.43|
+|h3-ncnn-vulkan 20261202 rough-mode 0|21.68|
+|h3-ncnn-vulkan 20261202 rough-mode 1|20.28|
+|h3-ncnn-vulkan 20261202 rough-mode 2|19.64|
+|h3-ncnn-vulkan 20261202 rough-mode 3|16.96|
 
 The h3-ncnn-vulkan timings use the 50-point schedule, a 14 GiB RAM limit with swap disabled, and VRAM budgets of 15,872 MiB on RX 9060 XT and 11,776 MiB on RTX 3060. FL2VA timings are the mean of the third and fourth DiT forwards.
 
