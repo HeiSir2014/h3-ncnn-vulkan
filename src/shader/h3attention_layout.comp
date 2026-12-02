@@ -39,6 +39,9 @@ void main()
     const uint y = p.first_group_row + gl_GlobalInvocationID.y;
     const uint z = gl_GlobalInvocationID.z;
 
+    if (d >= 128u || z >= (permute ? 56u : 14u))
+        return;
+
     if (permute)
     {
         if (y >= p.rows / p.a_pack)

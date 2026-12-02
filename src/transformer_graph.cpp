@@ -94,23 +94,48 @@ void pack_attention_inputs(MemoryGraph& graph)
     for (const auto& node : graph.nodes)
         for (const auto& input : node.inputs)
             uses[input]++;
+    const auto producer = [&](const std::string& blob) -> MemoryNode*
+    {
+        const auto it = graph.producers.find(blob);
+        return it == graph.producers.end() ? nullptr : &graph.nodes[it->second];
+    };
+    const std::map<int, std::string> axis = { { 0, "2" } };
+    const auto permutes_heads = [&](const MemoryNode* p)
+    {
+        if (!p || p->type != "Permute" || p->inputs.size() != 1 || p->outputs.size() != 1 || p->parameters != axis)
+            return false;
+        p = producer(p->inputs[0]);
+        if (p && p->type == "RMSNorm" && p->inputs.size() == 1 && !p->parameters.count(31))
+            p = producer(p->inputs[0]);
+        return p && p->type == "Reshape" && p->inputs.size() == 1 && p->outputs.size() == 1
+            && p->parameters == std::map<int, std::string> { { 6, "128,56,0h" } };
+    };
+    const auto joins_heads = [&](const MemoryNode* p)
+    {
+        if (!p || p->type != "Concat" || p->inputs.size() != 2 || p->outputs.size() != 1 || p->parameters != axis)
+            return false;
+        const auto* rope = producer(p->inputs[0]);
+        const auto* slice = producer(p->inputs[1]);
+        return rope && rope->type == "RotaryEmbed" && rope->inputs.size() == 3 && rope->outputs.size() == 1
+            && !rope->parameters.count(31) && slice && slice->type == "Slice" && slice->inputs.size() == 1
+            && slice->outputs == std::vector<std::string> { rope->inputs[0], p->inputs[1] }
+            && slice->parameters == std::map<int, std::string> { { -23300, "2,96,-233" }, { 1, "2" } }
+            && permutes_heads(producer(slice->inputs[0]));
+    };
     for (const auto& node : graph.nodes)
     {
         if (!tiled_attention(node) && !(node.type == "H3AttentionTiles" && node.inputs.size() == 3))
             continue;
-        for (unsigned i = 1; i <= 2; i++)
+        const auto* q = producer(node.inputs[0]);
+        auto* k = producer(node.inputs[1]);
+        auto* v = producer(node.inputs[2]);
+        if ((!permutes_heads(q) && !joins_heads(q)) || (!permutes_heads(k) && !joins_heads(k))
+            || !permutes_heads(v) || uses[node.inputs[1]] != 1 || uses[node.inputs[2]] != 1)
+            continue;
+        for (auto* source : { k, v })
         {
-            const auto& name = node.inputs[i];
-            const auto producer = graph.producers.find(name);
-            if (uses[name] != 1 || producer == graph.producers.end())
-                continue;
-            auto& source = graph.nodes[producer->second];
-            const bool permute = source.type == "Permute" && source.inputs.size() == 1;
-            if ((!permute && (i != 1 || source.type != "Concat" || source.inputs.size() != 2))
-                || source.outputs.size() != 1 || source.parameters != std::map<int, std::string> { { 0, "2" } })
-                continue;
-            source.type = "H3AttentionLayout";
-            source.parameters[1] = permute ? "1" : "0";
+            source->parameters[1] = source->type == "Permute" ? "1" : "0";
+            source->type = "H3AttentionLayout";
         }
     }
 }

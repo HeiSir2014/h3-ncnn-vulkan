@@ -669,6 +669,24 @@ private:
             return { result };
         }
         const bool pack_kv = node.type == "H3AttentionLayout";
+        if (pack_kv)
+        {
+            const bool permute = get(1) != 0;
+            const bool valid = input.size() == (permute ? 1u : 2u)
+                && std::all_of(input.begin(), input.end(), [](const MemoryShape& x)
+                {
+                    return x.dimensions.size() == 3 && x.batch == 1 && x.scalar_bytes == 2
+                        && (x.packing == 1 || x.packing == 4);
+                });
+            if (!valid || (permute ? first.dimensions[0] != kDiTHeadWidth || first.dimensions[1] != kDiTHeads
+                : first.dimensions[0] != 96 || input[1].dimensions[0] != 32
+                    || first.dimensions[1] != input[1].dimensions[1] || first.dimensions[2] != kDiTHeads
+                    || input[1].dimensions[2] != kDiTHeads))
+            {
+                error = "unsupported attention producer shape at " + node.name;
+                return {};
+            }
+        }
         if (node.type == "Permute" || (pack_kv && get(1)))
         {
             // In ncnn each group moves one axis to the outermost position, then

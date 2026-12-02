@@ -17,7 +17,9 @@ namespace h3
 {
 void create_attention_layout(AttentionKernels& kernels, const ncnn::VulkanDevice* device, const ncnn::Option& opt)
 {
-    if (!opt.use_bf16_storage && !opt.use_bf16_packed)
+    const auto& limits = device->info.physicalDeviceProperties().limits;
+    if ((!opt.use_bf16_storage && !opt.use_bf16_packed) || limits.maxComputeWorkGroupInvocations < 64
+        || limits.maxComputeWorkGroupSize[0] < 16 || limits.maxComputeWorkGroupSize[1] < 4)
         return;
     std::vector<uint32_t> spirv;
     if (ncnn::compile_spirv_module(attention_layout_shader, opt, spirv) || spirv.empty())
@@ -29,7 +31,9 @@ void create_attention_layout(AttentionKernels& kernels, const ncnn::VulkanDevice
         std::vector<ncnn::vk_specialization_type> specs(1);
         specs[0].u32 = permute;
         pipeline->set_local_size_xyz(16, 4, 1);
-        if (pipeline->create(spirv.data(), spirv.size() * sizeof(uint32_t), specs))
+        if (pipeline->create(spirv.data(), spirv.size() * sizeof(uint32_t), specs)
+            || pipeline->local_size_x() != 16 || pipeline->local_size_y() != 4 || pipeline->local_size_z() != 1
+            || pipeline->shader_info().binding_count != 3 || pipeline->shader_info().push_constant_count != 11)
             return;
         (permute ? kernels.permute : kernels.concat) = std::move(pipeline);
     }
@@ -120,7 +124,7 @@ public:
         const auto& b = permute_ ? a : in[1];
         const int rows = permute_ ? a.c * a.elempack : a.h;
         if (permute_ ? a.w != kDiTHeadWidth || a.h != kDiTHeads
-                     : !layout_tensor(b) || a.w % 8 || b.w % 8 || a.w + b.w != kDiTHeadWidth
+                     : !layout_tensor(b) || a.w != 96 || b.w != 32
                          || a.c * a.elempack != kDiTHeads || b.c * b.elempack != kDiTHeads || b.h != rows)
             return -1;
         return write_layout(*kernels_, vkdev, permute_, a, b, 0, rows, out[0], cmd, opt);
