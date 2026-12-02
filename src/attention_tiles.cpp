@@ -106,35 +106,63 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
             VK_COMPONENT_TYPE_FLOAT32_KHR, VK_SCOPE_SUBGROUP_KHR, m, n, k, sg);
         if (m > 0 && n >= 8 && !(n % 8) && n == k && sg >= n && !(kDiTHeadWidth % n) && kDiTHeadWidth / n <= 8)
         {
+            const auto fits = [&](size_t shared, int wm)
+            {
+                return shared <= limits.maxComputeSharedMemorySize && unsigned(wm) <= info.max_compute_workgroup_subgroups()
+                    && unsigned(sg * wm) <= limits.maxComputeWorkGroupInvocations && unsigned(sg * wm) <= limits.maxComputeWorkGroupSize[0];
+            };
+            // Use the native Flash key grouping. It determines where probabilities round to BF16.
             int sm = 2, wm = 2, pn = std::min(4, sg / n);
             for (;;)
             {
                 const int rows = m * sm * wm;
-                // Keep all 128 features of Q in shared memory during the key scan.
-                const size_t shared = 2ull * rows * kDiTHeadWidth + 16ull * pn * n * (k / 8)
-                    + 4ull * rows * ((pn + 1) * n + 3);
-                if (shared <= limits.maxComputeSharedMemorySize && unsigned(wm) <= info.max_compute_workgroup_subgroups()
-                    && compile(attention_cm_shader, sg * wm, sg, rows, { m, n, k, sg, sm, wm, kDiTHeadWidth / n, pn }))
-                {
-                    // Native Flash with unpacked heads is faster with shared-memory score reductions.
-                    const auto has_fragment_ops = [](const auto& f)
-                    {
-                        return f.cooperativeMatrixReductions && f.cooperativeMatrixPerElementOperations
-                            && f.cooperativeMatrixConversions;
-                    };
-                    const bool fragment_ops = info.support_VK_EXT_cooperative_matrix_maintenance1()
-                        ? has_fragment_ops(info.queryCooperativeMatrixMaintenance1Features())
-                        : info.support_VK_NV_cooperative_matrix2() && info.queryMaintenance4Features().maintenance4
-                            && has_fragment_ops(info.queryCooperativeMatrix2FeaturesNV());
-                    kernels.prefer_unpacked = !fragment_ops;
-                    // One query fragment per subgroup leaves more waves resident.
-                    // The native key grouping preserves the probability rounding order.
-                    compile(attention_cm_pack1_shader, sg * wm, sg, m * wm, { m, n, k, sg, 1, wm, kDiTHeadWidth / n, pn }, true);
-                    return;
-                }
+                const size_t shared = 16ull * (rows + pn * n) * (k / 8) + 4ull * rows * ((pn + 1) * n + 3);
+                if (fits(shared, wm))
+                    break;
                 if (pn > 1)
                     pn /= 2;
                 else if (wm > 1)
+                    wm = 1;
+                else if (sm > 1)
+                    sm = 1;
+                else
+                    break;
+            }
+
+            bool conversions = false, reductions = false;
+            const auto fragment_features = [&](const auto& f)
+            {
+                conversions = f.cooperativeMatrixConversions;
+                reductions = f.cooperativeMatrixReductions && f.cooperativeMatrixPerElementOperations;
+            };
+            if (info.support_VK_EXT_cooperative_matrix_maintenance1())
+                fragment_features(info.queryCooperativeMatrixMaintenance1Features());
+            else if (info.support_VK_NV_cooperative_matrix2() && info.queryMaintenance4Features().maintenance4)
+                fragment_features(info.queryCooperativeMatrix2FeaturesNV());
+            kernels.prefer_unpacked = !conversions || !reductions;
+            // One query fragment per subgroup leaves more waves resident with head-major K/V.
+            for (int groups = 2; groups >= 1; groups /= 2)
+            {
+                const int rows = m * groups;
+                size_t shared = 16ull * (rows + pn * n) * (k / 8) + 4ull * rows * n;
+                if (!conversions || !reductions)
+                    shared += 4ull * rows * pn * n;
+                if (!reductions)
+                    shared += 12ull * rows;
+                if (fits(shared, groups)
+                    && compile(attention_cm_pack1_shader, sg * groups, sg, rows, { m, n, k, sg, 1, groups, kDiTHeadWidth / n, pn }, true))
+                    break;
+            }
+            for (;;)
+            {
+                const int rows = m * sm * wm;
+                // The direct pack4 kernel keeps all 128 features of Q in shared memory.
+                const size_t shared = 2ull * rows * kDiTHeadWidth + 16ull * pn * n * (k / 8)
+                    + 4ull * rows * ((pn + 1) * n + 3);
+                if (fits(shared, wm)
+                    && compile(attention_cm_shader, sg * wm, sg, rows, { m, n, k, sg, sm, wm, kDiTHeadWidth / n, pn }))
+                    return;
+                if (wm > 1)
                     wm = 1;
                 else if (sm > 1)
                     sm = 1;
@@ -163,9 +191,13 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
     while (width > 1 && uint32_t(width * 4) > max_threads)
         width /= 2;
     const int threads = width * 4;
-    const size_t portable_shared = 16 * (4 + 32) * 5 + 4 * 4 * (33 + 3) + threads * sizeof(float);
-    if (portable_shared <= limits.maxComputeSharedMemorySize)
-        compile(attention_shader, threads, 0, 4, {4, 32, 32, width, 4, 4});
+    for (int rows : {32, 4})
+    {
+        const size_t shared = 16 * (rows + 32) * 5 + 4 * rows * (33 + 3) + threads * sizeof(float);
+        if (threads >= rows && shared <= limits.maxComputeSharedMemorySize
+            && compile(attention_shader, threads, 0, rows, {rows, 32, 32, width, 4, 4}))
+            return;
+    }
 }
 
 bool direct_attention_plane(uint64_t width, uint64_t heads, uint64_t batch, size_t scalar_bytes, unsigned pack)
