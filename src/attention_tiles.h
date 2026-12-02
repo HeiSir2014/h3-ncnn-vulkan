@@ -38,7 +38,13 @@ struct AttentionKernels
     int unpacked_tile = 0, unpacked_threads = 0;
     std::unique_ptr<ncnn::Pipeline> permute;
     std::unique_ptr<ncnn::Pipeline> concat;
-    bool pack_keys_values() const { return contiguous && permute && concat; }
+    const ncnn::Pipeline* pipeline(bool split, int unpack) const
+    {
+        if (unpack)
+            return split ? unpacked_segmented.get() : unpacked.get();
+        return split ? segmented.get() : contiguous.get();
+    }
+    bool pack_keys_values() const { return permute && concat; }
     int query_tile = 0;
     int threads = 0;
     ReferenceKVCache* cache = nullptr;

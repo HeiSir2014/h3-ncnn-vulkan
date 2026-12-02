@@ -80,6 +80,8 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
         }
         if (!full)
             return false;
+        if (!kernels.permute && !kernels.concat)
+            create_attention_layout(kernels, device, opt);
         if (unpack)
         {
             kernels.unpacked_tile = rows;
@@ -87,7 +89,6 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
         }
         else
         {
-            create_attention_layout(kernels, device, opt);
             kernels.query_tile = rows;
             kernels.threads = threads;
         }
@@ -470,18 +471,20 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
         if (!attention_plane(tensor, geometry[i]))
             return -1;
     }
-    const auto* unpacked = segmented ? kernels.unpacked_segmented.get() : kernels.unpacked.get();
-    auto dispatch_limits = attention_dispatch_limits(kernels, device, unpacked ? kernels.unpack_heads : 0);
+    const auto* pipeline = kernels.pipeline(segmented, kernels.unpack_heads);
+    if (!pipeline)
+        return -1;
+    auto dispatch_limits = attention_dispatch_limits(kernels, device, kernels.unpack_heads);
     std::vector<int> head_counts;
     if (!attention_head_groups(geometry, keys, dispatch_limits, head_counts))
     {
-        if (!dispatch_limits.unpack_heads)
+        pipeline = kernels.pipeline(segmented, 0);
+        if (!dispatch_limits.unpack_heads || !pipeline)
             return -1;
         dispatch_limits = attention_dispatch_limits(kernels, device);
         if (!attention_head_groups(geometry, keys, dispatch_limits, head_counts))
             return -1;
     }
-    const auto* pipeline = dispatch_limits.unpack_heads ? unpacked : (segmented ? kernels.segmented.get() : kernels.contiguous.get());
     auto temporary = opt;
     temporary.blob_vkallocator = opt.workspace_vkallocator;
     std::array<AttentionBinding, 8> ranges;
@@ -560,7 +563,7 @@ public:
     int load_param(const ncnn::ParamDict& params) override
     {
         block_ = params.get(19, -1);
-        if (block_ < -1 || block_ >= kDiTBlocks || (block_ >= 0 && (!kernels_ || !kernels_->cache || !kernels_->segmented)))
+        if (block_ < -1 || block_ >= kDiTBlocks || (block_ >= 0 && (!kernels_ || !kernels_->cache || !kernels_->pipeline(true, kernels_->unpack_heads))))
             return -1;
         scale_ = params.get(6, 0.f);
         if (scale_ == 0.f)
@@ -611,7 +614,7 @@ public:
                 return -1;
         if (k.h != v.h)
             return -1;
-        if (kernels_ && kernels_->contiguous && (opt.use_bf16_storage || opt.use_bf16_packed)
+        if (kernels_ && kernels_->pipeline(false, kernels_->unpack_heads) && (opt.use_bf16_storage || opt.use_bf16_packed)
             && std::all_of(in.begin(), in.end(), [](const ncnn::VkMat& x)
             {
                 return direct_attention_plane(x.w, uint64_t(x.c) * x.elempack, x.n, x.elemsize / x.elempack, x.elempack);

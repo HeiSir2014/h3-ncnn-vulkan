@@ -197,12 +197,14 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
         if (transformer)
         {
             auto* attention = memory_plan_.native_attention ? nullptr : attention_.get();
+            if (attention && !attention->pipeline(false, attention->unpack_heads))
+                attention = nullptr;
             if (!register_transformer_tiles(*net, attention))
             {
                 error = "cannot register transformer tiles";
                 return nullptr;
             }
-            prepare_transformer_graph(error, graph, rough, plan.ffn_rows, plan.ffn_keep_weights, attention && attention->segmented,
+            prepare_transformer_graph(error, graph, rough, plan.ffn_rows, plan.ffn_keep_weights, attention && attention->pipeline(true, attention->unpack_heads),
                 attention && attention->pack_keys_values());
             if (!error.empty())
                 return nullptr;

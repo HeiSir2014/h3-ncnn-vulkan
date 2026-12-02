@@ -223,7 +223,8 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
     const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate,
     const AttentionKernels* attention, int unpack_heads, const MemorySnapshot& available)
 {
-
+    if (attention && !attention->pipeline(false, unpack_heads))
+        attention = nullptr;
     MemoryPlan result;
     result.attention_unpack_heads = unpack_heads;
     result.ram_budget = ram_budget ? (estimate ? ram_budget : std::min(ram_budget, available.ram_available))
@@ -235,9 +236,10 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
     std::array<AllocationLayout, 2> layouts = {
         query_allocation_layout(device, false), query_allocation_layout(device, true)
     };
-    if (attention && attention->contiguous)
+    if (attention)
     {
-        layouts[1].compact_attention = attention_dispatch_limits(*attention, device);
+        if (attention->contiguous && (!attention->cache || attention->segmented))
+            layouts[1].compact_attention = attention_dispatch_limits(*attention, device);
         layouts[1].direct_attention = attention_dispatch_limits(*attention, device, unpack_heads);
     }
 
@@ -484,7 +486,7 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
         MemoryGraph inventory = *graph;
         if (component == Component::TransformerCore || component == Component::ReferenceTransformerCore)
         {
-            prepare_transformer_graph(error, inventory, requests.front().rough, 1024, 3, attention && attention->segmented,
+            prepare_transformer_graph(error, inventory, requests.front().rough, 1024, 3, attention && attention->pipeline(true, unpack_heads),
                 attention && attention->pack_keys_values());
             if (!error.empty())
                 return false;
