@@ -52,6 +52,7 @@ struct AttentionDispatchLimits
 };
 
 // Order: Q, active K/V, output, optionally prefix K/V and reference audio K/V.
+AttentionDispatchLimits attention_dispatch_limits(const AttentionKernels& kernels, const ncnn::VulkanDevice* device);
 bool attention_head_groups(const std::vector<AttentionPlane>& planes, int keys, const AttentionDispatchLimits& limits,
     std::vector<int>& head_counts);
 

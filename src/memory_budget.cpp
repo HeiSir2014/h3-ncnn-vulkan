@@ -249,7 +249,8 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
     std::array<AllocationLayout, 2> layouts = {
         query_allocation_layout(device, false), query_allocation_layout(device, true)
     };
-    layouts[1].direct_attention = attention && attention->contiguous;
+    if (attention && attention->contiguous)
+        layouts[1].direct_attention = attention_dispatch_limits(*attention, device);
 
     for (size_t i = 0; i < workloads.size(); i++)
     {
@@ -437,7 +438,7 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
             reuse.kv_full_rows = rows;
             reuse.kv_active_video = active_video;
             reuse.kv_active_audio = active_audio;
-            reuse.kv_has_cached_audio = audio_prefix != 0;
+            reuse.kv_cached_audio = audio_prefix;
             reuse.inputs.erase("text");
             reuse.inputs.find("video")->second.dimensions[1] = active_video;
             reuse.inputs.find("audio")->second.dimensions[1] = queries - active_video;

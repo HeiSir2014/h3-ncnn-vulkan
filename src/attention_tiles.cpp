@@ -275,6 +275,13 @@ int attention_window(const std::vector<AttentionPlane>& planes, int keys, const 
 }
 }
 
+AttentionDispatchLimits attention_dispatch_limits(const AttentionKernels& kernels, const ncnn::VulkanDevice* device)
+{
+    const auto& limits = device->info.physicalDeviceProperties().limits;
+    return { limits.minStorageBufferOffsetAlignment, limits.maxStorageBufferRange, limits.maxComputeWorkGroupCount[0],
+        limits.maxComputeWorkGroupCount[1] ? limits.maxComputeWorkGroupCount[2] : 0, kernels.query_tile, kernels.threads };
+}
+
 bool attention_head_groups(const std::vector<AttentionPlane>& planes, int keys, const AttentionDispatchLimits& limits,
     std::vector<int>& head_counts)
 {
@@ -351,8 +358,6 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
     if (output.empty())
         return -100;
 
-    const auto& limits = device->info.physicalDeviceProperties().limits;
-
     const ncnn::VkMat* planes[] = { &q, &kv.active[0], &kv.active[1], &output,
         &kv.prefix[0], &kv.prefix[1], &kv.reference_audio[0], &kv.reference_audio[1] };
     const size_t count_bindings = segmented ? 8 : 4;
@@ -378,10 +383,9 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
         if (!attention_plane(tensor, geometry[i]))
             return -1;
     }
-    const AttentionDispatchLimits dispatch_limits { limits.minStorageBufferOffsetAlignment, limits.maxStorageBufferRange,
-        limits.maxComputeWorkGroupCount[0], limits.maxComputeWorkGroupCount[2], kernels.query_tile, kernels.threads };
+    const auto dispatch_limits = attention_dispatch_limits(kernels, device);
     std::vector<int> head_counts;
-    if (!limits.maxComputeWorkGroupCount[1] || !attention_head_groups(geometry, keys, dispatch_limits, head_counts))
+    if (!attention_head_groups(geometry, keys, dispatch_limits, head_counts))
         return -1;
     for (size_t i = 0; i < count_bindings; i++)
     {

@@ -292,6 +292,8 @@ public:
 
             if (layout_.gpu)
             {
+                if (!storage_buffer_fits(error, layout_, native, "download " + name))
+                    return {};
                 // record_download converts directly into HOST_CACHED staging. The
                 // command retains it until its CPU copy/cast is complete.
                 usage_.staging = add(error, usage_.staging, layout_.allocation_bytes(error, native, true));
@@ -360,13 +362,13 @@ public:
     }
 
 private:
-    Value allocate(std::string& error, const MemoryShape& value, const std::string& node)
+    Value allocate(std::string& error, const MemoryShape& value, const std::string& node, bool full_binding = true)
     {
         const uint64_t bytes = value.storage_bytes(error);
         if (!error.empty())
             return {};
 
-        if (!storage_buffer_fits(error, layout_, bytes, node))
+        if (full_binding && !storage_buffer_fits(error, layout_, bytes, node))
             return {};
 
         const uint64_t before = pool_.allocated_bytes();
@@ -1063,15 +1065,55 @@ private:
         const int queries = int(q.dimensions[1]), keys = int(k.dimensions[1]), heads = int(q.dimensions[2]);
         const bool flash = layout_.bf16 && layout_.flash_output_limit && q.dimensions[0] % 8 == 0
             && v.dimensions[0] % 8 == 0 && v.dimensions[0] <= layout_.flash_output_limit;
-        if (node.type == "H3AttentionTiles" && layout_.direct_attention
+        if (node.type == "H3AttentionTiles" && layout_.direct_attention.tile
             && std::all_of(input.begin(), input.end(), [](const MemoryShape& s)
             {
                 return direct_attention_plane(s.dimensions[0], s.dimensions[2], s.batch, s.scalar_bytes, s.packing);
             }) && k.dimensions[1] == v.dimensions[1])
         {
-            result.push_back(allocate(error, out[0], node.name));
+            const auto plane = [](uint64_t rows, uint32_t pack)
+            {
+                const uint64_t cstep = rows * kDiTHeadWidth;
+                const uint64_t nstep = cstep * (kDiTHeads / pack);
+                return AttentionPlane { int(rows), int(kDiTHeads / pack), int(pack), cstep, nstep, 0, 0, nstep * pack * 2 };
+            };
+            std::vector<AttentionPlane> planes = { plane(queries, q.packing), plane(keys, k.packing),
+                plane(keys, v.packing), plane(queries, 1) };
+            int valid_keys = keys;
+            if (node.integer(error, 19, -1) >= 0)
+            {
+                if (request_.kv_full_rows)
+                {
+                    const uint64_t full = request_.kv_full_rows;
+                    if (full > std::numeric_limits<int>::max() || request_.kv_active_video > full
+                        || request_.kv_active_audio > full - request_.kv_active_video
+                        || request_.kv_cached_audio > full - request_.kv_active_video - request_.kv_active_audio)
+                    {
+                        error = node.name + " has invalid cached attention rows";
+                        return;
+                    }
+                    valid_keys = int(full);
+                    const uint64_t prefix = full - request_.kv_active_video - request_.kv_active_audio - request_.kv_cached_audio;
+                    // Crop packs the 56 head channels into four at refresh.
+                    for (uint64_t rows : { prefix, request_.kv_cached_audio })
+                        planes.insert(planes.end(), 2, plane(rows, 4));
+                }
+                else if (!storage_buffer_fits(error, layout_, k.storage_bytes(error), node.name + " key cache crop")
+                    || !storage_buffer_fits(error, layout_, v.storage_bytes(error), node.name + " value cache crop"))
+                    return;
+            }
+            std::vector<int> groups;
+            if (!attention_head_groups(planes, valid_keys, layout_.direct_attention, groups))
+            {
+                error = node.name + " has no legal attention head and query group for this device";
+                return;
+            }
+            result.push_back(allocate(error, out[0], node.name, false));
             return;
         }
+        for (const auto& s : input)
+            if (!storage_buffer_fits(error, layout_, s.storage_bytes(error), node.name))
+                return;
         AttentionTile tile { queries, heads };
         if (node.type == "H3AttentionTiles" && q.dimensions[0] == kDiTHeadWidth && k.dimensions[0] == kDiTHeadWidth
             && v.dimensions[0] == kDiTHeadWidth && q.dimensions[2] == k.dimensions[2]
@@ -1299,7 +1341,12 @@ private:
             if (!error.empty())
                 return;
 
-            input_shapes.push_back(inputs.back().shape);
+            const Value& input = inputs.back();
+            if (layout_.gpu && layout_.max_storage_buffer_range && node.type != "Split" && node.type != "H3AttentionTiles"
+                && (storage_[input.storage].external || storage_[input.storage].bytes > layout_.max_storage_buffer_range)
+                && !storage_buffer_fits(error, layout_, input.shape.storage_bytes(error), node.name + " input " + name))
+                return;
+            input_shapes.push_back(input.shape);
         }
         if (node.type != "Reshape" && node.type != "GroupNorm" && node.type != "Split"
             && std::any_of(input_shapes.begin(), input_shapes.end(), [](const MemoryShape& shape) { return shape.batch > 1; }))
@@ -1339,6 +1386,8 @@ private:
                     desired.scalar_bytes = 4;
                 if (desired.packing != input_shapes[i].packing || desired.scalar_bytes != input_shapes[i].scalar_bytes)
                 {
+                    if (!storage_buffer_fits(error, layout_, input_shapes[i].storage_bytes(error), node.name + " packing input"))
+                        return;
                     const auto converted = allocate(error, desired, node.name + " packing conversion");
                     if (!error.empty())
                         return;
@@ -1383,7 +1432,7 @@ private:
                 }
                 std::vector<Value> slices;
                 auto shape = input_shapes[i];
-                if (request_.kv_has_cached_audio)
+                if (request_.kv_cached_audio)
                 {
                     shape.dimensions[1] = request_.kv_active_video;
                     slices.push_back(allocate(error, shape, node.name + " generated video K/V"));

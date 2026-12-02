@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "attention_tiles.h"
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -55,7 +56,7 @@ struct AllocationLayout
     bool bf16 = false;
     bool discrete = true;
     bool subgroup_reductions = false;
-    bool direct_attention = false;
+    AttentionDispatchLimits direct_attention;
     uint32_t flash_output_limit = 0;
     uint32_t cpu_threads = 1;
     uint32_t cpu_vector_width = 1;
@@ -115,7 +116,7 @@ struct GraphMemoryRequest
     uint64_t kv_full_rows = 0;
     uint64_t kv_active_video = 0;
     uint64_t kv_active_audio = 0;
-    bool kv_has_cached_audio = false;
+    uint64_t kv_cached_audio = 0;
     // Already-accounted caches/live host inputs bypass their producers/uploads.
     std::map<std::string, MemoryShape> device_inputs;
     std::map<std::string, std::string> aliases;
