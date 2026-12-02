@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <gpu.h>
 #include <numeric>
 #include <set>
 #include <tuple>
@@ -194,6 +195,7 @@ std::vector<StageRam> retained_other_clips(const std::vector<MemoryWorkload>& wo
 bool fits(const StageMemory& stage, const MemoryPlan& plan, const MemorySnapshot& available)
 {
     return stage.ram <= plan.ram_budget && stage.vram <= plan.vram_budget
+        && (!stage.paged || (stage.vram_weights <= SIZE_MAX && stage.host_weights <= SIZE_MAX))
         && stage.host_visible <= available.host_visible_available
         && (!available.shared_heap || stage.ram + stage.vram <= plan.ram_budget);
 }
@@ -577,7 +579,11 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
                 }
             };
             uint64_t upload = 0, tiles = 0;
-            const auto resident = make(0, 0, true, upload, tiles);
+            // Large mapped device-local weights can fail to upload on NVIDIA even with room in the heap.
+            // For video decode, plan the device-only tier with its own block reservations.
+            const bool device_weights = component == Component::VideoDecoder && device && !available.shared_heap
+                && device->info.vendor_id() == 0x10de && device->info.resizable_bar_enabled();
+            const auto resident = device_weights ? make(UINT64_MAX, 0, false, upload, tiles) : make(0, 0, true, upload, tiles);
             if (!candidate.resident.vram || resident.vram < candidate.resident.vram)
                 candidate.resident = resident;
             select(resident, upload, tiles);
@@ -592,10 +598,10 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
             // Partial residency can remove a streaming allocation even when the
             // all-disk trial exceeds the budget. Start with the activation floor.
             const uint64_t workspace = std::min(resident.vram_workspace, minimum.vram_workspace);
-            uint64_t device_limit = result.vram_budget - std::min(result.vram_budget, workspace);
+            uint64_t device_limit = std::min<uint64_t>(SIZE_MAX, result.vram_budget - std::min(result.vram_budget, workspace));
             uint64_t host_limit = available.shared_heap ? 0
-                : std::min(result.ram_budget - std::min(result.ram_budget, minimum.ram),
-                    available.host_visible_available - std::min(available.host_visible_available, minimum.host_visible));
+                : std::min({ uint64_t(SIZE_MAX), result.ram_budget - std::min(result.ram_budget, minimum.ram),
+                    available.host_visible_available - std::min(available.host_visible_available, minimum.host_visible) });
             for (;;)
             {
                 auto plan = make(device_limit, host_limit, false, upload, tiles);
@@ -755,7 +761,7 @@ void print_memory_plan(const MemoryPlan& plan, bool estimate)
         std::fprintf(stderr, "  %-24s RAM %llu MiB, VRAM %llu MiB (%llu workspace, %llu weights), %s, disk %llu MiB\n",
             component_name(static_cast<Component>(i)), (unsigned long long)mib(stage.selected.ram),
             (unsigned long long)mib(stage.selected.vram), (unsigned long long)mib(stage.selected.vram_workspace),
-            (unsigned long long)mib(stage.selected.vram_weights), stage.selected.paged ? "paged" : "resident",
+            (unsigned long long)mib(stage.selected.vram_weights), stage.selected.paged && (stage.selected.host_weights || stage.selected.disk_weights) ? "paged" : "resident",
             (unsigned long long)mib(stage.selected.disk_weights));
         if (estimate && (i == size_t(Component::TransformerCore) || i == size_t(Component::ReferenceTransformerCore)))
             std::fprintf(stderr, "    FFN tile rows %d, retain paged up/down weights %d/%d\n", stage.selected.ffn_rows,
