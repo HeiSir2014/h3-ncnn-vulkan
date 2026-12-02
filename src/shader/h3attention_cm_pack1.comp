@@ -151,6 +151,9 @@ uvec4 load_v(uint head, uint row, uint col)
 }
 #endif
 
+// The shared-memory softmax path benefits from loading the next K fragment early.
+#define prefetch_key (!coopmat_conversions || !coopmat_reductions)
+
 // assert N == K
 
 const uint Nd8 = N / 8;
@@ -304,7 +307,8 @@ void main()
             }
         }
 
-        // P = QK. Keep the next K fragment in registers during the multiply.
+        // P = QK
+#if prefetch_key
         uvec4 prefetch_k[(UNROLL_P_N * N * Kd8 + local_size - 1) / local_size];
         [[unroll]] for (uint q = 0; q < (UNROLL_P_N * N * Kd8 + local_size - 1) / local_size; q++)
         {
@@ -320,6 +324,7 @@ void main()
 #endif
             }
         }
+#endif
 
         [[dont_unroll]] for (uint k = 0; k < embed_dim_d16; k++)
         {
@@ -343,15 +348,40 @@ void main()
                 tmp_q[((sgi * UNROLL_SG_M + zm) * M + row) * Kd8 + col] = v;
             }
 
+#if prefetch_key
             [[unroll]] for (uint q = 0; q < (UNROLL_P_N * N * Kd8 + local_size - 1) / local_size; q++)
             {
                 const uint idx = q * local_size + li;
                 if (idx < UNROLL_P_N * N * Kd8)
                     tmp_k[idx] = prefetch_k[q];
             }
+#else
+            // load K
+            [[unroll]] for (uint idx = li; idx < UNROLL_P_N * N * Kd8; idx += local_size)
+            {
+                const uint zp = idx / (N * Kd8);
+                const uint rowcol = idx % (N * Kd8);
+                const uint row = rowcol / Kd8;
+                const uint col = rowcol % Kd8;
+
+                const uint gn = (j + zp) * N + row;
+                const uint gk = k * Kd8 + col;
+
+                uvec4 v = uvec4(0);
+                if (gn < p.dst_seqlen)
+#if H3_SEGMENTED
+                    v = load_k(gz, gn, gk, tile);
+#else
+                    v = load_k(gz, gn, gk);
+#endif
+
+                tmp_k[(zp * N + row) * Kd8 + col] = v;
+            }
+#endif
 
             barrier();
 
+#if prefetch_key
             if (k + 1 < embed_dim_d16)
             {
                 [[unroll]] for (uint q = 0; q < (UNROLL_P_N * N * Kd8 + local_size - 1) / local_size; q++)
@@ -369,6 +399,7 @@ void main()
                     }
                 }
             }
+#endif
 
             coopmat<bfloat16_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA> qm[UNROLL_SG_M];
             coopmat<bfloat16_t, gl_ScopeSubgroup, K, N, gl_MatrixUseB> km;
@@ -712,7 +743,8 @@ void main()
             qkm[zm] = coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(0.f);
         }
 
-        // P = QK. Keep the next K fragment in registers during the multiply.
+        // P = QK
+#if prefetch_key
         uvec4 prefetch_k[(N * Kd8 + local_size - 1) / local_size];
         [[unroll]] for (uint q = 0; q < (N * Kd8 + local_size - 1) / local_size; q++)
         {
@@ -728,6 +760,7 @@ void main()
 #endif
             }
         }
+#endif
 
         for (uint k = 0; k < embed_dim_d16; k++)
         {
@@ -751,15 +784,38 @@ void main()
                 tmp_q[((sgi * UNROLL_SG_M + zm) * M + row) * Kd8 + col] = v;
             }
 
+#if prefetch_key
             [[unroll]] for (uint q = 0; q < (N * Kd8 + local_size - 1) / local_size; q++)
             {
                 const uint idx = q * local_size + li;
                 if (idx < N * Kd8)
                     tmp_k[idx] = prefetch_k[q];
             }
+#else
+            // load K
+            [[unroll]] for (uint idx = li; idx < N * Kd8; idx += local_size)
+            {
+                const uint row = idx / Kd8;
+                const uint col = idx % Kd8;
+
+                const uint gn = j * N + row;
+                const uint gk = k * Kd8 + col;
+
+                uvec4 v = uvec4(0);
+                if (gn < p.dst_seqlen)
+#if H3_SEGMENTED
+                    v = load_k(gz, gn, gk, tile);
+#else
+                    v = load_k(gz, gn, gk);
+#endif
+
+                tmp_k[row * Kd8 + col] = v;
+            }
+#endif
 
             barrier();
 
+#if prefetch_key
             if (k + 1 < embed_dim_d16)
             {
                 [[unroll]] for (uint q = 0; q < (N * Kd8 + local_size - 1) / local_size; q++)
@@ -777,6 +833,7 @@ void main()
                     }
                 }
             }
+#endif
 
             coopmat<bfloat16_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA> qm;
             coopmat<bfloat16_t, gl_ScopeSubgroup, K, N, gl_MatrixUseB> km;
