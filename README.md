@@ -50,6 +50,8 @@ minimax-h3 FL2VA 832x480, 56 frames, 14GiB RAM budget
 |h3-ncnn-vulkan 20261201 rough-mode 2|22.53|
 |h3-ncnn-vulkan 20261201 rough-mode 3|19.43|
 
+The h3-ncnn-vulkan timings use the 50-point schedule, a 14 GiB RAM limit with swap disabled, and VRAM budgets of 15,872 MiB on RX 9060 XT and 11,776 MiB on RTX 3060. FL2VA timings are the mean of the third and fourth DiT forwards.
+
 ## Download
 
 Download the Linux x86-64 (glibc 2.28 or newer), macOS universal (Apple silicon and Intel), or Windows x86-64 ZIP from [GitHub Releases](https://github.com/nihui/h3-ncnn-vulkan/releases). For a local build, see [Build from Source](#build-from-source).
@@ -146,7 +148,7 @@ T2VA and FL2VA share the DiT in `transformer/fl2va/`. Ref2VA uses `transformer/r
 - Additional disk space for streamed weights. Set `H3_WEIGHT_TMPDIR` to a disk-backed directory with tens of GiB free when paging.
 - RAM and VRAM for the requested resolution, frame count, prompt and references.
 
-The table gives estimated planning budgets with disk weight streaming, rounded up to the next multiple of 128 MiB.
+The table gives RAM and VRAM budgets for disk weight streaming. Each pair is rounded up to a multiple of 128 MiB and checked together with `--estimate-memory` on a discrete GPU with subgroup Flash attention. Other Vulkan devices may select a different attention path.
 
 | Output resolution | Frames | Duration | RAM budget (MiB) | VRAM budget (MiB) |
 |---|---:|---:|---:|---:|
@@ -156,19 +158,19 @@ The table gives estimated planning budgets with disk weight streaming, rounded u
 | 832 × 480 | 56 | 2.33 s | 1408 | 2048 |
 | 832 × 480 | 124 | 5.17 s | 1408 | 3584 |
 | 832 × 480 | 243 | 10.13 s | 1408 | 5760 |
-| 1024 × 1024 | 124 | 5.17 s | 1664 | 7424 |
-| 1280 × 736 | 56 | 2.33 s | 1664 | 3584 |
-| 1280 × 736 | 124 | 5.17 s | 1664 | 6784 |
-| 1280 × 736 | 243 | 10.13 s | 1664 | 12416 |
-| 1920 × 1088 | 56 | 2.33 s | 3072 | 6784 |
+| 1024 × 1024 | 124 | 5.17 s | 1792 | 7424 |
+| 1280 × 736 | 56 | 2.33 s | 1792 | 3584 |
+| 1280 × 736 | 124 | 5.17 s | 1792 | 6784 |
+| 1280 × 736 | 243 | 10.13 s | 1792 | 12416 |
+| 1920 × 1088 | 56 | 2.33 s | 3200 | 6784 |
 | 1920 × 1088 | 124 | 5.17 s | 3200 | 13952 |
 | 1920 × 1088 | 243 | 10.13 s | 3200 | 26496 |
 | 640 × 352 | 489 (joined) | 20.38 s | 1536 | 3072 |
-| 1280 × 736 | 489 (joined) | 20.38 s | 1792 | 9984 |
+| 1280 × 736 | 489 (joined) | 20.38 s | 1920 | 9984 |
 
 The estimates use the prompt in the memory example below, 24 fps, the default 50 scheduler points, a portable BF16 modulation bank, rough mode 0 and WebM output. Single-segment rows use T2VA. Joined rows use FL2VA with four image keyframes and segments of 158, 158 and 175 frames.
 
-The DiT fuses the gate and up projections in each feed-forward block. The planner selects how many token rows to process at once and which paged weights to keep between tiles. AdaLN processes up to 1024 token rows at a time. Attention processes up to 1024 query rows at a time. Each row attends to all keys and values. For long sequences, packed heads are unpacked in groups of up to eight. On devices using the standard attention kernel, the tile size adapts to the key sequence length to keep the score buffer within a 128 MiB target.
+The DiT fuses the gate and up projections in each feed-forward block. The planner selects how many token rows to process at once and which paged weights to keep between tiles. AdaLN processes up to 1024 token rows at a time. Flash attention covers all query rows and streams the full key and value sequence. On long sequences it splits work across head groups and dispatches to fit Vulkan buffer and device limits. In rough mode it can read cached and active keys and values separately. The standard attention path sizes its query tiles for a 128 MiB score buffer target.
 
 The planner uses the ncnn graph, tensor sizes and allocation lifetimes on the selected Vulkan device, including DiT tiles, video VAE tiles and the modulation producer when a bank needs baking. The OS and Vulkan driver need additional capacity. With the bundled ncnn revision, mapped weight pages can stay resident during disk paging, so process RAM can exceed the planning budget.
 
@@ -230,7 +232,7 @@ h3-ncnn-vulkan --ram-budget 16384 --vram-budget 32768 \
     -p "A red ceramic teapot rotates on a table." -s 1280,736 -f 124 -o teapot.webm
 ```
 
-A budget of `0` uses the available capacity automatically. Larger budgets keep more weights resident and improve throughput. The estimate reports the selected stage peaks and the overall requirements with disk paging or resident weights. For joined FL2VA, it includes intermediate results held across segments.
+A budget of `0` uses the available capacity automatically. Larger budgets keep more weights resident and improve throughput. If memory falls below the plan after a model is released, the next stage checks again after 500 ms. The estimate reports the selected stage peaks and the overall requirements with disk paging or resident weights. For joined FL2VA, it includes intermediate results held across segments.
 
 Optional rough K/V reuse
 
