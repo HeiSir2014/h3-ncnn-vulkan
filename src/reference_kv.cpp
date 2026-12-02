@@ -7,6 +7,7 @@
 #include <paramdict.h>
 
 #include <cstdio>
+#include <limits>
 
 namespace h3
 {
@@ -63,7 +64,13 @@ public:
     int forward(const std::vector<ncnn::VkMat>& in, std::vector<ncnn::VkMat>& out, ncnn::VkCompute& cmd,
         const ncnn::Option& opt) const override
     {
-        return cache_->forward(index_, in, out, *crop_, *concat_, cmd, opt);
+        if (in.size() != 2 || out.size() != 2)
+            return -1;
+        ReferenceKVInputs kv;
+        const int ret = cache_->prepare(index_, in[0], in[1], kv, *crop_, cmd, opt);
+        if (ret != 0)
+            return ret;
+        return materialize_reference_kv(kv, out, *crop_, *concat_, cmd, opt);
     }
 
 private:
@@ -106,10 +113,14 @@ bool ReferenceKVCache::begin(std::string& error, const ncnn::VulkanDevice* devic
 {
     const int refresh_step = mode_ == 3 ? 0 : step - step % 2;
     reuse_ = step != refresh_step;
-    visited_ = 0;
+    const bool complete = ready_;
+    ready_ = false;
+    visited_ = -1;
     const std::array<int, 4> shape = { prefix_rows, active_video, cached_audio, active_audio };
     if (step < 0 || prefix_rows <= 0 || active_video <= 0 || active_audio <= 0 || cached_audio < 0
-        || (reuse_ && (!ready_ || refreshed_ != refresh_step || shape != shape_)))
+        || int64_t(prefix_rows) + active_video + cached_audio + active_audio > std::numeric_limits<int>::max()
+        || int64_t(active_video) + active_audio + 3 > std::numeric_limits<int>::max()
+        || (reuse_ && (!complete || refreshed_ != refresh_step || shape != shape_)))
     {
         error = "rough K/V cache shape or refresh step mismatch";
         return false;
@@ -125,12 +136,12 @@ bool ReferenceKVCache::begin(std::string& error, const ncnn::VulkanDevice* devic
         }
         entries_ = {};
         bytes_ = 0;
-        ready_ = false;
         if (!allocator_)
             allocator_ = std::make_unique<ncnn::VkBlobAllocator>(device);
         shape_ = shape;
         refreshed_ = step;
     }
+    visited_ = 0;
     const int active_rows = active_video + active_audio;
     const int total = prefix_rows + active_rows + cached_audio;
     std::fprintf(stderr, "rough K/V step %d %s, computed rows %d/%d\n", step + 1, reuse_ ? "reuse" : "refresh",
@@ -142,6 +153,7 @@ void ReferenceKVCache::clear()
 {
     entries_ = {};
     allocator_.reset();
+    visited_ = -1;
     bytes_ = 0;
     ready_ = false;
 }
@@ -150,81 +162,141 @@ bool ReferenceKVCache::finish(std::string& error)
 {
     if (visited_ != kDiTBlocks)
     {
+        visited_ = -1;
+        ready_ = false;
         error = "rough K/V graph did not visit all transformer blocks";
         return false;
     }
+    visited_ = -1;
+    ready_ = true;
     if (!reuse_)
-    {
-        ready_ = true;
         std::fprintf(stderr, "rough K/V reserved %.1f MiB of tensor buffers\n", (double)bytes_ / kMiB);
-    }
     return true;
 }
 
-int ReferenceKVCache::forward(int index, const std::vector<ncnn::VkMat>& inputs, std::vector<ncnn::VkMat>& outputs,
-    ncnn::Layer& crop, ncnn::Layer& concat, ncnn::VkCompute& command, const ncnn::Option& options)
+int ReferenceKVRows::spans(std::array<ReferenceKVSpan, 4>& spans) const
 {
-    if (index != visited_++ || index < 0 || index >= kDiTBlocks || !allocator_ || inputs.size() != 2
-        || outputs.size() != 2)
-        return -1;
-    const auto [prefix_rows, active_video, cached_audio, active_audio_rows] = shape_;
-    const int active_rows = active_video + active_audio_rows;
-    const int total = prefix_rows + active_rows + cached_audio;
+    const int64_t active = int64_t(video) + audio;
+    if (prefix < 0 || video < 0 || cached_audio < 0 || audio < 0 || active <= 0
+        || int64_t(prefix) + active + cached_audio > std::numeric_limits<int>::max()
+        || (cached_audio && (!prefix || !video || !audio)))
+        return 0;
+    int count = 0;
+    if (prefix)
+        spans[count++] = { ReferenceKVSource::Prefix, 0, prefix };
+    if (cached_audio)
+    {
+        spans[count++] = { ReferenceKVSource::Active, 0, video };
+        spans[count++] = { ReferenceKVSource::Audio, 0, cached_audio };
+        spans[count++] = { ReferenceKVSource::Active, video, audio };
+    }
+    else
+        spans[count++] = { ReferenceKVSource::Active, 0, video + audio };
+    return count;
+}
 
+int ReferenceKVCache::prepare(int index, const ncnn::VkMat& key, const ncnn::VkMat& value,
+    ReferenceKVInputs& kv, ncnn::Layer& crop, ncnn::VkCompute& command, const ncnn::Option& options)
+{
+    if (index != visited_ || index < 0 || index >= kDiTBlocks || !allocator_)
+    {
+        visited_ = -1;
+        return -1;
+    }
+    visited_ = -1;
+    const auto [prefix, video, reference_audio, audio] = shape_;
+    const int total = prefix + video + reference_audio + audio;
+    const int rows = reuse_ ? query_rows(video + audio) : total;
+
+    kv = {};
+    kv.active = { key, value };
     auto& entry = entries_[index];
     for (int i = 0; i < 2; i++)
     {
-        ncnn::VkMat value = inputs[i];
-        if (value.dims != 3 || value.w != kDiTHeadWidth || value.h != (reuse_ ? query_rows(active_rows) : total)
-            || value.c * value.elempack != kDiTHeads || value.elembits() != 16)
+        const auto& input = kv.active[i];
+        if (input.empty() || input.dims != 3 || input.n != 1 || input.w != kDiTHeadWidth || input.h != rows
+            || input.c * input.elempack != kDiTHeads || input.elembits() != 16)
             return -1;
-
-        auto& prefix = entry.prefix[i];
-        auto& audio = entry.reference_audio[i];
         if (!reuse_)
         {
             auto store = options;
             store.blob_vkallocator = allocator_.get();
-            if (!slice_rows(crop, value, 0, prefix_rows, prefix, command, store)
-                || (cached_audio && !slice_rows(crop, value, prefix_rows + active_video,
-                                           cached_audio, audio, command, store)))
+            if (!slice_rows(crop, input, 0, prefix, entry.prefix[i], command, store)
+                || (reference_audio && !slice_rows(crop, input, prefix + video, reference_audio,
+                                           entry.reference_audio[i], command, store)))
                 return -100;
-            const uint64_t added = prefix.buffer_capacity() + (cached_audio ? audio.buffer_capacity() : 0);
-            bytes_ += added;
+            bytes_ += entry.prefix[i].buffer_capacity();
+            if (reference_audio)
+                bytes_ += entry.reference_audio[i].buffer_capacity();
             if (bytes_ > limit_)
             {
                 std::fprintf(stderr, "rough K/V buffers exceeded --kv-cache-mib after allocation\n");
                 return -100;
             }
-            outputs[i] = inputs[i];
-            continue;
         }
-
-        if (prefix.empty() || (cached_audio && audio.empty()))
+        else if (entry.prefix[i].empty() || (reference_audio && entry.reference_audio[i].empty()))
             return -1;
-        if (value.elempack != prefix.elempack)
+    }
+    if (reuse_)
+    {
+        kv.rows = { prefix, video, reference_audio, audio };
+        kv.prefix = entry.prefix;
+        kv.reference_audio = entry.reference_audio;
+    }
+    else
+        kv.rows.video = total;
+    visited_ = index + 1;
+    return 0;
+}
+
+int materialize_reference_kv(const ReferenceKVInputs& kv, std::vector<ncnn::VkMat>& outputs,
+    ncnn::Layer& crop, ncnn::Layer& concat, ncnn::VkCompute& command, const ncnn::Option& options)
+{
+    std::array<ReferenceKVSpan, 4> spans;
+    const int count = kv.rows.spans(spans);
+    if (!count || outputs.size() != 2)
+        return -1;
+    if (count == 1)
+    {
+        outputs[0] = kv.active[0];
+        outputs[1] = kv.active[1];
+        return 0;
+    }
+
+    for (int i = 0; i < 2; i++)
+    {
+        ncnn::VkMat active = kv.active[i];
+        if (active.elempack != kv.prefix[i].elempack)
         {
             ncnn::VkMat packed;
-            concat.vkdev->convert_packing(value, packed, prefix.elempack, command, options);
+            concat.vkdev->convert_packing(active, packed, kv.prefix[i].elempack, command, options);
             if (packed.empty())
                 return -100;
-            value = packed;
+            active = packed;
         }
-        std::vector<ncnn::VkMat> parts = { prefix, value };
-        if (cached_audio)
+        std::vector<ncnn::VkMat> parts(count);
+        for (int j = 0; j < count; j++)
         {
-            ncnn::VkMat video, active_audio;
-            if (!slice_rows(crop, value, 0, active_video, video, command, options)
-                || !slice_rows(crop, value, active_video, active_audio_rows, active_audio, command, options))
-                return -100;
-            parts = { prefix, video, audio, active_audio };
-        }
-        else if (value.h != active_rows)
-        {
-            // Concat reads h rows per head using the original channel stride.
-            // The prefix starts at the same aligned offset as the padded input.
-            parts[1].h = active_rows;
-            parts[1].nstep = (size_t(value.c) - 1) * value.cstep + size_t(active_rows) * value.w;
+            const auto& span = spans[j];
+            if (span.source == ReferenceKVSource::Prefix)
+                parts[j] = kv.prefix[i];
+            else if (span.source == ReferenceKVSource::Audio)
+                parts[j] = kv.reference_audio[i];
+            else if (kv.rows.cached_audio)
+            {
+                if (!slice_rows(crop, active, span.first, span.rows, parts[j], command, options))
+                    return -100;
+            }
+            else
+            {
+                // Concat reads h rows per head using the original channel stride.
+                parts[j] = active;
+                if (span.rows != active.h)
+                {
+                    parts[j].h = span.rows;
+                    parts[j].nstep = (size_t(active.c) - 1) * active.cstep + size_t(span.rows) * active.w;
+                }
+            }
         }
         std::vector<ncnn::VkMat> joined(1);
         if (concat.forward(parts, joined, command, options) || joined[0].empty())
