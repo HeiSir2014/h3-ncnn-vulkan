@@ -17,7 +17,8 @@ AttentionTile attention_tile(int queries, int keys, int heads, size_t scalar_byt
 {
     constexpr int max_rows = 1024;
     constexpr int group_heads = 8;
-    int rows = std::min(queries, max_rows);
+    // Flash streams K/V inside each workgroup. All query tiles can run in one dispatch.
+    int rows = flash ? queries : std::min(queries, max_rows);
     // Unpack a group of Q/K/V heads once and reuse it across all query tiles.
     if (packed && (queries > max_rows || keys > max_rows))
         heads = std::min(group_heads, heads);
