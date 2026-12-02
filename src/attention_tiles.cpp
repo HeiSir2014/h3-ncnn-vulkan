@@ -141,22 +141,27 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
     }
 
     const int sg = info.subgroup_size();
-    if (sg <= 0 || sg > 128 || (sg & (sg - 1)))
-        return;
-    const int threads = sg * 4;
+    const bool valid_sg = sg > 0 && sg <= 128 && !(sg & (sg - 1));
     // The subgroup kernel reuses each K/V tile across 32 query rows.
     const size_t sg_shared = 16 * (32 + 32) * 5 + 4 * 32 * (33 + 3);
-    const size_t portable_shared = 16 * (4 + 32) * 5 + 4 * 4 * (33 + 3) + threads * sizeof(float);
     const bool fixed = info.min_subgroup_size() == unsigned(sg) && info.max_subgroup_size() == unsigned(sg);
     const bool can_set = info.support_subgroup_size_control()
         && (info.querySubgroupSizeControlProperties().requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
-    if ((fixed || can_set) && (info.querySubgroupProperties().supportedStages & VK_SHADER_STAGE_COMPUTE_BIT)
+    if (valid_sg && (fixed || can_set) && (info.querySubgroupProperties().supportedStages & VK_SHADER_STAGE_COMPUTE_BIT)
         && (ops & reductions) == reductions && sg_shared <= limits.maxComputeSharedMemorySize
         && info.max_compute_workgroup_subgroups() >= 4
-        && compile(attention_sg_shader, threads, sg, 32, {32, 32, 32, sg, 4, 4}))
+        && compile(attention_sg_shader, sg * 4, sg, 32, {32, 32, 32, sg, 4, 4}))
         return;
+    // The shared reduction only needs a power-of-two row width. It can also
+    // run on devices that report no compute subgroup size.
+    int width = valid_sg ? sg : 32;
+    const uint32_t max_threads = std::min(limits.maxComputeWorkGroupInvocations, limits.maxComputeWorkGroupSize[0]);
+    while (width > 1 && uint32_t(width * 4) > max_threads)
+        width /= 2;
+    const int threads = width * 4;
+    const size_t portable_shared = 16 * (4 + 32) * 5 + 4 * 4 * (33 + 3) + threads * sizeof(float);
     if (portable_shared <= limits.maxComputeSharedMemorySize)
-        compile(attention_shader, threads, 0, 4, {4, 32, 32, sg, 4, 4});
+        compile(attention_shader, threads, 0, 4, {4, 32, 32, width, 4, 4});
 }
 
 bool direct_attention_plane(uint64_t width, uint64_t heads, uint64_t batch, size_t scalar_bytes, unsigned pack)
