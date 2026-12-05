@@ -37,6 +37,7 @@ add_executable(h3-ncnn-vulkan
     attention_tiles.cpp
     transformer_tiles.cpp
     transformer.cpp
+    quant_gemm.cpp
     vae.cpp
     vae_encoder.cpp
     vae_tiles.cpp

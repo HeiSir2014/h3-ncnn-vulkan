@@ -181,6 +181,8 @@ bool parameter_enabled(const MemoryNode& node, int key)
 bool row_gemm(const MemoryNode& node)
 {
     // Dynamic, untransposed A and a two-dimensional, untransposed output.
+    if (node.type == "QuantGemm")
+        return true;
     return node.type == "Gemm" && !parameter_enabled(node, 2) && !parameter_enabled(node, 4)
         && !parameter_enabled(node, 11) && !parameter_enabled(node, 14);
 }
@@ -199,15 +201,17 @@ size_t tiled_region_length(const std::vector<MemoryNode>& nodes, size_t i)
         && up.name.compare(0, 6, "adaln_") == 0 && slice.outputs.size() == 6)
         return 2;
     // FFN regions include both projections and the gated activation.
-    if (up.inputs.size() != 1 || !parameter_enabled(up, 5) || slice.outputs.size() != 2 || i + 4 >= nodes.size())
+    const bool up_const_b = (up.type == "QuantGemm") || parameter_enabled(up, 5);
+    if (up.inputs.size() != 1 || !up_const_b || slice.outputs.size() != 2 || i + 4 >= nodes.size())
         return 0;
     const auto& swish = nodes[i + 2];
     const auto& mul = nodes[i + 3];
     const auto& down = nodes[i + 4];
+    const bool down_const_b = (down.type == "QuantGemm") || parameter_enabled(down, 5);
     if (swish.type != "Swish" || swish.inputs != std::vector<std::string> { slice.outputs[1] }
         || swish.outputs.size() != 1 || mul.type != "BinaryOp"
         || mul.inputs != std::vector<std::string> { slice.outputs[0], swish.outputs[0] } || mul.outputs.size() != 1
-        || !row_gemm(down) || !parameter_enabled(down, 5) || down.inputs != mul.outputs || down.outputs.size() != 1)
+        || !row_gemm(down) || !down_const_b || down.inputs != mul.outputs || down.outputs.size() != 1)
         return 0;
     return 5;
 }
@@ -245,6 +249,8 @@ bool ffn_projection(const MemoryNode& node, int n, int k)
 
 bool fusable_ffn(const std::vector<MemoryNode>& nodes, size_t i)
 {
+    if (nodes[i].type != "Gemm" || nodes[i + 4].type != "Gemm")
+        return false;
     const auto& slice = nodes[i + 1];
     return ffn_projection(nodes[i], 2 * kDiTFfnWidth, kDiTWidth)
         && slice.quoted_parameters.empty() && nodes[i + 3].quoted_parameters.empty()

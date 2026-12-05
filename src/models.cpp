@@ -6,6 +6,7 @@
 #include "transformer_graph.h"
 #include "transformer_tiles.h"
 #include "snake.h"
+#include "quant_gemm.h"
 
 #include <command.h>
 #include <gpu.h>
@@ -137,6 +138,7 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
     const std::string path = directory_ + "/" + model_path(component);
     std::fprintf(stderr, "loading %s\n", model_path(component));
     auto net = std::make_unique<ncnn::Net>();
+    qwenimage::register_quant_gemm_layer(*net);
     net->set_vulkan_device(gpu_);
     if ((component == Component::AudioEncoder || component == Component::AudioDecoder) && !register_snake_layer(*net))
     {
@@ -150,6 +152,7 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
     net->opt.use_fp16_arithmetic = false;
     net->opt.use_bf16_packed = bf16;
     net->opt.use_bf16_storage = bf16;
+    net->opt.use_cooperative_matrix = bf16;
     net->opt.use_winograd_convolution = false;
     net->opt.use_local_pool_allocator = false;
     if (plan.paged)

@@ -524,6 +524,24 @@ private:
             result.scalar_bytes = layout_.bf16 && !(get(31) & 4) ? 2 : 4;
             return { result };
         }
+        if (node.type == "QuantGemm")
+        {
+            const uint64_t n = static_cast<uint64_t>(get(1)), k = static_cast<uint64_t>(get(2));
+            const uint64_t ka = checked_at(error, first.dimensions, 0);
+            if (!error.empty())
+                return {};
+            if (!ka || ka != k)
+            {
+                error = "QuantGemm input/weight K dimensions differ: " + node.name;
+                return {};
+            }
+            const uint64_t m = checked_at(error, first.dimensions, 1);
+            if (!error.empty())
+                return {};
+            auto result = make({ n, m }, false);
+            result.scalar_bytes = first.scalar_bytes;
+            return { result };
+        }
         if (node.type == "Reshape")
         {
             std::vector<int64_t> dimensions;
@@ -2055,6 +2073,26 @@ void inspect_weight_storage(std::string& error, const std::string& path, MemoryG
                     return;
             }
         }
+        else if (node.type == "QuantGemm")
+        {
+            const uint64_t qtype = get(0), n = get(1), k = get(2), gs = get(3, 32);
+            const uint64_t num_groups = gs ? (k / gs) : 0;
+            const uint64_t qbytes = (qtype == 4) ? multiply(error, n, k / 4)
+                                  : (qtype == 3) ? multiply(error, n, k / 2)
+                                                 : multiply(error, n, k);
+            const uint64_t sbytes = multiply(error, multiply(error, n, num_groups), (qtype == 3 || qtype == 4) ? 4 : 2);
+            if (!error.empty())
+                return;
+            const uint64_t total_q = add(error, qbytes, sbytes);
+            if (!error.empty())
+                return;
+            if (offset > total || total_q > total - offset)
+            {
+                error = "QuantGemm tensor storage exceeds the weight file: " + node.name;
+                return;
+            }
+            offset += total_q;
+        }
         else if (node.type == "Convolution" || node.type == "Convolution3D" || node.type == "ConvolutionDepthWise"
             || node.type == "Deconvolution" || node.type == "DeconvolutionDepthWise")
         {
@@ -2327,6 +2365,23 @@ std::vector<WeightAllocation> model_weight_allocations(
                     return {};
             }
             value.host_loading_scratch = layout.gpu ? add(error, source, converted) : source;
+            if (!error.empty())
+                return {};
+        }
+        else if (node.type == "QuantGemm")
+        {
+            const uint64_t qtype = static_cast<uint64_t>(get(0)), n = static_cast<uint64_t>(get(1)),
+                           k = static_cast<uint64_t>(get(2)), gs = static_cast<uint64_t>(get(3, 32));
+            const uint64_t num_groups = gs ? (k / gs) : 0;
+            const uint64_t qbytes = (qtype == 4) ? multiply(error, n, k / 4)
+                                  : (qtype == 3) ? multiply(error, n, k / 2)
+                                                 : multiply(error, n, k);
+            const uint64_t sbytes = multiply(error, multiply(error, n, num_groups), (qtype == 3 || qtype == 4) ? 4 : 2);
+            if (!error.empty())
+                return {};
+            value.tensors.push_back(qbytes);
+            value.tensors.push_back(sbytes);
+            value.host_loading_scratch = add(error, qbytes, sbytes);
             if (!error.empty())
                 return {};
         }

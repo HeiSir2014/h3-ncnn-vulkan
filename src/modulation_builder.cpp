@@ -9,10 +9,56 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <ostream>
 
 namespace h3
 {
+namespace
+{
+bool load_adaln_curve_table(const std::filesystem::path& path, std::vector<float>& table, int& grid_len, int& t_dim)
+{
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec))
+        return false;
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+        return false;
+    uint32_t header[2] = { 0, 0 };
+    in.read(reinterpret_cast<char*>(header), sizeof(header));
+    if (!in || header[0] < 2 || header[1] == 0 || header[1] > 256)
+        return false;
+    grid_len = static_cast<int>(header[0]);
+    t_dim = static_cast<int>(header[1]);
+    table.resize(static_cast<size_t>(grid_len) * static_cast<size_t>(t_dim));
+    in.read(reinterpret_cast<char*>(table.data()), static_cast<std::streamsize>(table.size() * sizeof(float)));
+    return static_cast<bool>(in);
+}
+
+ncnn::Mat curve_time_features(const std::vector<float>& times, const std::vector<float>& table, int grid_len, int t_dim)
+{
+    ncnn::Mat features(256, (int)times.size());
+    if (features.empty())
+        return features;
+    features.fill(0.f);
+    for (int i = 0; i < features.h; i++)
+    {
+        const float t = std::max(0.f, std::min(1.f, times[i]));
+        const float pos = t * static_cast<float>(grid_len - 1);
+        const int i0 = std::min(static_cast<int>(std::floor(pos)), grid_len - 2);
+        const float frac = pos - static_cast<float>(i0);
+        float* row = features.row(i);
+        for (int d = 0; d < t_dim; d++)
+        {
+            const float v0 = table[static_cast<size_t>(i0) * t_dim + d];
+            const float v1 = table[static_cast<size_t>(i0 + 1) * t_dim + d];
+            row[d] = v0 + (v1 - v0) * frac;
+        }
+    }
+    return features;
+}
+} // namespace
 ncnn::Mat modulation_time_features(const std::vector<float>& times)
 {
     ncnn::Mat features(256, (int)times.size());
@@ -41,11 +87,18 @@ bool build_modulations(std::string& error, H3ModelSet& models, bool reference,
         = pi ? nullptr : models.prepare(error, reference ? Component::ReferenceModulations : Component::Modulations);
     if (!pi && !producer)
         return false;
+    std::vector<float> curve_table;
+    int curve_grid = 0, curve_dim = 0;
+    const std::filesystem::path curve_path = std::filesystem::path(models.directory()) / "transformer"
+        / (reference ? "ref2va" : "fl2va") / "fixed-build" / "adaln_t_table.bin";
+    const bool use_curve = !pi && load_adaln_curve_table(curve_path, curve_table, curve_grid, curve_dim);
     for (size_t step = 0; step < features.size(); step++)
     {
         std::vector<ncnn::Mat> values;
+        const ncnn::Mat step_feat = use_curve ? curve_time_features(schedule[step], curve_table, curve_grid, curve_dim)
+                                              : features[step];
         if (pi ? !lora->make_modulations(error, schedule[step], values)
-               : !run_model(error, *producer, { { "time_features", features[step], true } }, names, values))
+               : !run_model(error, *producer, { { "time_features", step_feat, true } }, names, values))
             return false;
         uint64_t hash = kHashStart;
         for (int i = 0; i < kModulationTables; i++)
