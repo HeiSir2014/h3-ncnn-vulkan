@@ -148,7 +148,7 @@ T2VA and FL2VA share the DiT in `transformer/fl2va/`. Ref2VA uses `transformer/r
 - Additional disk space for streamed weights. Set `H3_WEIGHT_TMPDIR` to a disk-backed directory with tens of GiB free when paging.
 - RAM and VRAM for the requested resolution, frame count, prompt and references.
 
-The table gives RAM and VRAM budgets for disk weight streaming. Each pair is rounded up to a multiple of 128 MiB and checked together with `--estimate-memory` on a discrete GPU with subgroup Flash attention. Other Vulkan devices may select a different attention path.
+The table gives RAM and VRAM budgets for disk weight streaming. Each pair is rounded up to a multiple of 128 MiB and checked together with `--estimate-memory` with discrete Vulkan memory layouts. Entries above the available device memory describe the requirements of the graph. Other Vulkan devices may select a different attention path.
 
 | Output resolution | Frames | Duration | RAM budget (MiB) | VRAM budget (MiB) |
 |---|---:|---:|---:|---:|
@@ -158,15 +158,15 @@ The table gives RAM and VRAM budgets for disk weight streaming. Each pair is rou
 | 832 × 480 | 56 | 2.33 s | 1408 | 2048 |
 | 832 × 480 | 124 | 5.17 s | 1408 | 3584 |
 | 832 × 480 | 243 | 10.13 s | 1408 | 5760 |
-| 1024 × 1024 | 124 | 5.17 s | 1792 | 7424 |
-| 1280 × 736 | 56 | 2.33 s | 1792 | 3584 |
-| 1280 × 736 | 124 | 5.17 s | 1792 | 6784 |
-| 1280 × 736 | 243 | 10.13 s | 1792 | 12416 |
-| 1920 × 1088 | 56 | 2.33 s | 3200 | 6784 |
+| 1024 × 1024 | 124 | 5.17 s | 1664 | 7424 |
+| 1280 × 736 | 56 | 2.33 s | 1664 | 3584 |
+| 1280 × 736 | 124 | 5.17 s | 1664 | 6784 |
+| 1280 × 736 | 243 | 10.13 s | 1664 | 12416 |
+| 1920 × 1088 | 56 | 2.33 s | 3072 | 6784 |
 | 1920 × 1088 | 124 | 5.17 s | 3200 | 13952 |
 | 1920 × 1088 | 243 | 10.13 s | 3200 | 26496 |
 | 640 × 352 | 489 (joined) | 20.38 s | 1536 | 3072 |
-| 1280 × 736 | 489 (joined) | 20.38 s | 1920 | 9984 |
+| 1280 × 736 | 489 (joined) | 20.38 s | 1792 | 9984 |
 
 The estimates use the prompt in the memory example below, 24 fps, the default 50 scheduler points, a portable BF16 modulation bank, rough mode 0 and WebM output. Single-segment rows use T2VA. Joined rows use FL2VA with four image keyframes and segments of 158, 158 and 175 frames.
 
