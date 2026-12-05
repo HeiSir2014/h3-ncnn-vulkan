@@ -7,6 +7,11 @@
 #include <cstdio>
 #include <limits>
 #include <string_view>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 namespace
 {
@@ -263,6 +268,29 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
 
 int main(int argc, char** argv)
 {
+#ifdef _WIN32
+    std::vector<std::string> utf8_storage;
+    std::vector<char*> utf8_argv;
+    int wargc = 0;
+    if (LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc))
+    {
+        utf8_storage.reserve(wargc);
+        utf8_argv.reserve(wargc);
+        for (int i = 0; i < wargc; i++)
+        {
+            const int len = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+            std::string s(len > 0 ? len - 1 : 0, '\0');
+            if (len > 1)
+                WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), len, nullptr, nullptr);
+            utf8_storage.push_back(std::move(s));
+        }
+        LocalFree(wargv);
+        for (auto& s : utf8_storage)
+            utf8_argv.push_back(s.data());
+        argc = wargc;
+        argv = utf8_argv.data();
+    }
+#endif
     if (argc == 1 || (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")))
     {
         print_usage();

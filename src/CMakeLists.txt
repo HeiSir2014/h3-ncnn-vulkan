@@ -79,7 +79,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(h3-ncnn-vulkan PRIVATE ncnn ${DEPS_CODEC_LIBRARIES} Threads::Threads)
 
 if(WIN32)
-    target_link_libraries(h3-ncnn-vulkan PRIVATE psapi)
+    target_link_libraries(h3-ncnn-vulkan PRIVATE psapi shell32)
 endif()
 
 install(TARGETS h3-ncnn-vulkan RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
