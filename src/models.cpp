@@ -133,35 +133,40 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
     release();
 
     const bool bf16 = model_bf16(component);
-    const auto& plan = memory_plan_.stages[static_cast<size_t>(component)].selected;
+    auto plan = memory_plan_.stages[static_cast<size_t>(component)].selected;
+    std::filesystem::path temporary;
     if (plan.vram)
     {
-        for (int attempt = 0; ; attempt++)
+        const auto disk_available = [&]()
         {
-            const auto available = query_memory(error, device());
+            std::error_code ec;
+            const char* directory = std::getenv("H3_WEIGHT_TMPDIR");
+            temporary = directory ? std::filesystem::path(directory) : std::filesystem::temp_directory_path(ec);
+            const auto space = ec ? std::filesystem::space_info {} : std::filesystem::space(temporary, ec);
+            return ec ? uint64_t(0) : uint64_t(space.available);
+        };
+        auto available = query_memory(error, device());
+        const bool released = released_;
+        released_ = false;
+        if (!error.empty())
+            return nullptr;
+        if (released && !stage_memory_fits(memory_plan_, component, available))
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            available = query_memory(error, device());
             if (!error.empty())
                 return nullptr;
-            const uint64_t ram = available.shared_heap ? plan.ram + plan.vram : plan.ram;
-            if (available.ram_available >= ram && available.vram_available >= plan.vram
-                && available.host_visible_available >= plan.host_visible)
-                break;
-
-            // The driver can update its heap budget after the previous net has been released.
-            if (attempt == 0 && loaded_ != Component::Count)
-            {
-                std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                continue;
-            }
-
-            char message[384];
-            std::snprintf(message, sizeof(message),
-                "available memory fell below the planned peak for %s (available/required bytes: "
-                "RAM %llu/%llu, VRAM %llu/%llu, host-visible %llu/%llu)",
-                component_name(component), (unsigned long long)available.ram_available, (unsigned long long)ram,
-                (unsigned long long)available.vram_available, (unsigned long long)plan.vram,
-                (unsigned long long)available.host_visible_available, (unsigned long long)plan.host_visible);
-            error = message;
-            return nullptr;
+        }
+        if (plan.disk_weights || !stage_memory_fits(memory_plan_, component, available))
+            available.disk_available = disk_available();
+        if (!stage_memory_fits(memory_plan_, component, available))
+        {
+            plan = replan_stage(error, memory_plan_, component, device(), available);
+            if (!error.empty())
+                return nullptr;
+            std::fprintf(stderr, "replanned %s weights (VRAM %llu, RAM %llu, disk %llu MiB)\n",
+                component_name(component), (unsigned long long)(plan.vram_weights / kMiB),
+                (unsigned long long)(plan.host_weights / kMiB), (unsigned long long)(plan.disk_weights / kMiB));
         }
     }
     const std::string path = directory_ + "/" + model_path(component);
@@ -185,23 +190,10 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
     if (plan.paged)
     {
         net->opt.use_weights_in_disk = true;
-        net->opt.weight_device_memory_limit = static_cast<size_t>(plan.vram_weights);
-        net->opt.weight_host_memory_limit = static_cast<size_t>(plan.host_weights);
+        net->opt.weight_device_memory_limit = static_cast<size_t>(plan.vram_weight_limit);
+        net->opt.weight_host_memory_limit = static_cast<size_t>(plan.host_weight_limit);
         if (plan.disk_weights)
-        {
-            std::error_code ec;
-            const char* override_directory = std::getenv("H3_WEIGHT_TMPDIR");
-            const auto temporary = override_directory ? std::filesystem::path(override_directory)
-                                                     : std::filesystem::temp_directory_path(ec);
-            const auto disk = std::filesystem::space(temporary, ec);
-            if (ec || disk.available < plan.disk_weights)
-            {
-                error = std::string("insufficient temporary disk space for paged ") + component_name(component)
-                    + "; set H3_WEIGHT_TMPDIR to a disk-backed directory with sufficient free space";
-                return nullptr;
-            }
             net->set_weight_file_directory(temporary.string().c_str());
-        }
     }
     const bool transformer = component == Component::TransformerCore || component == Component::ReferenceTransformerCore;
     const bool rough = cache_ && transformer;
@@ -265,13 +257,8 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
     if (plan.vram)
     {
         const auto available = query_memory(error, device());
-        if (!error.empty())
+        if (!error.empty() || !check_stage_workspace(error, memory_plan_, component, plan, available))
             return nullptr;
-        if (available.vram_available < plan.vram_workspace)
-        {
-            error = std::string("available VRAM fell below the workspace required by ") + component_name(component);
-            return nullptr;
-        }
     }
 
     loaded_ = component;
@@ -281,9 +268,14 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
 
 void H3ModelSet::release()
 {
+    if (!net_)
+        return;
+
     net_.reset();
+    released_ = true;
     if (cache_ && (loaded_ == Component::TransformerCore || loaded_ == Component::ReferenceTransformerCore))
         cache_->clear();
+    loaded_ = Component::Count;
 }
 
 ncnn::Mat unpack_float32(std::string& error, const ncnn::Mat& value)

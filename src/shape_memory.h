@@ -110,9 +110,9 @@ private:
 };
 struct GraphMemoryRequest
 {
-    // CPU inputs are uploaded lazily, at their first consumer.
+    // FP32 inputs are uploaded in this order before extraction.
     std::map<std::string, MemoryShape> inputs;
-    std::set<std::string> raw_inputs;
+    std::vector<std::string> raw_inputs;
     uint64_t kv_full_rows = 0;
     uint64_t kv_prefix_rows = 0;
     uint64_t kv_active_video = 0;
@@ -144,6 +144,14 @@ struct GraphMemoryUsage
     int executions = 1;
     std::map<std::string, MemoryShape> output_shapes;
     std::vector<std::string> execution_order;
+    struct Command
+    {
+        size_t end;
+        uint64_t device_pool;
+    };
+    std::vector<Command> commands;
+    uint64_t retained_device = 0;
+    uint64_t retained_host = 0;
     std::map<std::string, std::string> weight_sources;
     std::map<std::string, std::vector<size_t>> weight_tensor_selection;
     uint64_t ffn_tiles = 0;
@@ -163,6 +171,12 @@ struct WeightAllocation
 // The actual packed/uploaded tensors, including both enabled Winograd transforms.
 std::vector<WeightAllocation> model_weight_allocations(
     std::string& error, const MemoryGraph& graph, const AllocationLayout& layout);
+struct StreamingMemoryUsage
+{
+    uint64_t device_peak = 0;
+    uint64_t host_staging = 0;
+    uint64_t host_peak = 0;
+};
 struct WeightMemoryUsage
 {
     uint64_t device_resident = 0;
@@ -172,9 +186,8 @@ struct WeightMemoryUsage
     uint64_t loading_host_peak = 0;
     uint64_t loading_host_scratch = 0;
     uint64_t loading_staging_peak = 0;
-    uint64_t streaming_device_pool = 0;
-    uint64_t streaming_host_staging = 0;
-    uint64_t streaming_host_source = 0;
+    uint64_t loading_host_visible_peak = 0;
+    std::vector<StreamingMemoryUsage> forwards;
     uint64_t uploaded_bytes = 0;
     WeightPlacements placements;
 };

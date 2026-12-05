@@ -232,7 +232,9 @@ h3-ncnn-vulkan --ram-budget 16384 --vram-budget 32768 \
     -p "A red ceramic teapot rotates on a table." -s 1280,736 -f 124 -o teapot.webm
 ```
 
-A budget of `0` uses the available capacity automatically. Larger budgets keep more weights resident and improve throughput. If memory falls below the plan after a model is released, the next stage checks again after 500 ms. The estimate reports the selected stage peaks and the overall requirements with disk paging or resident weights. For joined FL2VA, it includes intermediate results held across segments.
+A budget of `0` uses the available capacity automatically. Larger budgets can keep more weights resident and improve throughput. Each stage checks available memory before loading its model. After a model is released, a shortfall gets one more check after 500 ms. If the original plan still exceeds available memory, the stage selects a weight placement that fits. For joined FL2VA, the estimate includes intermediate results held across segments.
+
+`--estimate-memory` reports the requirements for the requested budgets without loading model weights. At runtime, stage admission also depends on the memory available at the time.
 
 Optional rough K/V reuse
 

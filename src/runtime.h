@@ -33,6 +33,7 @@ struct MemorySnapshot
     uint64_t device_budget = 0;
     uint64_t host_visible_available = UINT64_MAX;
     bool shared_heap = false;
+    uint64_t disk_available = UINT64_MAX;
 };
 
 MemorySnapshot query_memory(std::string& error, const ncnn::VulkanDevice* device);

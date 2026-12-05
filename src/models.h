@@ -45,6 +45,7 @@ private:
     const Lora* lora_ = nullptr;
     MemoryPlan memory_plan_ {};
     Component loaded_ = Component::Count;
+    bool released_ = false;
     std::unique_ptr<ReferenceKVCache> cache_;
     std::unique_ptr<AttentionKernels> attention_;
     std::unique_ptr<ncnn::Net> net_;
