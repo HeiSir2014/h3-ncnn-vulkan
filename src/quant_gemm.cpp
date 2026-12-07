@@ -2240,10 +2240,13 @@ int QuantGemm::destroy_pipeline(const ncnn::Option& opt)
             dl_opt.use_fp16_storage = false;
             dl_opt.use_fp16_packed = false;
             dl_opt.use_packing_layout = false;
+            ncnn::VkAllocator* staging = vkdev->acquire_staging_allocator();
+            dl_opt.staging_vkallocator = staging;
             ncnn::Mat host_max;
             ncnn::VkCompute cmd(vkdev);
             cmd.record_download(calib_max_vk_, host_max, dl_opt);
             cmd.submit_and_wait();
+            vkdev->reclaim_staging_allocator(staging);
             if (!host_max.empty() && host_max.w == K_)
             {
                 append_calib_record(path, name, K_, reinterpret_cast<const float*>(host_max.data));
