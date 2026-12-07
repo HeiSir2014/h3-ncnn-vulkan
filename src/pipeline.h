@@ -57,6 +57,10 @@ struct GenerateRequest
     int reference_video_short_edge = 768;
     float draft_scale = 0.f;
     int draft_steps = 0;
+    std::string latent_upscaler;
+    int upscale_width = 0;
+    int upscale_height = 0;
+    float upscale_scale = 0.f;
     uint64_t seed = 42;
 };
 

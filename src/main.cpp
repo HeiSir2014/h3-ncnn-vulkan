@@ -42,6 +42,9 @@ void print_usage()
         "  --rough-mode 0|1|2|3              exact, alternate text, alternate full, freeze full (default: 0)\n"
         "  --draft-scale VALUE               coarse-to-fine draft scale in (0,1), 0=off (default: 0)\n"
         "  --draft-steps N                   draft denoising steps before full-res refine (default: steps/2)\n"
+        "  --latent-upscaler DIR             ncnn 3D latent upscaler directory (upscaler_in/upscaler_out)\n"
+        "  --upscale-size W,H                target pixel dimensions after 3D latent upscaling (multiples of 32)\n"
+        "  --upscale-scale VALUE             upscale multiplier for 3D latent upscaler (e.g. 1.5, 2.0)\n"
         "  --kv-cache-mib N                  Vulkan K/V cache ceiling (default: 6144)\n"
         "  --ram-budget MiB                  process RAM budget (0=auto, default)\n"
         "  --vram-budget MiB                 Vulkan memory budget (0=auto, default)\n"
@@ -170,6 +173,21 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
         }
         else if (option == "--draft-steps")
             request.draft_steps = number<int>(error, value, option);
+        else if (option == "--latent-upscaler")
+            request.latent_upscaler = std::string(value);
+        else if (option == "--upscale-size")
+        {
+            const auto comma = value.find(',');
+            if (comma == std::string_view::npos)
+                return fail("--upscale-size expects WIDTH,HEIGHT");
+            request.upscale_width = number<int>(error, value.substr(0, comma), option);
+            request.upscale_height = number<int>(error, value.substr(comma + 1), option);
+        }
+        else if (option == "--upscale-scale")
+        {
+            if (!h3::parse_float(std::string(value), request.upscale_scale))
+                return fail("invalid --upscale-scale value");
+        }
         else if (option == "--kv-cache-mib")
             config.kv_cache_mib = number<int>(error, value, option);
         else if (option == "--seed" || option == "-r")
@@ -270,6 +288,11 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
         return fail("invalid rough mode or K/V cache ceiling");
     if (request.draft_scale < 0.f || request.draft_scale >= 1.f || request.draft_steps < 0)
         return fail("invalid --draft-scale (expected 0 or (0, 1)) or --draft-steps");
+    if ((request.upscale_width == 0) != (request.upscale_height == 0) || request.upscale_width < 0
+        || request.upscale_height < 0 || request.upscale_width > 4096 || request.upscale_height > 4096
+        || request.upscale_width % 32 || request.upscale_height % 32 || request.upscale_scale < 0.f
+        || request.upscale_scale > 4.f)
+        return fail("invalid --upscale-size (multiples of 32 up to 4096) or --upscale-scale");
     if (config.bake_modulations >= 0 && (config.rough_mode || !images.empty()
             || !request.references.empty() || !request.last_image.empty()))
         return fail("modulation baking takes a workflow and condition type without media inputs");

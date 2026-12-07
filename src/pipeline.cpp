@@ -2,6 +2,7 @@
 #include "pipeline.h"
 #include "audio_vae.h"
 #include "condition_tables.h"
+#include "latent_upscaler.h"
 #include "lora.h"
 #include "reference_input.h"
 #include "reference_kv.h"
@@ -758,6 +759,33 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
     }
     models.release();
 
+    int out_width = width, out_height = height;
+    if (!request.latent_upscaler.empty())
+    {
+        if (request.upscale_width > 0 && request.upscale_height > 0)
+        {
+            out_width = request.upscale_width;
+            out_height = request.upscale_height;
+        }
+        else if (request.upscale_scale > 1.f)
+        {
+            out_width = std::max(32, (int)std::lround(width * request.upscale_scale / 32.f) * 32);
+            out_height = std::max(32, (int)std::lround(height * request.upscale_scale / 32.f) * 32);
+        }
+        if (out_width > width || out_height > height)
+        {
+            const int target_lw = out_width / kSpatialScale;
+            const int target_lh = out_height / kSpatialScale;
+            for (auto& clip : clips)
+            {
+                clip.video = upscale_video_latent_3d(
+                    error, device, request.latent_upscaler, clip.video, target_lw, target_lh);
+                if (clip.video.empty())
+                    return false;
+            }
+        }
+    }
+
     const auto decode_start = Clock::now();
     for (auto& clip : clips)
     {
@@ -768,7 +796,7 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
     }
 
     MediaWriter muxer;
-    if (!video_ok(muxer.open(request.output, width, height, (int)total_frames), error))
+    if (!video_ok(muxer.open(request.output, out_width, out_height, (int)total_frames), error))
         return false;
     for (size_t i = 0; i < count; i++)
     {
