@@ -366,13 +366,14 @@ bool run_stage(std::string& error, const ncnn::VulkanDevice* device, const std::
     if (use_gpu)
         net.set_vulkan_device(device);
     net.opt.use_vulkan_compute = use_gpu;
-    const bool bf16 = use_gpu && device->info.support_bf16_storage();
-    net.opt.use_fp16_packed = false;
-    net.opt.use_fp16_storage = false;
+    const bool fp16 = use_gpu && device->info.support_fp16_storage() && device->info.support_fp16_packed();
+    const bool bf16 = use_gpu && !fp16 && device->info.support_bf16_storage();
+    net.opt.use_fp16_packed = fp16;
+    net.opt.use_fp16_storage = fp16;
     net.opt.use_fp16_arithmetic = false;
     net.opt.use_bf16_packed = bf16;
     net.opt.use_bf16_storage = bf16;
-    net.opt.use_cooperative_matrix = bf16;
+    net.opt.use_cooperative_matrix = fp16;
     net.opt.use_winograd_convolution = false;
 
     const std::string param_path = base_path + ".ncnn.param";

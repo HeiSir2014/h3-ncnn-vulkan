@@ -256,7 +256,8 @@ ncnn::Mat resize_video_latent(const ncnn::Mat& src, int dst_w, int dst_h)
 
 bool sample_clip(std::string& error, H3ModelSet& models, Component component, ModulationBank& bank,
     const std::vector<float>& video_sigmas, const std::vector<float>& audio_sigmas,
-    uint64_t seed, bool shared_keyframes, float draft_scale, int draft_steps_req, Clip& clip)
+    uint64_t seed, bool shared_keyframes, float draft_scale, int draft_steps_req,
+    const std::string& latent_upscaler, Clip& clip)
 {
     const auto& workload = clip.workload;
     const int width = workload.width, height = workload.height;
@@ -423,11 +424,14 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
         ncnn::Mat draft_x0 = unpatchify_video(draft_x0_patch, 0, draft_latent_w, draft_latent_h, latent_frames);
         draft_x0_patch.release();
         draft_video.release();
-        ncnn::Mat full_x0 = resize_video_latent(draft_x0, latent_w, latent_h);
+        ncnn::Mat full_x0 = !latent_upscaler.empty()
+            ? upscale_video_latent_3d(error, models.device(), latent_upscaler, draft_x0, latent_w, latent_h)
+            : resize_video_latent(draft_x0, latent_w, latent_h);
         draft_x0.release();
         if (full_x0.empty())
         {
-            error = "cannot upsample draft latent to full resolution";
+            if (error.empty())
+                error = "cannot upsample draft latent to full resolution";
             return false;
         }
         // Re-noise upsampled x0_hat onto the Rectified Flow trajectory at sigma_next.
@@ -754,7 +758,7 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
         if (joined)
             std::fprintf(stderr, "FL2VA segment %zu/%zu\n", i + 1, count);
         if (!sample_clip(error, models, component, banks[clip.bank].data, video_sigmas, audio_sigmas,
-                request.seed, joined, request.draft_scale, request.draft_steps, clip))
+                request.seed, joined, request.draft_scale, request.draft_steps, request.latent_upscaler, clip))
             return false;
     }
     models.release();
