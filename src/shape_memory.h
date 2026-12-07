@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "attention_tiles.h"
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -55,6 +56,7 @@ struct AllocationLayout
     bool bf16 = false;
     bool discrete = true;
     bool subgroup_reductions = false;
+    AttentionDispatchLimits direct_attention, compact_attention;
     uint32_t flash_output_limit = 0;
     uint32_t cpu_threads = 1;
     uint32_t cpu_vector_width = 1;
@@ -78,6 +80,10 @@ struct AllocationLayout
     std::function<uint64_t(std::string&, uint64_t, bool)> memory_requirement;
     uint64_t allocation_bytes(std::string& error, uint64_t size, bool staging = false) const;
 };
+struct BufferRange
+{
+    uint64_t offset, bytes;
+};
 // Same first-fit splitting/coalescing and block sizing as VkBlobAllocator.
 // It stores offsets and byte counts only, never tensor payloads.
 class AllocationPool
@@ -91,30 +97,27 @@ public:
     uint64_t peak_live_bytes() const;
 
 private:
-    struct Range
-    {
-        uint64_t offset, bytes;
-    };
     struct Allocation
     {
         size_t block;
-        Range range;
+        BufferRange range;
         bool active;
     };
     AllocationLayout layout_;
     uint64_t block_size_, allocated_ = 0, live_ = 0, peak_live_ = 0;
-    std::vector<std::vector<Range>> free_;
+    std::vector<std::vector<BufferRange>> free_;
     std::vector<Allocation> allocations_;
 };
 struct GraphMemoryRequest
 {
-    // CPU inputs are uploaded lazily, at their first consumer.
+    // FP32 inputs are uploaded in this order before extraction.
     std::map<std::string, MemoryShape> inputs;
-    std::set<std::string> raw_inputs;
+    std::vector<std::string> raw_inputs;
     uint64_t kv_full_rows = 0;
+    uint64_t kv_prefix_rows = 0;
     uint64_t kv_active_video = 0;
     uint64_t kv_active_audio = 0;
-    bool kv_has_cached_audio = false;
+    uint64_t kv_cached_audio = 0;
     // Already-accounted caches/live host inputs bypass their producers/uploads.
     std::map<std::string, MemoryShape> device_inputs;
     std::map<std::string, std::string> aliases;
@@ -141,6 +144,14 @@ struct GraphMemoryUsage
     int executions = 1;
     std::map<std::string, MemoryShape> output_shapes;
     std::vector<std::string> execution_order;
+    struct Command
+    {
+        size_t end;
+        uint64_t device_pool;
+    };
+    std::vector<Command> commands;
+    uint64_t retained_device = 0;
+    uint64_t retained_host = 0;
     std::map<std::string, std::string> weight_sources;
     std::map<std::string, std::vector<size_t>> weight_tensor_selection;
     uint64_t ffn_tiles = 0;
@@ -160,6 +171,12 @@ struct WeightAllocation
 // The actual packed/uploaded tensors, including both enabled Winograd transforms.
 std::vector<WeightAllocation> model_weight_allocations(
     std::string& error, const MemoryGraph& graph, const AllocationLayout& layout);
+struct StreamingMemoryUsage
+{
+    uint64_t device_peak = 0;
+    uint64_t host_staging = 0;
+    uint64_t host_peak = 0;
+};
 struct WeightMemoryUsage
 {
     uint64_t device_resident = 0;
@@ -169,9 +186,8 @@ struct WeightMemoryUsage
     uint64_t loading_host_peak = 0;
     uint64_t loading_host_scratch = 0;
     uint64_t loading_staging_peak = 0;
-    uint64_t streaming_device_pool = 0;
-    uint64_t streaming_host_staging = 0;
-    uint64_t streaming_host_source = 0;
+    uint64_t loading_host_visible_peak = 0;
+    std::vector<StreamingMemoryUsage> forwards;
     uint64_t uploaded_bytes = 0;
     WeightPlacements placements;
 };

@@ -9,44 +9,51 @@
 
 namespace h3
 {
-uint32_t flash_attention_output_limit(const ncnn::VulkanDevice* device, bool bf16)
+FlashAttentionTile flash_attention_tile(const ncnn::VulkanDevice* device, bool bf16)
 {
+    FlashAttentionTile tile;
     const auto& info = device->info;
+    // Upstream SDPA disables cooperative Flash on Adreno pending validation.
     if (!bf16 || info.vendor_id() == 0x5143)
-        return 0;
+        return tile;
     if (!info.support_bf16_cooperative_matrix())
-        return 32 * 8; // ncnn's non-cooperative Flash Attention tile.
-
+    {
+        tile.output_limit = 32 * 8;
+        return tile;
+    }
     const uint32_t required
         = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
     if ((info.support_subgroup_ops() & required) != required)
-        return 0;
-    int m = 0, n = 0, k = 0, subgroup = 0;
+        return tile;
     info.get_optimal_cooperative_matrix_mnk(1024, 1024, 1024, VK_COMPONENT_TYPE_BFLOAT16_KHR,
-        VK_COMPONENT_TYPE_FLOAT32_KHR, VK_SCOPE_SUBGROUP_KHR, m, n, k, subgroup);
-    if (!m || !n || n % 8 || k != n || subgroup < n)
-        return 0;
+        VK_COMPONENT_TYPE_FLOAT32_KHR, VK_SCOPE_SUBGROUP_KHR, tile.m, tile.n, tile.k, tile.subgroup);
+    if (tile.m <= 0 || tile.n < 8 || tile.n % 8 || tile.k != tile.n || tile.subgroup < tile.n)
+        return tile;
 
-    int sm = 2, wm = 2, pn = std::min(4, subgroup / n);
+    // Match the native key grouping, which determines where probabilities round to BF16.
+    tile.key_tiles = std::min(4, tile.subgroup / tile.n);
     for (;;)
     {
-        const uint64_t rows = static_cast<uint64_t>(sm * wm * m);
-        const uint64_t shared = 16 * (rows + static_cast<uint64_t>(pn * n)) * (k / 8)
-            + 4 * rows * static_cast<uint64_t>((pn + 1) * n + 3);
-        const uint32_t invocations = static_cast<uint32_t>(subgroup * wm);
+        const uint64_t rows = uint64_t(tile.subgroup_m) * tile.workgroup_m * tile.m;
+        const uint64_t shared = 16 * (rows + uint64_t(tile.key_tiles) * tile.n) * (tile.k / 8)
+            + 4 * rows * ((tile.key_tiles + 1) * tile.n + 3);
+        const uint32_t invocations = tile.subgroup * tile.workgroup_m;
         if (shared <= info.max_shared_memory_size() && invocations <= info.max_workgroup_invocations()
-            && invocations <= info.max_workgroup_size_x()
-            && static_cast<uint32_t>(wm) <= info.max_compute_workgroup_subgroups())
-            return static_cast<uint32_t>(n * 8);
-        if (pn > 1)
-            pn /= 2;
-        else if (wm > 1)
-            wm = 1;
-        else if (sm > 1)
-            sm = 1;
+            && invocations <= info.max_workgroup_size_x() && unsigned(tile.workgroup_m) <= info.max_compute_workgroup_subgroups())
+        {
+            tile.output_limit = tile.n * 8;
+            break;
+        }
+        if (tile.key_tiles > 1)
+            tile.key_tiles /= 2;
+        else if (tile.workgroup_m > 1)
+            tile.workgroup_m = 1;
+        else if (tile.subgroup_m > 1)
+            tile.subgroup_m = 1;
         else
-            return 0;
+            break;
     }
+    return tile;
 }
 
 AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool bf16)
@@ -93,7 +100,7 @@ AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool 
             return ffn_weight_columns(device, opt, rows, k, n, gate);
         };
     }
-    result.flash_output_limit = flash_attention_output_limit(device, bf16);
+    result.flash_output_limit = flash_attention_tile(device, bf16).output_limit;
     result.gemm_weight_shape
         = [device, cooperative](std::string& resource_error, uint64_t raw_m, uint64_t raw_n, uint64_t raw_k)
     {

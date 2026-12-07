@@ -59,6 +59,7 @@ bool full_subgroup(const ncnn::GpuInfo& info, int sg)
 struct CooperativeTile
 {
     int m = 0, n = 0, k = 0, subgroup_size = 0;
+    bool direct_b = false;
     static constexpr int sg_m = 2, sg_n = 2, sg_k = 2;
     static constexpr int wg_m = 2, wg_n = 2;
 };
@@ -92,6 +93,8 @@ bool cooperative_tile(CooperativeTile& tile, const ncnn::VulkanDevice* device, c
         return false;
     const uint64_t a_bytes = a_fragment * tile.sg_m * tile.wg_m * tile.sg_k;
     const uint64_t out_bytes = uint64_t(tile.m) * tile.n * groups * 4 * (gate ? 2 : 1);
+    const uint64_t b_bytes = uint64_t(tile.n) * tile.k * 2 * tile.sg_n * tile.wg_n * tile.sg_k * (gate ? 2 : 1);
+    tile.direct_b = a_bytes + out_bytes + b_bytes > limits.maxComputeSharedMemorySize;
     const int columns = packed_columns(n, tile.n * tile.sg_n * tile.wg_n);
     const uint64_t elements = uint64_t(k) * columns * (gate ? 2 : 1);
     return out_bytes <= limits.maxComputeSharedMemorySize - a_bytes
@@ -105,6 +108,7 @@ bool create_projection(Projection& projection, const ncnn::VulkanDevice* device,
     options.vulkan_device_index = device->info.device_index();
     const auto& info = device->info;
     const auto& limits = info.physicalDeviceProperties().limits;
+    CooperativeTile tile;
     const auto compile = [&](const char* shader, int lx, int ly, int sg, int bm, int bn, WeightLayout layout,
                              const std::vector<ncnn::vk_specialization_type>& specs = {})
     {
@@ -122,6 +126,8 @@ bool create_projection(Projection& projection, const ncnn::VulkanDevice* device,
         defines += std::string("#define H3FFN_LORA ") + (live ? "1\n" : "0\n");
         defines += "#define H3FFN_SUBGROUP_SIZE " + std::to_string(sg) + "\n";
         defines += std::string("#define H3FFN_FULL_SUBGROUP ") + (full ? "1\n" : "0\n");
+        if (layout == WeightLayout::Cooperative && tile.direct_b)
+            defines += "#define H3FFN_DIRECT_B 1\n";
         source.insert(version + std::strlen("#version 450\n"), defines);
         std::vector<uint32_t> spirv;
         if (ncnn::compile_spirv_module(source.c_str(), options, spirv) || spirv.empty())
@@ -142,7 +148,6 @@ bool create_projection(Projection& projection, const ncnn::VulkanDevice* device,
         projection.fragment_k = specs.empty() ? 0 : specs[2].u32;
         return true;
     };
-    CooperativeTile tile;
     if (cooperative_tile(tile, device, opt, rows, k, n, gate))
     {
         std::vector<ncnn::vk_specialization_type> specs(9);

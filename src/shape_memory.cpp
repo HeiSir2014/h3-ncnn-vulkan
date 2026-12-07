@@ -17,6 +17,36 @@ namespace h3
 namespace
 {
 constexpr uint64_t MiB = 1024 * 1024;
+void release_range(std::vector<BufferRange>& ranges, BufferRange value)
+{
+    // VkBlobAllocator searches ranges in insertion order on the next allocation.
+    auto left = ranges.end(), right = ranges.end();
+    for (auto it = ranges.begin(); it != ranges.end(); ++it)
+    {
+        if (it->offset + it->bytes == value.offset)
+            left = it;
+        else if (value.offset + value.bytes == it->offset)
+            right = it;
+    }
+    if (left != ranges.end())
+    {
+        left->bytes += value.bytes;
+        if (right != ranges.end())
+        {
+            left->bytes += right->bytes;
+            ranges.erase(right);
+        }
+    }
+    else if (right != ranges.end())
+    {
+        right->offset = value.offset;
+        right->bytes += value.bytes;
+    }
+    else if (value.offset == 0)
+        ranges.insert(ranges.begin(), value);
+    else
+        ranges.push_back(value);
+}
 uint64_t add(std::string& error, uint64_t a, uint64_t b)
 {
     if (a > std::numeric_limits<uint64_t>::max() - b)
@@ -231,7 +261,24 @@ public:
     }
     GraphMemoryUsage run(std::string& error)
     {
-        uint64_t retained_outputs = 0, final_outputs = 0, cpu_conversion = 0;
+        uint64_t retained_outputs = 0, cpu_conversion = 0;
+        if (layout_.gpu)
+        {
+            for (const auto& name : request_.raw_inputs)
+            {
+                evaluate(error, name);
+                if (!error.empty())
+                    return {};
+                finish_command();
+            }
+            for (const auto& [name, input] : request_.aliases)
+            {
+                evaluate(error, input);
+                if (!error.empty())
+                    return {};
+                finish_command();
+            }
+        }
         if (request_.external_operators)
             for (size_t i = 0; i < graph_.nodes.size(); i++)
                 if (graph_.nodes[i].type != "Input")
@@ -262,9 +309,14 @@ public:
 
             if (layout_.gpu)
             {
+                if (!storage_buffer_fits(error, layout_, native, "download " + name))
+                    return {};
                 // record_download converts directly into HOST_CACHED staging. The
                 // command retains it until its CPU copy/cast is complete.
-                usage_.staging = add(error, usage_.staging, layout_.allocation_bytes(error, native, true));
+                auto download = output.shape;
+                if (!layout_.discrete)
+                    download.scalar_bytes = 4;
+                stage_buffer(error, download.storage_bytes(error));
                 if (!error.empty())
                     return {};
 
@@ -290,34 +342,15 @@ public:
             }
             if (!layout_.gpu
                 && ((!request_.raw_outputs && output.shape.scalar_bytes == 2) || output.shape.packing != 1))
-            {
-                cpu_conversion = std::max(cpu_conversion, add(error, final_outputs, host));
-                if (!error.empty())
-                    return {};
-            }
-
+                cpu_conversion = std::max(cpu_conversion, add(error, retained_outputs, host));
             retained_outputs = add(error, retained_outputs, host);
             if (!error.empty())
                 return {};
 
-            if (!request_.raw_outputs && output.shape.packing != 1)
-                if (!layout_.gpu
-                    && ((!request_.raw_outputs && output.shape.scalar_bytes == 2) || output.shape.packing != 1))
-                {
-                    cpu_conversion = std::max(cpu_conversion, add(error, final_outputs, host));
-                    if (!error.empty())
-                        return {};
-                }
-
-            retained_outputs = add(error, retained_outputs, host);
-            if (!error.empty())
-                return {};
-
-            final_outputs = add(error, final_outputs, host);
-            if (!error.empty())
-                return {};
+            if (layout_.gpu)
+                finish_command();
         }
-        usage_.host_outputs = final_outputs;
+        usage_.host_outputs = retained_outputs;
         usage_.device_pool = layout_.gpu ? pool_.allocated_bytes() : 0;
         usage_.device_live_peak = layout_.gpu ? pool_.peak_live_bytes() : 0;
         usage_.host_live_peak = layout_.gpu ? 0 : std::max(host_peak_, add(error, host_live_, cpu_conversion));
@@ -330,13 +363,36 @@ public:
     }
 
 private:
-    Value allocate(std::string& error, const MemoryShape& value, const std::string& node)
+    void stage_buffer(std::string& error, uint64_t size)
+    {
+        const auto buffer = std::find_if(free_staging_.begin(), free_staging_.end(), [size](uint64_t capacity)
+        {
+            return capacity >= size && (capacity * 192 >> 8) <= size;
+        });
+        if (buffer != free_staging_.end())
+        {
+            pending_staging_.push_back(*buffer);
+            free_staging_.erase(buffer);
+            return;
+        }
+        pending_staging_.push_back(size);
+        usage_.staging = add(error, usage_.staging, layout_.allocation_bytes(error, size));
+    }
+
+    void finish_command()
+    {
+        usage_.commands.push_back({usage_.execution_order.size(), pool_.allocated_bytes()});
+        free_staging_.insert(free_staging_.end(), pending_staging_.begin(), pending_staging_.end());
+        pending_staging_.clear();
+    }
+
+    Value allocate(std::string& error, const MemoryShape& value, const std::string& node, bool full_binding = true)
     {
         const uint64_t bytes = value.storage_bytes(error);
         if (!error.empty())
             return {};
 
-        if (!storage_buffer_fits(error, layout_, bytes, node))
+        if (full_binding && !storage_buffer_fits(error, layout_, bytes, node))
             return {};
 
         const uint64_t before = pool_.allocated_bytes();
@@ -419,17 +475,21 @@ private:
             MemoryShape value = input->second;
             if (layout_.gpu)
             {
-                value.scalar_bytes = layout_.bf16 && !request_.raw_inputs.count(name) ? 2 : 4;
+                const bool raw = std::find(request_.raw_inputs.begin(), request_.raw_inputs.end(), name) != request_.raw_inputs.end();
+                value.scalar_bytes = layout_.bf16 && !raw ? 2 : input->second.scalar_bytes;
+                auto staging = input->second;
+                if (layout_.discrete)
+                    staging.scalar_bytes = value.scalar_bytes;
+                const uint64_t uploaded = staging.storage_bytes(error);
                 value = value.packed();
-                const uint64_t uploaded = value.storage_bytes(error);
                 if (!error.empty())
                     return {};
 
-                usage_.staging = add(error, usage_.staging, layout_.allocation_bytes(error, uploaded, true));
+                stage_buffer(error, uploaded);
                 if (!error.empty())
                     return {};
 
-                if (layout_.bf16 && input->second.scalar_bytes == 4 && layout_.discrete)
+                if (staging.scalar_bytes < input->second.scalar_bytes)
                     usage_.host_transfer_scratch = std::max(usage_.host_transfer_scratch, uploaded);
             }
             else
@@ -654,7 +714,26 @@ private:
             result.batch = batch;
             return { result };
         }
-        if (node.type == "Permute")
+        const bool pack_kv = node.type == "H3AttentionLayout";
+        if (pack_kv)
+        {
+            const bool permute = get(1) != 0;
+            const bool valid = input.size() == (permute ? 1u : 2u)
+                && std::all_of(input.begin(), input.end(), [](const MemoryShape& x)
+                {
+                    return x.dimensions.size() == 3 && x.batch == 1 && x.scalar_bytes == 2
+                        && (x.packing == 1 || x.packing == 4);
+                });
+            if (!valid || (permute ? first.dimensions[0] != kDiTHeadWidth || first.dimensions[1] != kDiTHeads
+                : first.dimensions[0] != 96 || input[1].dimensions[0] != 32
+                    || first.dimensions[1] != input[1].dimensions[1] || first.dimensions[2] != kDiTHeads
+                    || input[1].dimensions[2] != kDiTHeads))
+            {
+                error = "unsupported attention producer shape at " + node.name;
+                return {};
+            }
+        }
+        if (node.type == "Permute" || (pack_kv && get(1)))
         {
             // In ncnn each group moves one axis to the outermost position, then
             // permutes the remaining inner axes in the same order as rank 3.
@@ -682,7 +761,7 @@ private:
                 error = "unsupported permutation at " + node.name;
                 return {};
             }
-            return { make(std::move(dimensions)) };
+            return { make(std::move(dimensions), !pack_kv) };
         }
         if (node.type == "Slice")
         {
@@ -723,7 +802,7 @@ private:
             }
             return result;
         }
-        if (node.type == "Concat")
+        if (node.type == "Concat" || pack_kv)
         {
             auto dimensions = first.dimensions;
             const size_t axis = axis_index(error, first, get(0));
@@ -738,7 +817,7 @@ private:
                     return {};
             }
 
-            return { make(std::move(dimensions)) };
+            return { make(std::move(dimensions), !pack_kv) };
         }
         if (node.type == "Crop")
         {
@@ -1051,6 +1130,91 @@ private:
         const int queries = int(q.dimensions[1]), keys = int(k.dimensions[1]), heads = int(q.dimensions[2]);
         const bool flash = layout_.bf16 && layout_.flash_output_limit && q.dimensions[0] % 8 == 0
             && v.dimensions[0] % 8 == 0 && v.dimensions[0] <= layout_.flash_output_limit;
+        if (node.type == "H3AttentionTiles" && layout_.direct_attention.tile
+            && std::all_of(input.begin(), input.end(), [](const MemoryShape& s)
+            {
+                return direct_attention_plane(s.dimensions[0], s.dimensions[2], s.batch, s.scalar_bytes, s.packing);
+            }) && k.dimensions[1] == v.dimensions[1])
+        {
+            const auto plane = [](uint64_t rows, uint32_t pack)
+            {
+                const uint64_t cstep = rows * kDiTHeadWidth;
+                const uint64_t nstep = cstep * (kDiTHeads / pack);
+                return AttentionPlane { int(rows), int(kDiTHeads / pack), int(pack), cstep, nstep, 0, 0, nstep * pack * 2 };
+            };
+            std::vector<AttentionPlane> planes = { plane(queries, q.packing), plane(keys, k.packing),
+                plane(keys, v.packing), plane(queries, 1) };
+            int valid_keys = keys;
+            if (node.integer(error, 19, -1) >= 0)
+            {
+                if (request_.kv_full_rows)
+                {
+                    const uint64_t full = request_.kv_full_rows;
+                    if (full > std::numeric_limits<int>::max() || request_.kv_active_video > full
+                        || request_.kv_active_audio > full - request_.kv_active_video
+                        || request_.kv_cached_audio > full - request_.kv_active_video - request_.kv_active_audio)
+                    {
+                        error = node.name + " has invalid cached attention rows";
+                        return;
+                    }
+                    valid_keys = int(full);
+                    const uint64_t prefix = full - request_.kv_active_video - request_.kv_active_audio - request_.kv_cached_audio;
+
+                    for (uint64_t rows : { prefix, request_.kv_cached_audio })
+                        for (const auto* tensor : { &k, &v })
+                        {
+                            const bool pack1 = layout_.direct_attention.unpack_heads || (layout_.direct_attention.pack_kv && tensor->packing == 1);
+                            planes.push_back(plane(rows, pack1 ? 1 : 4));
+                        }
+                }
+                else if (!storage_buffer_fits(error, layout_, k.storage_bytes(error), node.name + " key cache crop")
+                    || !storage_buffer_fits(error, layout_, v.storage_bytes(error), node.name + " value cache crop"))
+                    return;
+            }
+            std::vector<int> groups;
+            auto limits = layout_.direct_attention;
+            if (!attention_head_groups(planes, valid_keys, limits, groups))
+            {
+                limits = layout_.compact_attention;
+                if (!attention_head_groups(planes, valid_keys, limits, groups))
+                {
+                    error = node.name + " has no legal attention head and query group for this device";
+                    return;
+                }
+            }
+            if (layout_.direct_attention.unpack_heads && node.integer(error, 19, -1) >= 0 && !request_.kv_full_rows)
+            {
+                // A pack1 producer writes the cache directly. Other layouts
+                // use a temporary pack4 Crop before the persistent pack1 copy.
+                for (const auto* tensor : { &k, &v })
+                    for (uint64_t rows : {request_.kv_prefix_rows, request_.kv_cached_audio})
+                        if (rows && !(layout_.direct_attention.pack_kv && tensor->packing == 1))
+                        {
+                            auto crop = allocate(error, shape({kDiTHeadWidth, rows, kDiTHeads}, 2, true), node.name + " cache crop");
+                            if (!error.empty())
+                                return;
+                            release(error, crop);
+                        }
+            }
+            result.push_back(allocate(error, out[0], node.name, false));
+            if (limits.unpack_heads)
+                for (int count : groups)
+                {
+                    std::vector<Value> copies;
+                    for (const auto& p : planes)
+                        if (p.rows && p.pack == 4)
+                            copies.push_back(allocate(error, shape({kDiTHeadWidth, uint64_t(p.rows), uint64_t(count)}, 2, false),
+                                node.name + " head unpack"));
+                    if (!error.empty())
+                        return;
+                    for (auto& copy : copies)
+                        release(error, copy);
+                }
+            return;
+        }
+        for (const auto& s : input)
+            if (!storage_buffer_fits(error, layout_, s.storage_bytes(error), node.name))
+                return;
         AttentionTile tile { queries, heads };
         if (node.type == "H3AttentionTiles" && q.dimensions[0] == kDiTHeadWidth && k.dimensions[0] == kDiTHeadWidth
             && v.dimensions[0] == kDiTHeadWidth && q.dimensions[2] == k.dimensions[2]
@@ -1278,7 +1442,12 @@ private:
             if (!error.empty())
                 return;
 
-            input_shapes.push_back(inputs.back().shape);
+            const Value& input = inputs.back();
+            if (layout_.gpu && layout_.max_storage_buffer_range && node.type != "Split" && node.type != "H3AttentionTiles"
+                && (storage_[input.storage].external || storage_[input.storage].bytes > layout_.max_storage_buffer_range)
+                && !storage_buffer_fits(error, layout_, input.shape.storage_bytes(error), node.name + " input " + name))
+                return;
+            input_shapes.push_back(input.shape);
         }
         if (node.type != "Reshape" && node.type != "GroupNorm" && node.type != "Split"
             && std::any_of(input_shapes.begin(), input_shapes.end(), [](const MemoryShape& shape) { return shape.batch > 1; }))
@@ -1312,12 +1481,15 @@ private:
         if (layout_.gpu)
             for (size_t i = 0; i < input_shapes.size(); i++)
             {
-                auto desired = node.type == "H3AttentionTiles" || node.type == "H3FFN"
+                auto desired = node.type == "Gemm" || node.type == "H3AttentionTiles" || node.type == "H3FFN"
+                    || node.type == "H3AttentionLayout"
                     ? input_shapes[i] : input_shapes[i].packed(node.type != "SDPA");
                 if (layout_.bf16 && (node.integer(error, 31) & 4) && node.type != "Packing")
                     desired.scalar_bytes = 4;
                 if (desired.packing != input_shapes[i].packing || desired.scalar_bytes != input_shapes[i].scalar_bytes)
                 {
+                    if (!storage_buffer_fits(error, layout_, input_shapes[i].storage_bytes(error), node.name + " packing input"))
+                        return;
                     const auto converted = allocate(error, desired, node.name + " packing conversion");
                     if (!error.empty())
                         return;
@@ -1360,20 +1532,14 @@ private:
                     result.push_back(alias(error, inputs[i]));
                     continue;
                 }
-                const uint64_t active = request_.kv_active_video + request_.kv_active_audio;
                 std::vector<Value> slices;
                 auto shape = input_shapes[i];
-                if (request_.kv_has_cached_audio)
+                if (request_.kv_cached_audio)
                 {
                     shape.dimensions[1] = request_.kv_active_video;
                     slices.push_back(allocate(error, shape, node.name + " generated video K/V"));
                     shape.dimensions[1] = request_.kv_active_audio;
                     slices.push_back(allocate(error, shape, node.name + " generated audio K/V"));
-                }
-                else if (active != shape.dimensions[1])
-                {
-                    shape.dimensions[1] = active;
-                    slices.push_back(allocate(error, shape, node.name + " cropped padding K/V"));
                 }
                 shape.dimensions[1] = request_.kv_full_rows;
                 result.push_back(allocate(error, shape, node.name + " concatenated K/V"));
@@ -1404,8 +1570,7 @@ private:
                     if (!error.empty())
                         return;
 
-                    usage_.staging = add(error, usage_.staging,
-                        layout_.allocation_bytes(error, prefix_shape.storage_bytes(error), true));
+                    stage_buffer(error, prefix_shape.storage_bytes(error));
                     if (!error.empty())
                         return;
                 }
@@ -1821,6 +1986,7 @@ private:
     std::vector<Storage> storage_;
     std::set<size_t> visited_;
     GraphMemoryUsage usage_;
+    std::vector<uint64_t> free_staging_, pending_staging_;
     uint64_t host_live_ = 0, host_peak_ = 0;
 };
 }
@@ -2179,7 +2345,7 @@ size_t AllocationPool::allocate(std::string& error, uint64_t bytes)
         for (auto range = free_[i].begin(); range != free_[i].end(); ++range)
             if (range->bytes >= bytes)
             {
-                const Range chosen { range->offset, bytes };
+                const BufferRange chosen { range->offset, bytes };
                 range->offset += bytes;
                 range->bytes -= bytes;
                 if (!range->bytes)
@@ -2225,17 +2391,7 @@ void AllocationPool::release(std::string& error, size_t id)
     if (!error.empty())
         return;
 
-    ranges.push_back(value.range);
-    std::sort(ranges.begin(), ranges.end(), [](const Range& a, const Range& b) { return a.offset < b.offset; });
-
-    for (size_t i = 1; i < ranges.size();)
-        if (ranges[i - 1].offset + ranges[i - 1].bytes == ranges[i].offset)
-        {
-            ranges[i - 1].bytes += ranges[i].bytes;
-            ranges.erase(ranges.begin() + static_cast<std::ptrdiff_t>(i));
-        }
-        else
-            i++;
+    release_range(ranges, value.range);
 }
 uint64_t AllocationPool::allocated_bytes() const
 {
@@ -2638,7 +2794,7 @@ struct StreamRange
 struct StreamBlock
 {
     uint64_t capacity;
-    std::vector<std::pair<uint64_t, uint64_t>> free;
+    std::vector<BufferRange> free;
 };
 struct StreamState
 {
@@ -2650,17 +2806,7 @@ struct StreamState
         if (!error.empty())
             return;
 
-        ranges.emplace_back(value.offset, value.bytes);
-        std::sort(ranges.begin(), ranges.end());
-
-        for (size_t i = 1; i < ranges.size();)
-            if (ranges[i - 1].first + ranges[i - 1].second == ranges[i].first)
-            {
-                ranges[i - 1].second += ranges[i].second;
-                ranges.erase(ranges.begin() + static_cast<std::ptrdiff_t>(i));
-            }
-            else
-                i++;
+        release_range(ranges, { value.offset, value.bytes });
     }
     StreamRange allocate(std::string& error, uint64_t bytes, const AllocationLayout& layout)
     {
@@ -2670,19 +2816,19 @@ struct StreamState
 
         for (size_t block = 0; block < blocks.size(); block++)
             for (auto range = blocks[block].free.begin(); range != blocks[block].free.end(); ++range)
-                if (range->second >= bytes)
+                if (range->bytes >= bytes)
                 {
-                    const StreamRange result { block, range->first, bytes };
-                    range->first += bytes;
-                    range->second -= bytes;
-                    if (!range->second)
+                    const StreamRange result { block, range->offset, bytes };
+                    range->offset += bytes;
+                    range->bytes -= bytes;
+                    if (!range->bytes)
                         blocks[block].free.erase(range);
                     return result;
                 }
         const uint64_t capacity = std::max<uint64_t>(16 * MiB, bytes);
         blocks.push_back({ capacity, {} });
         if (capacity > bytes)
-            blocks.back().free.emplace_back(bytes, capacity - bytes);
+            blocks.back().free.push_back({ bytes, capacity - bytes });
         return { blocks.size() - 1, 0, bytes };
     }
     std::string key() const
@@ -2700,9 +2846,9 @@ struct StreamState
 
             for (const auto& range : block.free)
             {
-                append(range.first);
+                append(range.offset);
 
-                append(range.second);
+                append(range.bytes);
             }
         }
         append(current.size());
@@ -2804,8 +2950,9 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
             else if (host.allocate(error, bytes))
                 location = 1;
             else
-                result.disk_payload = add(error, result.disk_payload, bytes);
+                result.disk_payload = add(error, result.disk_payload, aligned_memory_bytes(error, bytes, layout.buffer_alignment));
             placements.push_back(location);
+            result.loading_host_visible_peak = std::max(result.loading_host_visible_peak, host.allocated() + upload_memory);
             if (group.prepared_bf16)
             {
                 // upload_model transfers prepared BF16 and releases each host matrix.
@@ -2865,136 +3012,142 @@ WeightMemoryUsage plan_weight_memory(std::string& error, const std::vector<Weigh
     }
     for (const auto& call : calls)
     {
-        std::map<std::string, StreamState> states;
-        states.emplace("", StreamState {});
-        for (const auto& name : call.execution_order)
+        auto& peak = result.forwards.emplace_back();
+        size_t begin = 0;
+        for (const auto& command : call.commands)
         {
-            const auto origin = call.weight_sources.find(name);
-            auto found = by_name.find(origin == call.weight_sources.end() ? name : origin->second);
-            if (found == by_name.end())
-                continue;
-            const auto& group = *found->second;
-            const auto& placements = checked_at(error, result.placements, group.node);
-            if (!error.empty())
-                return {};
-
-            std::vector<size_t> selected;
-            auto specific = call.weight_tensor_selection.find(name);
-            if (specific != call.weight_tensor_selection.end())
-                selected = specific->second;
-            else
-                for (size_t i = 0; i < group.tensors.size(); i++)
-                    selected.push_back(i);
-            std::vector<uint64_t> current, early;
-            const auto early_found = call.weight_early_tensors.find(name);
-            uint64_t staging = 0, source = 0;
-            for (size_t i : selected)
+            std::map<std::string, StreamState> states;
+            states.emplace("", StreamState {});
+            uint64_t weight_pool = 0;
+            for (size_t i = begin; i < command.end; i++)
             {
-                if (checked_at(error, placements, i) == 0)
+                const auto& name = call.execution_order[i];
+                const auto origin = call.weight_sources.find(name);
+                auto found = by_name.find(origin == call.weight_sources.end() ? name : origin->second);
+                if (found == by_name.end())
                     continue;
-                const uint64_t bytes = checked_at(error, group.tensors, i);
+                const auto& group = *found->second;
+                const auto& placements = checked_at(error, result.placements, group.node);
                 if (!error.empty())
                     return {};
 
-                result.uploaded_bytes = add(error, result.uploaded_bytes, multiply(error, bytes, call.executions));
-                // A disk-backed tensor's source pages coexist with its upload
-                // staging during resolve_weights(). Resident host tensors are
-                // already included in the host weight cache.
-                if (checked_at(error, placements, i) == 3)
+                std::vector<size_t> selected;
+                auto specific = call.weight_tensor_selection.find(name);
+                if (specific != call.weight_tensor_selection.end())
+                    selected = specific->second;
+                else
+                    for (size_t i = 0; i < group.tensors.size(); i++)
+                        selected.push_back(i);
+                std::vector<uint64_t> current, early;
+                const auto early_found = call.weight_early_tensors.find(name);
+                uint64_t staging = 0, source = 0;
+                for (size_t i : selected)
                 {
-                    source = add(error, source, bytes);
+                    if (checked_at(error, placements, i) == 0)
+                        continue;
+                    const uint64_t bytes = checked_at(error, group.tensors, i);
                     if (!error.empty())
                         return {};
-                }
 
-                if (early_found != call.weight_early_tensors.end()
-                    && std::find(early_found->second.begin(), early_found->second.end(), i)
-                        != early_found->second.end())
-                    early.push_back(bytes);
-                else
-                    current.push_back(bytes);
-                staging = add(error, staging, layout.allocation_bytes(error, bytes, true));
-                if (!error.empty())
-                    return {};
-            }
-            if (current.empty())
-                current.swap(early);
-            if (current.empty())
-                continue;
-            // An extractor may submit/reset before a layer at the native dispatch
-            // watermark. Enumerating both legal fence positions gives a byte bound
-            // valid for either kernel dispatch path, including its first-fit fragmentation.
-            std::map<std::string, StreamState> next;
-            for (const auto& state : states)
-                for (bool fence_before : { false, true })
-                {
-                    StreamState prepared = state.second;
-                    const auto preceding = prepared.current;
-                    if (fence_before)
-                        for (const auto& range : preceding)
-                        {
-                            prepared.release(error, range);
-                        }
-
-                    prepared.current.clear();
-
-                    std::vector<StreamRange> early_buffers;
-                    for (uint64_t bytes : early)
+                    result.uploaded_bytes = add(error, result.uploaded_bytes, multiply(error, bytes, call.executions));
+                    // A disk-backed tensor's source pages coexist with its upload
+                    // staging during resolve_weights(). Resident host tensors are
+                    // already included in the host weight cache.
+                    if (checked_at(error, placements, i) == 3)
                     {
-                        early_buffers.push_back(prepared.allocate(error, bytes, layout));
+                        source = add(error, source, bytes);
+                        staging = add(error, staging, layout.allocation_bytes(error, bytes, true));
                         if (!error.empty())
                             return {};
                     }
 
-                    for (bool fence_between : { false, true })
+                    if (early_found != call.weight_early_tensors.end()
+                        && std::find(early_found->second.begin(), early_found->second.end(), i)
+                            != early_found->second.end())
+                        early.push_back(bytes);
+                    else
+                        current.push_back(bytes);
+                }
+                if (current.empty())
+                    current.swap(early);
+                if (current.empty())
+                    continue;
+                // An extractor may submit/reset before a layer at the native dispatch
+                // watermark. Enumerating both legal fence positions gives a byte bound
+                // valid for either kernel dispatch path, including its first-fit fragmentation.
+                std::map<std::string, StreamState> next;
+                for (const auto& state : states)
+                    for (bool fence_before : { false, true })
                     {
-                        StreamState candidate = prepared;
-                        if (fence_between)
-                        {
-                            for (const auto& range : early_buffers)
+                        StreamState prepared = state.second;
+                        const auto preceding = prepared.current;
+                        if (fence_before)
+                            for (const auto& range : preceding)
                             {
-                                candidate.release(error, range);
+                                prepared.release(error, range);
                             }
 
-                            if (!fence_before)
-                                for (const auto& range : preceding)
-                                {
-                                    candidate.release(error, range);
-                                }
-                        }
-                        for (uint64_t bytes : current)
+                        prepared.current.clear();
+
+                        std::vector<StreamRange> early_buffers;
+                        for (uint64_t bytes : early)
                         {
-                            candidate.current.push_back(candidate.allocate(error, bytes, layout));
+                            early_buffers.push_back(prepared.allocate(error, bytes, layout));
                             if (!error.empty())
                                 return {};
                         }
 
-                        if (!fence_between)
+                        for (bool fence_between : { false, true })
                         {
-                            for (const auto& range : early_buffers)
+                            StreamState candidate = prepared;
+                            if (fence_between)
                             {
-                                candidate.release(error, range);
-                            }
-
-                            if (!fence_before)
-                                for (const auto& range : preceding)
+                                for (const auto& range : early_buffers)
                                 {
                                     candidate.release(error, range);
                                 }
+
+                                if (!fence_before)
+                                    for (const auto& range : preceding)
+                                    {
+                                        candidate.release(error, range);
+                                    }
+                            }
+                            for (uint64_t bytes : current)
+                            {
+                                candidate.current.push_back(candidate.allocate(error, bytes, layout));
+                                if (!error.empty())
+                                    return {};
+                            }
+
+                            if (!fence_between)
+                            {
+                                for (const auto& range : early_buffers)
+                                {
+                                    candidate.release(error, range);
+                                }
+
+                                if (!fence_before)
+                                    for (const auto& range : preceding)
+                                    {
+                                        candidate.release(error, range);
+                                    }
+                            }
+                            weight_pool = std::max(weight_pool, candidate.allocated(error, layout));
+                            if (!error.empty())
+                                return {};
+
+                            const auto key = candidate.key();
+
+                            next.emplace(key, std::move(candidate));
                         }
-                        result.streaming_device_pool
-                            = std::max(result.streaming_device_pool, candidate.allocated(error, layout));
-                        if (!error.empty())
-                            return {};
-
-                        const auto key = candidate.key();
-
-                        next.emplace(key, std::move(candidate));
                     }
-                }
-            states = std::move(next);
-            result.streaming_host_staging = std::max(result.streaming_host_staging, staging);
-            result.streaming_host_source = std::max(result.streaming_host_source, source);
+                states = std::move(next);
+                peak.host_staging = std::max(peak.host_staging, staging);
+                peak.host_peak = std::max(peak.host_peak, add(error, staging, source));
+            }
+            peak.device_peak = std::max(peak.device_peak, add(error, command.device_pool, weight_pool));
+            begin = command.end;
         }
     }
     return result;

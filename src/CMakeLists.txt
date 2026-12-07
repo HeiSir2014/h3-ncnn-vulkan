@@ -34,6 +34,7 @@ add_executable(h3-ncnn-vulkan
     matroska_input.cpp
     audio_io.cpp
     scheduler.cpp
+    attention_layout.cpp
     attention_tiles.cpp
     transformer_tiles.cpp
     transformer.cpp
@@ -45,12 +46,14 @@ add_executable(h3-ncnn-vulkan
     reference_input.cpp
     pipeline.cpp)
 # Embed the GLSL sources so installed binaries can compile for the selected device.
-foreach(shader h3ffn h3ffn_sg h3ffn_cm)
+foreach(shader h3ffn h3ffn_sg h3ffn_cm h3attention h3attention_sg h3attention_cm h3attention_cm_pack1 h3attention_layout)
     set(source "${CMAKE_CURRENT_SOURCE_DIR}/shader/${shader}.comp")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
     file(READ "${source}" ${shader})
 endforeach()
 configure_file(shader/h3ffn_shaders.h.in h3ffn_shaders.h @ONLY)
+configure_file(shader/h3attention_layout_shader.h.in h3attention_layout_shader.h @ONLY)
+configure_file(shader/h3attention_shaders.h.in h3attention_shaders.h @ONLY)
 target_include_directories(h3-ncnn-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_features(h3-ncnn-vulkan PRIVATE cxx_std_17)
 option(NCNN_DISABLE_RTTI "Build without C++ RTTI" ON)

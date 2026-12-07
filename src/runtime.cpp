@@ -3,6 +3,7 @@
 #include "filesystem_utils.h"
 #include "h3_config.h"
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <gpu.h>
@@ -87,13 +88,18 @@ uint64_t cgroup_available(uint64_t available)
             {
                 const uint64_t limit = file_number(current / (group.v2 ? "memory.max" : "memory.limit_in_bytes"));
                 const uint64_t used = file_number(current / (group.v2 ? "memory.current" : "memory.usage_in_bytes"));
-                uint64_t reclaimable = 0;
+                uint64_t inactive_file = 0, dirty = 0, writeback = 0;
                 std::ifstream statistics(current / "memory.stat");
                 std::string key;
                 uint64_t value = 0;
                 while (statistics >> key >> value)
                     if (key == "inactive_file" || (!group.v2 && key == "total_inactive_file"))
-                        reclaimable = std::max(reclaimable, value);
+                        inactive_file = std::max(inactive_file, value);
+                    else if (key == (group.v2 ? "file_dirty" : "total_dirty"))
+                        dirty = value;
+                    else if (key == (group.v2 ? "file_writeback" : "total_writeback"))
+                        writeback = value;
+                const uint64_t reclaimable = inactive_file - std::min(inactive_file, dirty + writeback);
                 if (limit && limit < (1ull << 62))
                     available = available_in_memory_limit(available, limit, used, reclaimable);
                 if (current == mount_path || current == current.root_path())
@@ -221,6 +227,22 @@ bool check_ram_headroom(std::string& error, uint64_t budget, uint64_t bytes, con
     error = std::string(stage) + " exceeds the RAM budget; reduce reference size or increase --ram-budget";
     return false;
 }
+
+void query_weight_disk(MemorySnapshot& memory)
+{
+    std::error_code ec;
+    const char* directory = std::getenv("H3_WEIGHT_TMPDIR");
+    const auto path = directory ? std::filesystem::path(directory) : std::filesystem::temp_directory_path(ec);
+    memory.disk_directory = path.string();
+    memory.disk_available = 0;
+    if (!ec && std::filesystem::is_directory(path, ec))
+    {
+        const auto space = std::filesystem::space(path, ec);
+        if (!ec)
+            memory.disk_available = space.available;
+    }
+}
+
 MemorySnapshot query_memory(std::string& error, const ncnn::VulkanDevice* device)
 {
     MemorySnapshot result;
@@ -234,15 +256,11 @@ MemorySnapshot query_memory(std::string& error, const ncnn::VulkanDevice* device
     {
         result.process_resident = process.WorkingSetSize;
         result.process_anonymous = process.WorkingSetSize;
-        result.ram_available += process.WorkingSetSize;
     }
 #elif defined(__linux__)
     const auto usage = linux_process_memory();
     result.process_resident = usage.first;
     result.process_anonymous = usage.second;
-    // MemAvailable already includes reclaimable file/model pages. Count owned
-    // anonymous data once, without crediting clean file pages a second time.
-    result.ram_available += usage.second;
 #elif defined(__APPLE__)
     mach_task_basic_info_data_t task {};
     mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
@@ -250,7 +268,6 @@ MemorySnapshot query_memory(std::string& error, const ncnn::VulkanDevice* device
     {
         result.process_resident = task.resident_size;
         result.process_anonymous = task.resident_size;
-        result.ram_available += task.resident_size;
     }
 #endif
 #if NCNN_VULKAN

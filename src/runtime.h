@@ -33,9 +33,12 @@ struct MemorySnapshot
     uint64_t device_budget = 0;
     uint64_t host_visible_available = UINT64_MAX;
     bool shared_heap = false;
+    uint64_t disk_available = UINT64_MAX;
+    std::string disk_directory;
 };
 
 MemorySnapshot query_memory(std::string& error, const ncnn::VulkanDevice* device);
+void query_weight_disk(MemorySnapshot& memory);
 uint64_t process_peak_ram();
 bool check_ram_headroom(std::string& error, uint64_t budget, uint64_t bytes, const char* stage);
 }

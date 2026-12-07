@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "memory_budget.h"
+#include "attention_tiles.h"
 #include "runtime.h"
 #include "h3_config.h"
 #include "lora.h"
@@ -8,7 +9,7 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <filesystem>
+#include <gpu.h>
 #include <numeric>
 #include <set>
 #include <tuple>
@@ -47,9 +48,6 @@ GraphMemoryRequest call(std::initializer_list<std::pair<const char*, Shape>> inp
 struct StageResources
 {
     std::vector<GraphMemoryUsage> graphs;
-    uint64_t ram = 0;
-    uint64_t device = 0;
-    uint64_t staging = 0;
     uint64_t load_base = 0;
     uint64_t load_extra = 0;
 };
@@ -57,17 +55,28 @@ struct StageResources
 StageMemory placement(const WeightMemoryUsage& usage, const StageResources& resources, bool paged, bool unified)
 {
     StageMemory result;
-    result.load_ram = resources.load_base + resources.load_extra + usage.loading_host_peak;
-    result.forward_ram = resources.ram + usage.host_resident + usage.streaming_host_staging + usage.streaming_host_source;
-    result.ram = std::max(result.load_ram, result.forward_ram);
     result.vram_weights = usage.device_resident;
     result.host_weights = usage.host_resident;
-    result.host_visible = std::max(usage.loading_staging_peak,
-        resources.staging + usage.host_resident + usage.streaming_host_staging);
-    result.vram_workspace = resources.device + usage.streaming_device_pool;
-    if (unified)
-        result.vram_workspace += std::max(usage.loading_staging_peak, resources.staging + usage.streaming_host_staging);
-    result.vram = result.vram_weights + result.vram_workspace;
+    result.load_ram = resources.load_base + resources.load_extra + usage.loading_host_peak;
+    result.load_vram = result.vram_weights + (unified ? usage.loading_staging_peak : 0);
+    result.shared_ram = result.load_ram + result.vram_weights;
+    for (size_t i = 0; i < resources.graphs.size(); i++)
+    {
+        const auto& graph = resources.graphs[i];
+        const auto streaming = paged ? usage.forwards[i] : StreamingMemoryUsage {};
+        const uint64_t host = graph.staging + usage.host_resident + streaming.host_staging;
+        const uint64_t ram = graph.retained_host + graph.host_transfer_scratch + graph.staging
+            + usage.host_resident + streaming.host_peak;
+        const uint64_t device = graph.retained_device + std::max(graph.device_pool, streaming.device_peak);
+        result.forward_ram = std::max(result.forward_ram, ram);
+        result.forward_shared_ram = std::max(result.forward_shared_ram, ram + device);
+        result.forward_host_visible = std::max(result.forward_host_visible, host);
+        result.vram_workspace = std::max(result.vram_workspace, device + (unified ? host : 0));
+        result.shared_ram = std::max(result.shared_ram, ram + result.vram_weights + device);
+    }
+    result.ram = std::max(result.load_ram, result.forward_ram);
+    result.vram = std::max(result.load_vram, result.vram_weights + result.vram_workspace);
+    result.host_visible = std::max(usage.loading_host_visible_peak, result.forward_host_visible);
     result.paged = paged;
     result.disk_weights = usage.disk_payload;
     return result;
@@ -105,10 +114,8 @@ StageResources stage_resources(std::string& error, Component component, const Lo
             uint64_t inputs = 0;
             for (const auto& input : request.inputs)
                 inputs += input.second.storage_bytes(error);
-            resources.ram = std::max(resources.ram,
-                job.retained + job.extra_host + inputs + usage.host_transfer_scratch + usage.staging);
-            resources.device = std::max(resources.device, job.extra_device + usage.device_pool);
-            resources.staging = std::max(resources.staging, usage.staging);
+            usage.retained_host = job.retained + job.extra_host + inputs;
+            usage.retained_device = job.extra_device;
             resources.graphs.push_back(std::move(usage));
         }
     }
@@ -190,12 +197,38 @@ std::vector<StageRam> retained_other_clips(const std::vector<MemoryWorkload>& wo
     return result;
 }
 
-bool fits(const StageMemory& stage, const MemoryPlan& plan, const MemorySnapshot& available)
+bool fits(const StageMemory& stage, uint64_t ram_budget, uint64_t vram_budget, const MemorySnapshot& available)
 {
-    return stage.ram <= plan.ram_budget && stage.vram <= plan.vram_budget
-        && stage.host_visible <= available.host_visible_available
-        && (!available.shared_heap || stage.ram + stage.vram <= plan.ram_budget);
+    return (available.shared_heap ? stage.shared_ram : stage.ram) <= ram_budget && stage.vram <= vram_budget
+        && (!stage.paged || (stage.vram_weight_limit <= SIZE_MAX && stage.host_weight_limit <= SIZE_MAX))
+        && stage.host_visible <= available.host_visible_available;
 }
+
+std::string weight_disk_shortfall(Component component, uint64_t required, const MemorySnapshot& available)
+{
+    const auto directory = available.disk_directory.empty() ? "the system temporary directory" : "'" + available.disk_directory + "'";
+    return std::string(component_name(component)) + " needs " + std::to_string(mib(required))
+        + " MiB of temporary disk space for paged weights, but only " + std::to_string(available.disk_available / kMiB)
+        + " MiB is available in " + directory + " (short by " + std::to_string(mib(required - available.disk_available))
+        + " MiB). Set H3_WEIGHT_TMPDIR to a disk-backed directory with sufficient free space";
+}
+}
+
+struct StageMemoryInput
+{
+    MemoryGraph inventory;
+    AllocationLayout layout;
+    std::vector<StageRequest> requests;
+    const Lora* lora = nullptr;
+    std::map<int, std::vector<WeightAllocation>> weights;
+
+    uint64_t retained_ram = 0;
+};
+
+static uint64_t stage_ram_limit(const MemoryPlan& plan, const StageMemoryInput& input, const MemorySnapshot& available)
+{
+    const uint64_t retained = std::min(input.retained_ram, available.process_anonymous);
+    return std::min(plan.ram_budget, available.ram_available + retained);
 }
 
 const char* component_name(Component component)
@@ -218,30 +251,231 @@ const char* component_name(Component component)
     return "";
 }
 
-MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn::VulkanDevice* device,
-    const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate)
+static MemoryPlan::Stage place_stage(std::string& error, Component component, StageMemoryInput& input,
+    const ncnn::VulkanDevice* device, uint64_t ram_budget, uint64_t vram_budget,
+    const MemorySnapshot& available, bool estimate, const StageMemory* previous = nullptr)
 {
-    const auto available = query_memory(error, device);
-    if (!error.empty())
-        return {};
+    MemoryPlan::Stage candidate;
+    auto inventory = input.inventory;
+    const auto& layout = input.layout;
+    const auto& requests = input.requests;
+    const auto* lora = input.lora;
+    uint64_t best_shortfall = UINT64_MAX, best_upload = UINT64_MAX, best_tiles = UINT64_MAX;
+    const auto consider = [&](int cap, int keep)
+    {
+        for (auto& node : inventory.nodes)
+            if (node.type == "H3FFN")
+            {
+                node.parameters[2] = std::to_string(cap);
+                node.parameters[7] = std::to_string(keep);
+            }
 
+        // Cooperative fragment selection can depend on the row tile.
+        auto [weight_entry, new_weights] = input.weights.try_emplace(layout.ffn_weight_columns ? cap : 0);
+        auto& weights = weight_entry->second;
+        if (new_weights)
+        {
+            weights = model_weight_allocations(error, inventory, layout);
+            if (!error.empty())
+                return;
+        }
+
+        // Tier limits change the workspace only when the residency of a
+        // retained FFN binding changes. Reuse each distinct graph replay.
+        std::map<std::vector<bool>, StageResources> traces;
+        const auto make = [&](uint64_t dev, uint64_t host, bool resident, uint64_t& uploaded, uint64_t& tiles)
+        {
+            auto placement_info = plan_weight_memory(error, weights, {}, layout, dev, host, resident);
+            if (!error.empty())
+                return StageMemory {};
+            std::vector<bool> signature;
+            if (keep && !inventory.ffn_down_layers.empty())
+                for (const auto& [name, down] : inventory.ffn_down_layers)
+                {
+                    const auto found = placement_info.placements.find(name);
+                    if (found == placement_info.placements.end())
+                    {
+                        error = "missing FFN weight placement at " + name;
+                        return StageMemory {};
+                    }
+                    for (int tier : found->second)
+                        signature.push_back(tier != 0);
+                }
+            auto [entry, fresh] = traces.try_emplace(std::move(signature));
+            auto& resources = entry->second;
+            if (fresh)
+            {
+                resources = stage_resources(error, component, lora, requests, inventory, layout, placement_info.placements);
+                if (!error.empty())
+                    return StageMemory {};
+            }
+            if (!resident)
+                placement_info = plan_weight_memory(error, weights, resources.graphs, layout, dev, host, false);
+            if (!error.empty())
+                return StageMemory {};
+            uploaded = placement_info.uploaded_bytes;
+            tiles = 0;
+            for (const auto& call : resources.graphs)
+                tiles += call.ffn_tiles * call.executions;
+            auto memory = placement(placement_info, resources, !resident, available.shared_heap);
+            memory.vram_weight_limit = dev;
+            memory.host_weight_limit = host;
+            memory.ffn_rows = cap;
+            memory.ffn_keep_weights = keep;
+            return memory;
+        };
+        const auto select = [&](const StageMemory& plan, uint64_t upload, uint64_t tiles)
+        {
+            const uint64_t shortfall = plan.disk_weights - std::min(plan.disk_weights, available.disk_available);
+            if (fits(plan, ram_budget, vram_budget, available)
+                && std::tie(shortfall, upload, tiles, plan.disk_weights)
+                    < std::tie(best_shortfall, best_upload, best_tiles, candidate.selected.disk_weights))
+            {
+                candidate.selected = plan;
+                best_shortfall = shortfall;
+                best_upload = upload;
+                best_tiles = tiles;
+            }
+        };
+        uint64_t upload = 0, tiles = 0;
+        // Large mapped device-local weights can fail to upload on NVIDIA even with room in the heap.
+        // For video decode, plan the device-only tier with its own block reservations.
+        const bool device_weights = component == Component::VideoDecoder && device && !available.shared_heap
+            && device->info.vendor_id() == 0x10de && device->info.resizable_bar_enabled();
+        const auto resident = device_weights ? make(SIZE_MAX, 0, false, upload, tiles) : make(0, 0, true, upload, tiles);
+        if (!candidate.resident.vram || resident.vram < candidate.resident.vram)
+            candidate.resident = resident;
+        select(resident, upload, tiles);
+        const auto minimum = make(0, 0, false, upload, tiles);
+        if (!error.empty())
+            return;
+        if (!candidate.minimum.vram || minimum.vram < candidate.minimum.vram)
+            candidate.minimum = minimum;
+        select(minimum, upload, tiles);
+        if (fits(resident, ram_budget, vram_budget, available))
+            return;
+        // Partial residency can remove a streaming allocation even when the
+        // all-disk trial exceeds the budget. Start with the activation floor.
+        const uint64_t workspace = std::min(resident.vram_workspace, minimum.vram_workspace);
+        uint64_t device_limit = std::min<uint64_t>(SIZE_MAX, vram_budget - std::min(vram_budget, workspace));
+        uint64_t host_limit = available.shared_heap ? 0
+            : std::min({ uint64_t(SIZE_MAX), ram_budget - std::min(ram_budget, minimum.ram),
+                available.host_visible_available - std::min(available.host_visible_available, minimum.host_visible) });
+        for (;;)
+        {
+            auto plan = make(device_limit, host_limit, false, upload, tiles);
+            if (!error.empty())
+                return;
+            if (fits(plan, ram_budget, vram_budget, available))
+            {
+                select(plan, upload, tiles);
+                return;
+            }
+            const uint64_t shared = available.shared_heap && plan.shared_ram > ram_budget
+                ? plan.shared_ram - ram_budget : 0;
+            const uint64_t device_deficit = std::max(shared, plan.vram > vram_budget ? plan.vram - vram_budget : 0);
+            const uint64_t host_deficit = std::max(plan.ram > ram_budget ? plan.ram - ram_budget : 0,
+                plan.host_visible > available.host_visible_available ? plan.host_visible - available.host_visible_available : 0);
+            const uint64_t next_device = device_limit - std::min(device_limit, device_deficit);
+            const uint64_t next_host = host_limit - std::min(host_limit, host_deficit);
+            if (device_limit == next_device && host_limit == next_host)
+                return;
+            device_limit = next_device;
+            host_limit = next_host;
+        }
+    };
+
+    if (previous)
+        consider(previous->ffn_rows, previous->ffn_keep_weights);
+    else if (inventory.ffn_down_layers.empty())
+        consider(1024, 0);
+    else
+    {
+        uint64_t rows = 0;
+        for (const auto& job : requests)
+            for (const auto& request : job.graphs)
+            {
+                const auto selector = request.inputs.find("time_selector");
+                if (selector == request.inputs.end() || selector->second.dimensions.size() != 2)
+                {
+                    error = "missing transformer token rows for the FFN tile plan";
+                    return {};
+                }
+                rows = std::max(rows, selector->second.dimensions[1]);
+            }
+        uint64_t limit = layout.max_storage_buffer_range;
+        if (layout.max_buffer_size)
+            limit = std::min(limit, layout.max_buffer_size);
+        if (layout.max_memory_allocation)
+            limit = std::min(limit, layout.max_memory_allocation);
+        const uint64_t max_tile = limit / (2 * kDiTFfnWidth) / 4 * 4;
+        if (!max_tile || rows > INT32_MAX - 3)
+        {
+            error = "no legal FFN row tile for this Vulkan device";
+            return {};
+        }
+        const int full = int(std::min((rows + 3) / 4 * 4, max_tile));
+        // First record the fully paged minimum, then compare larger tiles
+        // and both one-weight choices by actual upload bytes and dispatches.
+        consider(std::min(full, 1024), 0);
+        const std::set<int, std::greater<int>> caps { full, 8192, 4096, 2048, 1024 };
+        for (int cap : caps)
+        {
+            // Estimation also reports the smallest allocator footprint. A smaller
+            // row tile can reduce that footprint even when the full tile fits.
+            if (!error.empty() || (!estimate && !candidate.selected.paged && candidate.selected.vram
+                && candidate.selected.ffn_rows == full))
+                break;
+            if (cap > full)
+                continue;
+            if (uint64_t(cap) >= rows)
+            {
+                if (full > 1024)
+                    consider(cap, 0);
+                continue;
+            }
+            for (int mask : { 3, 1, 2, 0 })
+            {
+                if (!error.empty())
+                    break;
+                if (cap != 1024 || mask)
+                    consider(cap, mask);
+            }
+        }
+    }
+    return candidate;
+}
+
+static MemoryPlan plan_attention_memory(std::string& error, const std::string& model, const ncnn::VulkanDevice* device,
+    const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate,
+    const AttentionKernels* attention, int unpack_heads, const MemorySnapshot& available)
+{
+    if (attention && !attention->pipeline(false, unpack_heads))
+        attention = nullptr;
     MemoryPlan result;
-    result.ram_budget = ram_budget ? (estimate ? ram_budget : std::min(ram_budget, available.ram_available))
-                                   : available.ram_available;
-    result.vram_budget = vram_budget ? (estimate ? vram_budget : std::min(vram_budget, available.vram_available))
-                                     : available.vram_available;
+    result.attention_unpack_heads = unpack_heads;
+    const uint64_t total_ram = available.ram_available + available.process_anonymous;
+    result.ram_budget = ram_budget ? ram_budget : total_ram;
+    result.vram_budget = vram_budget ? vram_budget : available.vram_available;
+    const uint64_t preprocessing_limit = estimate ? result.ram_budget : std::min(result.ram_budget, total_ram);
     const auto retained = retained_other_clips(workloads);
     std::array<std::vector<StageRequest>, kComponents> requests;
-    const std::array<AllocationLayout, 2> layouts = {
+    std::array<AllocationLayout, 2> layouts = {
         query_allocation_layout(device, false), query_allocation_layout(device, true)
     };
+    if (attention)
+    {
+        if (attention->contiguous && (!attention->cache || attention->segmented))
+            layouts[1].compact_attention = attention_dispatch_limits(*attention, device);
+        layouts[1].direct_attention = attention_dispatch_limits(*attention, device, unpack_heads);
+    }
 
     for (size_t i = 0; i < workloads.size(); i++)
     {
         const auto& w = workloads[i];
         const auto& other = retained[i];
         result.preprocessing_ram = std::max(result.preprocessing_ram, w.preprocessing_peak);
-        if (result.preprocessing_ram > result.ram_budget)
+        if (result.preprocessing_ram > preprocessing_limit)
         {
             result.feasible = false;
             if (result.failure.empty())
@@ -323,7 +557,7 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
             const uint64_t peak = w.base_ram + other[static_cast<size_t>(producer)] + text_ram + latents
                 + (tables + frequencies + width * 9 + 1025 * 8 + count * 8) * sizeof(float);
             result.preprocessing_ram = std::max(result.preprocessing_ram, peak);
-            if (peak > result.ram_budget)
+            if (peak > preprocessing_limit)
             {
                 result.feasible = false;
                 if (result.failure.empty())
@@ -334,7 +568,7 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
         {
             const uint64_t count = w.modulation_rows;
             auto request = call({ { "time_features", {256, count} } }, {});
-            request.raw_inputs.insert("time_features");
+            request.raw_inputs = { "time_features" };
             for (int i = 0; i < kDiTBlocks; i++)
             {
                 char name[32];
@@ -359,7 +593,7 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
         const uint64_t layout_bytes = rows * position_stride;
         result.preprocessing_ram = std::max(result.preprocessing_ram,
             w.base_ram + other[static_cast<size_t>(transformer)] + image_latents + audio_latents + text_ram + 3 * packed + 2 * layout_bytes);
-        if (result.preprocessing_ram > result.ram_budget)
+        if (result.preprocessing_ram > preprocessing_limit)
         {
             result.feasible = false;
             if (result.failure.empty())
@@ -397,41 +631,53 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
         }
 
         std::vector<GraphMemoryRequest> dit_calls;
-        auto dit = call({ { "video", {4 * kVideoLatentChannels, video} }, { "audio", {kAudioLatentChannels, audio} },
-            { "text", {5120, text} }, { "adaln_selector", {times * 3, rows} }, { "time_selector", {times, rows} },
-            { "cos", {96, rows, 1} }, { "sin", {96, rows, 1} } }, { "video_velocity", "audio_velocity" });
-        dit.executions = w.steps - 1;
-        dit.raw_inputs = { "video", "audio" };
-        for (int i = 0; i < kDiTBlocks; i++)
+        std::map<std::pair<int, bool>, int> forward_shapes;
+        for (int step = 0; step < w.steps - 1; step++)
         {
-            char name[32];
-            std::snprintf(name, sizeof(name), "adaln_%02d_raw", i);
-            dit.inputs.emplace(name, MemoryShape { {kDiTWidth * 6, times * 3}, 2 });
+            const bool reuse = rough && (w.rough_mode == 3 ? step > 0 : step % 2 != 0);
+            const int count = w.modulation_step_rows.empty() ? w.modulation_rows : w.modulation_step_rows[step];
+            forward_shapes[{count, reuse}]++;
         }
-        dit.inputs.emplace("final_raw", MemoryShape { {kDiTWidth * 2, times}, 2 });
+        for (const auto& [shape, executions] : forward_shapes)
+        {
+            const uint64_t times = shape.first;
+            const bool reuse = shape.second;
+            auto dit = call({ { "video", {4 * kVideoLatentChannels, video} }, { "audio", {kAudioLatentChannels, audio} },
+                { "text", {5120, text} }, { "adaln_selector", {times * 3, rows} }, { "time_selector", {times, rows} },
+                { "cos", {96, rows, 1} }, { "sin", {96, rows, 1} } }, { "video_velocity", "audio_velocity" });
+            dit.executions = executions;
+            dit.raw_inputs = { "video", "audio" };
+            for (int i = 0; i < kDiTBlocks; i++)
+            {
+                char name[32];
+                std::snprintf(name, sizeof(name), "adaln_%02d_raw", i);
+                dit.inputs.emplace(name, MemoryShape { {kDiTWidth * 6, times * 3}, 2 });
+            }
+            dit.inputs.emplace("final_raw", MemoryShape { {kDiTWidth * 2, times}, 2 });
 
-        if (rough)
-        {
-            auto reuse = dit;
-            reuse.executions = w.rough_mode == 3 ? dit.executions - 1 : dit.executions / 2;
-            dit.executions -= reuse.executions;
-            const uint64_t active_video = video - (w.rough_mode >= 2 ? reference_video : 0);
-            const uint64_t active_audio = audio - audio_prefix;
-            const uint64_t active = active_video + active_audio;
-            const uint64_t queries = (active + 3) / 4 * 4;
-            reuse.kv_full_rows = rows;
-            reuse.kv_active_video = active_video;
-            reuse.kv_active_audio = active_audio;
-            reuse.kv_has_cached_audio = audio_prefix != 0;
-            reuse.inputs.erase("text");
-            reuse.inputs.find("video")->second.dimensions[1] = active_video;
-            reuse.inputs.find("audio")->second.dimensions[1] = queries - active_video;
-            for (const char* name : {"cos", "sin", "adaln_selector", "time_selector"})
-                reuse.inputs.find(name)->second.dimensions[1] = queries;
-            reuse.aliases.emplace("hidden_0", "active_modalities");
-            dit_calls.push_back(std::move(reuse));
+            if (rough && !reuse)
+            {
+                dit.kv_prefix_rows = prefix;
+                dit.kv_cached_audio = audio_prefix;
+            }
+            if (reuse)
+            {
+                const uint64_t active_video = video - (w.rough_mode >= 2 ? reference_video : 0);
+                const uint64_t active_audio = audio - audio_prefix;
+                const uint64_t active = active_video + active_audio;
+                const uint64_t queries = (active + 3) / 4 * 4;
+                dit.kv_full_rows = rows;
+                dit.kv_active_video = active_video;
+                dit.kv_active_audio = active_audio;
+                dit.inputs.erase("text");
+                dit.inputs.find("video")->second.dimensions[1] = active_video;
+                dit.inputs.find("audio")->second.dimensions[1] = queries - active_video;
+                for (const char* name : {"cos", "sin", "adaln_selector", "time_selector"})
+                    dit.inputs.find(name)->second.dimensions[1] = queries;
+                dit.aliases.emplace("hidden_0", "active_modalities");
+            }
+            dit_calls.push_back(std::move(dit));
         }
-        dit_calls.push_back(std::move(dit));
 
         const uint64_t rough_host = rough ? rows * (96 * 2 + times * 4) * sizeof(float) : 0;
         stage(transformer, std::move(dit_calls), packed + layout_bytes + text_ram + image_latents + audio_latents,
@@ -467,208 +713,51 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
     }
 
     const auto* lora = workloads.empty() ? nullptr : workloads.front().lora;
-    const auto place_stage = [&](Component component, const std::vector<StageRequest>& requests)
+    for (size_t i = 0; i < requests.size(); i++)
     {
+        if (requests[i].empty())
+            continue;
+        const auto component = static_cast<Component>(i);
         auto layout = layouts[model_bf16(component)];
         layout.subgroup_reductions = layout.subgroup_reductions && model_subgroup_ops(component, device);
         const std::string prefix = model + "/" + model_path(component);
         auto graph = read_memory_graph(error, prefix + ".ncnn.param");
         if (!error.empty())
-            return false;
+            return {};
         MemoryGraph inventory = *graph;
         if (component == Component::TransformerCore || component == Component::ReferenceTransformerCore)
         {
-            prepare_transformer_graph(error, inventory, requests.front().rough);
+            prepare_transformer_graph(error, inventory, requests[i].front().rough, 1024, 3, attention && attention->pipeline(true, unpack_heads),
+                attention && attention->pack_keys_values());
             if (!error.empty())
-                return false;
+                return {};
         }
         // Walk the actual base stream before the reader inserts any live adapter matrices.
         inspect_weight_storage(error, prefix + ".ncnn.bin", inventory);
         if (!error.empty())
         {
             error = std::string(component_name(component)) + ": " + error;
-            return false;
+            return {};
         }
         if (lora)
             lora->add_live_graph(error, component, inventory);
         if (!error.empty())
-            return false;
-        std::vector<WeightAllocation> weights;
-        int weight_cap = 0;
-
-        auto& candidate = result.stages[static_cast<size_t>(component)];
-        uint64_t best_upload = UINT64_MAX, best_tiles = UINT64_MAX;
-        const auto consider = [&](int cap, int keep)
-        {
-            for (auto& node : inventory.nodes)
-                if (node.type == "H3FFN")
-                {
-                    node.parameters[2] = std::to_string(cap);
-                    node.parameters[7] = std::to_string(keep);
-                }
-
-            // Cooperative fragment selection can depend on the row tile.
-            if (!weight_cap || (layout.ffn_weight_columns && weight_cap != cap))
-            {
-                weights = model_weight_allocations(error, inventory, layout);
-                if (!error.empty())
-                    return;
-                weight_cap = cap;
-            }
-
-            // Tier limits change the workspace only when the residency of a
-            // retained FFN binding changes. Reuse each distinct graph replay.
-            std::map<std::vector<bool>, StageResources> traces;
-            const auto make = [&](uint64_t dev, uint64_t host, bool resident, uint64_t& uploaded, uint64_t& tiles)
-            {
-                auto placement_info = plan_weight_memory(error, weights, {}, layout, dev, host, resident);
-                if (!error.empty())
-                    return StageMemory {};
-                std::vector<bool> signature;
-                if (keep && !inventory.ffn_down_layers.empty())
-                    for (const auto& [name, down] : inventory.ffn_down_layers)
-                    {
-                        const auto found = placement_info.placements.find(name);
-                        if (found == placement_info.placements.end())
-                        {
-                            error = "missing FFN weight placement at " + name;
-                            return StageMemory {};
-                        }
-                        for (int tier : found->second)
-                            signature.push_back(tier != 0);
-                    }
-                auto [entry, fresh] = traces.try_emplace(signature);
-                auto& resources = entry->second;
-                if (fresh)
-                {
-                    resources = stage_resources(error, component, lora, requests, inventory, layout, placement_info.placements);
-                    if (!error.empty())
-                        return StageMemory {};
-                }
-                if (!resident)
-                    placement_info = plan_weight_memory(error, weights, resources.graphs, layout, dev, host, false);
-                uploaded = placement_info.uploaded_bytes;
-                tiles = 0;
-                for (const auto& call : resources.graphs)
-                    tiles += call.ffn_tiles * call.executions;
-                auto memory = placement(placement_info, resources, !resident, available.shared_heap);
-                memory.ffn_rows = cap;
-                memory.ffn_keep_weights = keep;
-                return memory;
-            };
-            const auto select = [&](const StageMemory& plan, uint64_t upload, uint64_t tiles)
-            {
-                if (fits(plan, result, available)
-                    && std::tie(upload, tiles, plan.disk_weights)
-                        < std::tie(best_upload, best_tiles, candidate.selected.disk_weights))
-                {
-                    candidate.selected = plan;
-                    best_upload = upload;
-                    best_tiles = tiles;
-                }
-            };
-            uint64_t upload = 0, tiles = 0;
-            const auto resident = make(0, 0, true, upload, tiles);
-            if (!candidate.resident.vram || resident.vram < candidate.resident.vram)
-                candidate.resident = resident;
-            select(resident, upload, tiles);
-            const auto minimum = make(0, 0, false, upload, tiles);
-            if (!error.empty())
-                return;
-            if (!candidate.minimum.vram || minimum.vram < candidate.minimum.vram)
-                candidate.minimum = minimum;
-            select(minimum, upload, tiles);
-            if (fits(resident, result, available))
-                return;
-            // Partial residency can remove a streaming allocation even when the
-            // all-disk trial exceeds the budget. Start with the activation floor.
-            const uint64_t workspace = std::min(resident.vram_workspace, minimum.vram_workspace);
-            uint64_t device_limit = result.vram_budget - std::min(result.vram_budget, workspace);
-            uint64_t host_limit = available.shared_heap ? 0
-                : std::min(result.ram_budget - std::min(result.ram_budget, minimum.ram),
-                    available.host_visible_available - std::min(available.host_visible_available, minimum.host_visible));
-            for (;;)
-            {
-                auto plan = make(device_limit, host_limit, false, upload, tiles);
-                if (!error.empty())
-                    return;
-                if (fits(plan, result, available))
-                {
-                    select(plan, upload, tiles);
-                    return;
-                }
-                const uint64_t shared = available.shared_heap && plan.ram + plan.vram > result.ram_budget
-                    ? plan.ram + plan.vram - result.ram_budget : 0;
-                const uint64_t device_deficit = std::max(shared, plan.vram > result.vram_budget ? plan.vram - result.vram_budget : 0);
-                const uint64_t host_deficit = std::max(plan.ram > result.ram_budget ? plan.ram - result.ram_budget : 0,
-                    plan.host_visible > available.host_visible_available ? plan.host_visible - available.host_visible_available : 0);
-                const uint64_t next_device = device_limit - std::min(device_limit, device_deficit);
-                const uint64_t next_host = host_limit - std::min(host_limit, host_deficit);
-                if (device_limit == next_device && host_limit == next_host)
-                    return;
-                device_limit = next_device;
-                host_limit = next_host;
-            }
-        };
-
-        if (inventory.ffn_down_layers.empty())
-            consider(1024, 0);
-        else
-        {
-            uint64_t rows = 0;
-            for (const auto& job : requests)
-                for (const auto& request : job.graphs)
-                {
-                    const auto selector = request.inputs.find("time_selector");
-                    if (selector == request.inputs.end() || selector->second.dimensions.size() != 2)
-                    {
-                        error = "missing transformer token rows for the FFN tile plan";
-                        return false;
-                    }
-                    rows = std::max(rows, selector->second.dimensions[1]);
-                }
-            uint64_t limit = layout.max_storage_buffer_range;
-            if (layout.max_buffer_size)
-                limit = std::min(limit, layout.max_buffer_size);
-            if (layout.max_memory_allocation)
-                limit = std::min(limit, layout.max_memory_allocation);
-            const uint64_t max_tile = limit / (2 * kDiTFfnWidth) / 4 * 4;
-            if (!max_tile || rows > INT32_MAX - 3)
-            {
-                error = "no legal FFN row tile for this Vulkan device";
-                return false;
-            }
-            const int full = int(std::min((rows + 3) / 4 * 4, max_tile));
-            // First record the fully paged minimum, then compare larger tiles
-            // and both one-weight choices by actual upload bytes and dispatches.
-            consider(std::min(full, 1024), 0);
-            const std::set<int, std::greater<int>> caps { full, 8192, 4096, 2048, 1024 };
-            for (int cap : caps)
-            {
-                // Estimation also reports the smallest allocator footprint. A smaller
-                // row tile can reduce that footprint even when the full tile fits.
-                if (!error.empty() || (!estimate && !candidate.selected.paged && candidate.selected.vram
-                    && candidate.selected.ffn_rows == full))
-                    break;
-                if (cap > full)
-                    continue;
-                if (uint64_t(cap) >= rows)
-                {
-                    if (full > 1024)
-                        consider(cap, 0);
-                    continue;
-                }
-                for (int mask : { 3, 1, 2, 0 })
-                {
-                    if (!error.empty())
-                        break;
-                    if (cap != 1024 || mask)
-                        consider(cap, mask);
-                }
-            }
-        }
+            return {};
+        auto input = std::make_shared<StageMemoryInput>();
+        input->inventory = std::move(inventory);
+        input->layout = std::move(layout);
+        input->requests = std::move(requests[i]);
+        input->lora = lora;
+        input->retained_ram = input->requests.front().retained;
+        for (const auto& job : input->requests)
+            input->retained_ram = std::min(input->retained_ram, job.retained);
+        const uint64_t ram = estimate ? result.ram_budget : stage_ram_limit(result, *input, available);
+        const uint64_t vram = estimate ? result.vram_budget : std::min(result.vram_budget, available.vram_available);
+        auto candidate = place_stage(error, component, *input, device, ram, vram, available, estimate);
         if (!error.empty())
-            return false;
+            return {};
+        if (!estimate)
+            candidate.input = std::move(input);
         if (!candidate.selected.vram)
         {
             candidate.selected = candidate.minimum;
@@ -678,14 +767,126 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
                     + std::to_string(mib(candidate.minimum.ram)) + " MiB RAM and "
                     + std::to_string(mib(candidate.minimum.vram)) + " MiB VRAM with paged weights under this plan";
         }
-        return true;
-    };
-
-    for (size_t i = 0; i < requests.size(); i++)
-        if (!requests[i].empty() && !place_stage(static_cast<Component>(i), requests[i]))
-            return {};
+        else if (candidate.selected.disk_weights > available.disk_available)
+        {
+            result.feasible = false;
+            result.disk_shortfall = true;
+            if (result.failure.empty())
+                result.failure = weight_disk_shortfall(component, candidate.selected.disk_weights, available);
+        }
+        result.stages[i] = std::move(candidate);
+    }
 
     return result;
+}
+
+MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn::VulkanDevice* device,
+    const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate,
+    const AttentionKernels* attention)
+{
+    auto available = query_memory(error, device);
+    if (!error.empty())
+        return {};
+    query_weight_disk(available);
+    const bool grouped = attention && attention->unpacked && (!attention->cache || attention->unpacked_segmented);
+    if (estimate && (ram_budget > available.ram_available + available.process_anonymous
+        || vram_budget > available.vram_available))
+        std::fprintf(stderr, "Estimating the requested budgets. Current availability is RAM %llu MiB, VRAM %llu MiB.\n",
+            (unsigned long long)((available.ram_available + available.process_anonymous) / kMiB),
+            (unsigned long long)(available.vram_available / kMiB));
+    if (!grouped && (!attention || !attention->prefer_unpacked))
+        return plan_attention_memory(error, model, device, workloads, ram_budget, vram_budget, estimate, attention, 0, available);
+
+    MemoryPlan preferred;
+    preferred.feasible = false;
+    for (int heads : {8, 4})
+    {
+        std::string trial_error;
+        auto trial = plan_attention_memory(trial_error, model, device, workloads, ram_budget, vram_budget, estimate,
+            grouped ? attention : nullptr, grouped ? heads : 0, available);
+        if (trial_error.empty() && trial.feasible)
+        {
+            trial.native_attention = !grouped;
+            if (!estimate)
+                return trial;
+            preferred = std::move(trial);
+            break;
+        }
+        if (!grouped)
+            break;
+    }
+    auto compact = plan_attention_memory(error, model, device, workloads, ram_budget, vram_budget, estimate, attention, 0, available);
+    if (!preferred.feasible)
+        return compact;
+    if (error.empty())
+        for (size_t i = 0; i < preferred.stages.size(); i++)
+            if (compact.stages[i].minimum.vram < preferred.stages[i].minimum.vram)
+                preferred.stages[i].minimum = compact.stages[i].minimum;
+    error.clear();
+    return preferred;
+}
+
+bool stage_memory_fits(const MemoryPlan& plan, Component component, const MemorySnapshot& available)
+{
+    const auto& stage = plan.stages[static_cast<size_t>(component)];
+    const uint64_t ram = stage.input ? stage_ram_limit(plan, *stage.input, available) : plan.ram_budget;
+    return fits(stage.selected, ram, std::min(plan.vram_budget, available.vram_available), available)
+        && stage.selected.disk_weights <= available.disk_available;
+}
+
+StageMemory replan_stage(std::string& error, const MemoryPlan& plan, Component component,
+    const ncnn::VulkanDevice* device, const MemorySnapshot& available)
+{
+    const auto& stage = plan.stages[static_cast<size_t>(component)];
+    const uint64_t ram = stage.input ? stage_ram_limit(plan, *stage.input, available) : plan.ram_budget;
+    const uint64_t vram = std::min(plan.vram_budget, available.vram_available);
+    auto candidate = stage.input
+        ? place_stage(error, component, *stage.input, device, ram, vram, available, false, &stage.selected)
+        : stage;
+    if (!error.empty())
+        return {};
+    if (candidate.selected.vram && fits(candidate.selected, ram, vram, available))
+    {
+        if (candidate.selected.disk_weights <= available.disk_available)
+            return candidate.selected;
+        error = weight_disk_shortfall(component, candidate.selected.disk_weights, available);
+        return {};
+    }
+
+    const auto& minimum = candidate.minimum.vram ? candidate.minimum : stage.selected;
+    char message[384];
+    std::snprintf(message, sizeof(message),
+        "%s cannot fit (available RAM %llu, VRAM %llu, host-visible %llu, disk %llu MiB"
+        "; fully paged plan needs %llu, %llu, %llu, %llu MiB)",
+        component_name(component), (unsigned long long)(ram / kMiB), (unsigned long long)(vram / kMiB),
+        (unsigned long long)(available.host_visible_available / kMiB), (unsigned long long)(available.disk_available / kMiB),
+        (unsigned long long)mib(available.shared_heap ? minimum.shared_ram : minimum.ram),
+        (unsigned long long)mib(minimum.vram), (unsigned long long)mib(minimum.host_visible),
+        (unsigned long long)mib(minimum.disk_weights));
+    error = message;
+    return {};
+}
+
+bool check_stage_workspace(std::string& error, const MemoryPlan& plan, Component component,
+    const StageMemory& stage, const MemorySnapshot& available)
+{
+    const auto& input = plan.stages[static_cast<size_t>(component)].input;
+    const uint64_t retained = (input ? std::min(input->retained_ram, available.process_anonymous) : 0)
+        + stage.host_weights;
+    const uint64_t forward = available.shared_heap ? stage.forward_shared_ram : stage.forward_ram;
+    const uint64_t ram = forward - std::min(forward, retained);
+    if (ram <= available.ram_available && stage.vram_workspace <= available.vram_available
+        && stage.forward_host_visible - stage.host_weights <= available.host_visible_available)
+        return true;
+
+    char message[256];
+    std::snprintf(message, sizeof(message), "%s workspace exceeds available memory (available/required MiB: RAM %llu/%llu, VRAM %llu/%llu, host-visible %llu/%llu)",
+        component_name(component), (unsigned long long)(available.ram_available / kMiB), (unsigned long long)mib(ram),
+        (unsigned long long)(available.vram_available / kMiB), (unsigned long long)mib(stage.vram_workspace),
+        (unsigned long long)(available.host_visible_available / kMiB),
+        (unsigned long long)mib(stage.forward_host_visible - stage.host_weights));
+    error = message;
+    return false;
 }
 
 void print_memory_plan(const MemoryPlan& plan, bool estimate)
@@ -706,8 +907,13 @@ void print_memory_plan(const MemoryPlan& plan, bool estimate)
         std::fprintf(stderr, "  %-24s RAM %llu MiB, VRAM %llu MiB (%llu workspace, %llu weights), %s, disk %llu MiB\n",
             component_name(static_cast<Component>(i)), (unsigned long long)mib(stage.selected.ram),
             (unsigned long long)mib(stage.selected.vram), (unsigned long long)mib(stage.selected.vram_workspace),
-            (unsigned long long)mib(stage.selected.vram_weights), stage.selected.paged ? "paged" : "resident",
+            (unsigned long long)mib(stage.selected.vram_weights), stage.selected.paged && (stage.selected.host_weights || stage.selected.disk_weights) ? "paged" : "resident",
             (unsigned long long)mib(stage.selected.disk_weights));
+        if (estimate)
+            std::fprintf(stderr, "    Load RAM %llu MiB, VRAM %llu MiB, forward RAM %llu MiB, VRAM %llu MiB\n",
+                (unsigned long long)mib(stage.selected.load_ram), (unsigned long long)mib(stage.selected.load_vram),
+                (unsigned long long)mib(stage.selected.forward_ram),
+                (unsigned long long)mib(stage.selected.vram_weights + stage.selected.vram_workspace));
         if (estimate && (i == size_t(Component::TransformerCore) || i == size_t(Component::ReferenceTransformerCore)))
             std::fprintf(stderr, "    FFN tile rows %d, retain paged up/down weights %d/%d\n", stage.selected.ffn_rows,
                 stage.selected.ffn_keep_weights & 1, (stage.selected.ffn_keep_weights >> 1) & 1);

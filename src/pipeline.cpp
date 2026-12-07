@@ -422,7 +422,7 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
         auto& prompt = clip.prompt;
         const int frames = workload.frames;
         workload.lora = lora.get();
-        workload.base_ram = memory.process_resident;
+        workload.base_ram = memory.process_anonymous;
         workload.ref2va = reference;
         workload.steps = steps;
         workload.rough_mode = config.rough_mode;
@@ -440,9 +440,10 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
                 clip_request.last_image = segment.last_image;
                 clip_request.prompt = segment.prompt;
             }
+            const uint64_t available = memory.ram_available + memory.process_resident;
             const uint64_t preprocess_limit = config.ram_budget && !config.estimate_memory
-                ? std::min(config.ram_budget, memory.ram_available)
-                : memory.ram_available;
+                ? std::min(config.ram_budget, available)
+                : available;
             if (!prepare_conditions(error, clip_request, width, height, frames, preprocess_limit,
                     conditions, joined ? &keyframes : nullptr))
                 return false;
@@ -492,7 +493,10 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
             workload.prepare_modulations = bank.needs_build;
         }
         for (const auto& times : bank.schedule)
+        {
+            workload.modulation_step_rows.push_back((int)times.size());
             workload.modulation_rows = std::max(workload.modulation_rows, (int)times.size());
+        }
     }
     keyframes.clear();
 
@@ -505,13 +509,13 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
         workloads.push_back(clip.workload);
     }
     auto plan = plan_memory(
-        error, config.model, device, workloads, config.ram_budget, config.vram_budget, config.estimate_memory);
+        error, config.model, device, workloads, config.ram_budget, config.vram_budget, config.estimate_memory, models.attention());
     if (!error.empty())
         return false;
     print_memory_plan(plan, config.estimate_memory);
     if (!plan.feasible)
     {
-        if (!config.estimate_memory || config.ram_budget || config.vram_budget)
+        if (!config.estimate_memory || config.ram_budget || config.vram_budget || plan.disk_shortfall)
         {
             error = plan.failure;
             return false;

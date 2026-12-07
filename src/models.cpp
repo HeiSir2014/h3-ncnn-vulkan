@@ -3,6 +3,7 @@
 #include "runtime.h"
 #include "lora.h"
 #include "reference_kv.h"
+#include "attention_tiles.h"
 #include "transformer_graph.h"
 #include "transformer_tiles.h"
 #include "snake.h"
@@ -13,9 +14,9 @@
 #include <layer.h>
 #include <net.h>
 
+#include <chrono>
 #include <cstdio>
-#include <cstdlib>
-#include <filesystem>
+#include <thread>
 
 namespace h3
 {
@@ -99,14 +100,24 @@ H3ModelSet::H3ModelSet(std::string& error, const std::string& directory, int gpu
     gpu_ = gpu;
     if (kv_cache_limit)
         cache_ = std::make_unique<ReferenceKVCache>(rough_mode, kv_cache_limit);
+    attention_ = std::make_unique<AttentionKernels>();
+    attention_->cache = cache_.get();
+    create_attention_kernels(*attention_, device());
 }
 
 H3ModelSet::~H3ModelSet()
 {
     release();
+    attention_.reset();
     cache_.reset();
     if (gpu_ >= 0)
         ncnn::destroy_gpu_instance();
+}
+
+void H3ModelSet::set_memory_plan(MemoryPlan plan)
+{
+    attention_->unpack_heads = plan.attention_unpack_heads;
+    memory_plan_ = std::move(plan);
 }
 
 const ncnn::VulkanDevice* H3ModelSet::device() const
@@ -121,18 +132,32 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
     release();
 
     const bool bf16 = model_bf16(component);
-    const auto& plan = memory_plan_.stages[static_cast<size_t>(component)].selected;
+    auto plan = memory_plan_.stages[static_cast<size_t>(component)].selected;
+    MemorySnapshot available;
     if (plan.vram)
     {
-        const auto available = query_memory(error, device());
+        available = query_memory(error, device());
+        const bool released = released_;
+        released_ = false;
         if (!error.empty())
             return nullptr;
-        if (available.vram_available < plan.vram || available.ram_available < plan.ram
-            || available.host_visible_available < plan.host_visible
-            || (available.shared_heap && available.ram_available < plan.ram + plan.vram))
+        if (released && !stage_memory_fits(memory_plan_, component, available))
         {
-            error = std::string("available memory fell below the planned peak for ") + component_name(component);
-            return nullptr;
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            available = query_memory(error, device());
+            if (!error.empty())
+                return nullptr;
+        }
+        if (plan.disk_weights || !stage_memory_fits(memory_plan_, component, available))
+            query_weight_disk(available);
+        if (!stage_memory_fits(memory_plan_, component, available))
+        {
+            plan = replan_stage(error, memory_plan_, component, device(), available);
+            if (!error.empty())
+                return nullptr;
+            std::fprintf(stderr, "replanned %s weights (VRAM %llu, RAM %llu, disk %llu MiB)\n",
+                component_name(component), (unsigned long long)(plan.vram_weights / kMiB),
+                (unsigned long long)(plan.host_weights / kMiB), (unsigned long long)(plan.disk_weights / kMiB));
         }
     }
     const std::string path = directory_ + "/" + model_path(component);
@@ -158,23 +183,10 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
     if (plan.paged)
     {
         net->opt.use_weights_in_disk = true;
-        net->opt.weight_device_memory_limit = static_cast<size_t>(plan.vram_weights);
-        net->opt.weight_host_memory_limit = static_cast<size_t>(plan.host_weights);
+        net->opt.weight_device_memory_limit = static_cast<size_t>(plan.vram_weight_limit);
+        net->opt.weight_host_memory_limit = static_cast<size_t>(plan.host_weight_limit);
         if (plan.disk_weights)
-        {
-            std::error_code ec;
-            const char* override_directory = std::getenv("H3_WEIGHT_TMPDIR");
-            const auto temporary = override_directory ? std::filesystem::path(override_directory)
-                                                     : std::filesystem::temp_directory_path(ec);
-            const auto disk = std::filesystem::space(temporary, ec);
-            if (ec || disk.available < plan.disk_weights)
-            {
-                error = std::string("insufficient temporary disk space for paged ") + component_name(component)
-                    + "; set H3_WEIGHT_TMPDIR to a disk-backed directory with sufficient free space";
-                return nullptr;
-            }
-            net->set_weight_file_directory(temporary.string().c_str());
-        }
+            net->set_weight_file_directory(available.disk_directory.c_str());
     }
     const bool transformer = component == Component::TransformerCore || component == Component::ReferenceTransformerCore;
     const bool rough = cache_ && transformer;
@@ -188,12 +200,16 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
         auto graph = *core;
         if (transformer)
         {
-            if (!register_transformer_tiles(*net))
+            auto* attention = memory_plan_.native_attention ? nullptr : attention_.get();
+            if (attention && !attention->pipeline(false, attention->unpack_heads))
+                attention = nullptr;
+            if (!register_transformer_tiles(*net, attention))
             {
                 error = "cannot register transformer tiles";
                 return nullptr;
             }
-            prepare_transformer_graph(error, graph, rough, plan.ffn_rows, plan.ffn_keep_weights);
+            prepare_transformer_graph(error, graph, rough, plan.ffn_rows, plan.ffn_keep_weights, attention && attention->pipeline(true, attention->unpack_heads),
+                attention && attention->pack_keys_values());
             if (!error.empty())
                 return nullptr;
         }
@@ -234,13 +250,8 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
     if (plan.vram)
     {
         const auto available = query_memory(error, device());
-        if (!error.empty())
+        if (!error.empty() || !check_stage_workspace(error, memory_plan_, component, plan, available))
             return nullptr;
-        if (available.vram_available < plan.vram_workspace)
-        {
-            error = std::string("available VRAM fell below the workspace required by ") + component_name(component);
-            return nullptr;
-        }
     }
 
     loaded_ = component;
@@ -250,9 +261,14 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
 
 void H3ModelSet::release()
 {
+    if (!net_)
+        return;
+
     net_.reset();
+    released_ = true;
     if (cache_ && (loaded_ == Component::TransformerCore || loaded_ == Component::ReferenceTransformerCore))
         cache_->clear();
+    loaded_ = Component::Count;
 }
 
 ncnn::Mat unpack_float32(std::string& error, const ncnn::Mat& value)

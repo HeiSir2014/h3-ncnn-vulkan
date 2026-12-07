@@ -3,6 +3,7 @@
 #include "transformer_tiles.h"
 #include "h3_config.h"
 
+#include <algorithm>
 #include <sstream>
 
 namespace h3
@@ -73,7 +74,101 @@ bool add_fanout(std::string& error, MemoryGraph& result, std::vector<MemoryNode>
     return true;
 }
 
-MemoryGraph make_rough_graph(std::string& error, const MemoryGraph& core)
+bool parameter_enabled(const MemoryNode& node, int key)
+{
+    const auto it = node.parameters.find(key);
+    return it != node.parameters.end() && it->second != "0";
+}
+
+bool tiled_attention(const MemoryNode& node)
+{
+    return node.type == "SDPA" && node.inputs.size() == 3 && node.outputs.size() == 1 && !parameter_enabled(node, 5)
+        && !parameter_enabled(node, 7) && !parameter_enabled(node, 18) && !node.parameters.count(19);
+}
+
+// Keep RoPE and normalization in their original layouts. Only change a
+// single-use producer immediately before an attention K or V input.
+void pack_attention_inputs(MemoryGraph& graph)
+{
+    std::map<std::string, size_t> uses;
+    for (const auto& node : graph.nodes)
+        for (const auto& input : node.inputs)
+            uses[input]++;
+    const auto producer = [&](const std::string& blob) -> MemoryNode*
+    {
+        const auto it = graph.producers.find(blob);
+        return it == graph.producers.end() ? nullptr : &graph.nodes[it->second];
+    };
+    const std::map<int, std::string> axis = { { 0, "2" } };
+    const auto permutes_heads = [&](const MemoryNode* p)
+    {
+        if (!p || p->type != "Permute" || p->inputs.size() != 1 || p->outputs.size() != 1 || p->parameters != axis)
+            return false;
+        p = producer(p->inputs[0]);
+        if (p && p->type == "RMSNorm" && p->inputs.size() == 1 && !p->parameters.count(31))
+            p = producer(p->inputs[0]);
+        return p && p->type == "Reshape" && p->inputs.size() == 1 && p->outputs.size() == 1
+            && p->parameters == std::map<int, std::string> { { 6, "128,56,0h" } };
+    };
+    const auto joins_heads = [&](const MemoryNode* p)
+    {
+        if (!p || p->type != "Concat" || p->inputs.size() != 2 || p->outputs.size() != 1 || p->parameters != axis)
+            return false;
+        const auto* rope = producer(p->inputs[0]);
+        const auto* slice = producer(p->inputs[1]);
+        return rope && rope->type == "RotaryEmbed" && rope->inputs.size() == 3 && rope->outputs.size() == 1
+            && !rope->parameters.count(31) && slice && slice->type == "Slice" && slice->inputs.size() == 1
+            && slice->outputs == std::vector<std::string> { rope->inputs[0], p->inputs[1] }
+            && slice->parameters == std::map<int, std::string> { { -23300, "2,96,-233" }, { 1, "2" } }
+            && permutes_heads(producer(slice->inputs[0]));
+    };
+    for (const auto& node : graph.nodes)
+    {
+        if (!tiled_attention(node) && !(node.type == "H3AttentionTiles" && node.inputs.size() == 3))
+            continue;
+        const auto* q = producer(node.inputs[0]);
+        auto* k = producer(node.inputs[1]);
+        auto* v = producer(node.inputs[2]);
+        if ((!permutes_heads(q) && !joins_heads(q)) || (!permutes_heads(k) && !joins_heads(k))
+            || !permutes_heads(v) || uses[node.inputs[1]] != 1 || uses[node.inputs[2]] != 1)
+            continue;
+        for (auto* source : { k, v })
+        {
+            source->parameters[1] = source->type == "Permute" ? "1" : "0";
+            source->type = "H3AttentionLayout";
+        }
+    }
+}
+
+void segment_reference_kv(std::vector<MemoryNode>& nodes)
+{
+    std::map<std::string, size_t> uses;
+    for (const auto& node : nodes)
+        for (const auto& input : node.inputs)
+            uses[input]++;
+
+    for (size_t i = 0; i + 1 < nodes.size(); i++)
+    {
+        auto& cache = nodes[i];
+        auto& attention = nodes[i + 1];
+        if (cache.type != "H3ReferenceKV" || !tiled_attention(attention) || cache.inputs.size() != 2
+            || cache.outputs.size() != 2 || attention.inputs[1] != cache.outputs[0] || attention.inputs[2] != cache.outputs[1])
+            continue;
+        const auto slot = cache.parameters.find(0);
+        if (slot == cache.parameters.end() || uses[cache.inputs[0]] != 1 || uses[cache.inputs[1]] != 1 || uses[cache.outputs[0]] != 1
+            || uses[cache.outputs[1]] != 1)
+            continue;
+
+        attention.type = "H3AttentionTiles";
+        attention.inputs[1] = cache.inputs[0];
+        attention.inputs[2] = cache.inputs[1];
+        attention.parameters[19] = slot->second;
+        cache.type.clear();
+    }
+    nodes.erase(std::remove_if(nodes.begin(), nodes.end(), [](const MemoryNode& node) { return node.type.empty(); }), nodes.end());
+}
+
+MemoryGraph make_rough_graph(std::string& error, const MemoryGraph& core, bool segmented)
 {
     std::vector<MemoryNode> nodes;
     std::map<std::string, std::string> aliases;
@@ -167,15 +262,11 @@ MemoryGraph make_rough_graph(std::string& error, const MemoryGraph& core)
     }
     MemoryGraph result;
     result.loading_source_mapping = core.loading_source_mapping;
+    if (segmented)
+        segment_reference_kv(nodes);
     if (!add_fanout(error, result, nodes))
         return { };
     return result;
-}
-
-bool parameter_enabled(const MemoryNode& node, int key)
-{
-    const auto it = node.parameters.find(key);
-    return it != node.parameters.end() && it->second != "0";
 }
 
 bool row_gemm(const MemoryNode& node)
@@ -261,14 +352,17 @@ bool fusable_ffn(const std::vector<MemoryNode>& nodes, size_t i)
 }
 }
 
-void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool rough, int ffn_rows, int keep_weights)
+void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool rough, int ffn_rows, int keep_weights, bool segmented, bool pack_kv)
 {
     if (rough)
     {
-        graph = make_rough_graph(error, graph);
+        graph = make_rough_graph(error, graph, segmented);
         if (!error.empty())
             return;
     }
+
+    if (pack_kv)
+        pack_attention_inputs(graph);
 
     std::vector<MemoryNode> source;
     source.swap(graph.nodes);
@@ -280,8 +374,7 @@ void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool roug
     for (size_t i = 0; i < source.size();)
     {
         auto& node = source[i];
-        if (node.type == "SDPA" && node.inputs.size() == 3 && node.outputs.size() == 1 && !parameter_enabled(node, 5)
-            && !parameter_enabled(node, 7) && !parameter_enabled(node, 18))
+        if (tiled_attention(node))
             node.type = "H3AttentionTiles";
         size_t n = tiled_region_length(source, i);
         // The tile exposes only the last layer's outputs. Keep the original graph

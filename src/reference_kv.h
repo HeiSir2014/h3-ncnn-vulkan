@@ -18,6 +18,30 @@ class Net;
 
 namespace h3
 {
+struct AttentionKernels;
+
+enum class ReferenceKVSource { Active, Prefix, Audio };
+struct ReferenceKVSpan
+{
+    ReferenceKVSource source;
+    int first, rows;
+};
+struct ReferenceKVRows
+{
+    int prefix = 0, video = 0, cached_audio = 0, audio = 0;
+
+    // Translate logical key order into row spans of the three physical K/V pairs.
+    int spans(std::array<ReferenceKVSpan, 4>& spans) const;
+};
+struct ReferenceKVInputs
+{
+    std::array<ncnn::VkMat, 2> active, prefix, reference_audio;
+    ReferenceKVRows rows;
+};
+
+int materialize_reference_kv(const ReferenceKVInputs& kv, std::vector<ncnn::VkMat>& outputs,
+    ncnn::Layer& crop, ncnn::Layer& concat, ncnn::VkCompute& command, const ncnn::Option& options);
+
 class ReferenceKVCache
 {
 public:
@@ -31,8 +55,9 @@ public:
     bool includes_references() const { return mode_ >= 2; }
     static int query_rows(int active) { return (active + 3) & ~3; }
 
-    int forward(int index, const std::vector<ncnn::VkMat>& inputs, std::vector<ncnn::VkMat>& outputs,
-        ncnn::Layer& crop, ncnn::Layer& concat, ncnn::VkCompute& command, const ncnn::Option& options);
+    int prepare(int index, const ncnn::VkMat& key, const ncnn::VkMat& value, ReferenceKVInputs& kv,
+        ncnn::Layer& crop, ncnn::VkCompute& command, const ncnn::Option& options, bool pack_reference = false,
+        const AttentionKernels* layout = nullptr);
 
 private:
     struct Entry
@@ -49,7 +74,7 @@ private:
     std::array<Entry, kDiTBlocks> entries_;
     std::array<int, 4> shape_ {};
     int refreshed_ = -1;
-    int visited_ = 0;
+    int visited_ = -1;
     bool ready_ = false;
     bool reuse_ = false;
 };

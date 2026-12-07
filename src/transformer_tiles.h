@@ -11,8 +11,9 @@ class Net;
 
 namespace h3
 {
+struct AttentionKernels;
 constexpr int kTransformerTileRows = 1024;
-bool register_transformer_tiles(ncnn::Net& net);
+bool register_transformer_tiles(ncnn::Net& net, AttentionKernels* kernels = nullptr);
 
 inline std::string tile_input_name(const std::string& layer, size_t index)
 {
