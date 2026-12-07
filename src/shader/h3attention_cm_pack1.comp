@@ -176,6 +176,10 @@ shared float smem_row_sum[UNROLL_WG_M * UNROLL_SG_M * M];
 shared float smem_correction[UNROLL_WG_M * UNROLL_SG_M * M];
 #endif
 
+#if H3_PV_SKIP
+shared uint smem_pv_active;
+#endif
+
 float reduceN_max(float val, uint n)
 {
     [[unroll]] for (uint offset = 1; offset < n; offset *= 2)
@@ -348,6 +352,10 @@ void main()
 #endif
 
     // loop on dst_seqlen
+#if H3_PV_SKIP
+    if (li == 0)
+        smem_pv_active = 0u;
+#endif
 
     uint j = 0;
 
@@ -685,6 +693,38 @@ void main()
 
 #endif
 
+#if H3_PV_SKIP
+        {
+            float local_p_max = 0.f;
+#if coopmat_reductions
+            [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
+            {
+                [[unroll]] for (uint zp = 0; zp < UNROLL_P_N; zp++)
+                {
+                    [[unroll]] for (uint i = 0; i < qkm[zm][zp].length(); i++)
+                        local_p_max = max(local_p_max, qkm[zm][zp][i]);
+                }
+            }
+#else
+            [[unroll]] for (uint idx = si; idx < UNROLL_SG_M * M * UNROLL_P_N * N; idx += subgroup_size)
+            {
+                const uint zm = idx / (M * UNROLL_P_N * N);
+                const uint rowcol = idx % (M * UNROLL_P_N * N);
+                const uint row = rowcol / (UNROLL_P_N * N);
+                const uint zpcol = rowcol % (UNROLL_P_N * N);
+                const uint zp = zpcol / N;
+                const uint col = zpcol % N;
+                local_p_max = max(local_p_max, tmp_s[(((sgi * UNROLL_SG_M + zm) * UNROLL_P_N + zp) * M + row) * N + col]);
+            }
+#endif
+            if (subgroupMax(local_p_max) >= H3_PV_SKIP_THRESHOLD && subgroupElect())
+                atomicOr(smem_pv_active, 1u);
+            barrier();
+            if (smem_pv_active == 0u)
+                continue;
+        }
+#endif
+
         coopmat<bfloat16_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA> pm[UNROLL_SG_M][UNROLL_P_N];
 
         // convert P from fp32 to fp16/bf16
@@ -747,6 +787,10 @@ void main()
         [[unroll]] for (uint c = 0; c < MAX_OUT_CHUNKS; c++)
         {
             barrier();
+#if H3_PV_SKIP
+            if (c == 0 && li == 0)
+                smem_pv_active = 0u;
+#endif
 
             [[unroll]] for (uint q = 0; q < (UNROLL_P_N * K * Nd8 + local_size - 1) / local_size; q++)
             {
@@ -1142,6 +1186,10 @@ void main()
         [[unroll]] for (uint c = 0; c < MAX_OUT_CHUNKS; c++)
         {
             barrier();
+#if H3_PV_SKIP
+            if (c == 0 && li == 0)
+                smem_pv_active = 0u;
+#endif
 
             [[unroll]] for (uint q = 0; q < (K * Nd8 + local_size - 1) / local_size; q++)
             {

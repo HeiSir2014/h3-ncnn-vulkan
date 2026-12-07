@@ -57,12 +57,25 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
                 || 4 * (words + 6) > limits.maxPushConstantsSize)
                 break;
             std::string source(shader);
+            std::string defines;
             if (segmented)
+                defines += "#define H3_SEGMENTED 1\n";
+            if (const char* pv_skip = std::getenv("H3_PV_SKIP"))
+            {
+                const float threshold = std::strtof(pv_skip, nullptr);
+                if (threshold > 0.f)
+                {
+                    char buf[96];
+                    std::snprintf(buf, sizeof(buf), "#define H3_PV_SKIP 1\n#define H3_PV_SKIP_THRESHOLD %.8g\n", threshold);
+                    defines += buf;
+                }
+            }
+            if (!defines.empty())
             {
                 const auto version = source.find("#version 450\n");
                 if (version == std::string::npos)
                     break;
-                source.insert(version + sizeof("#version 450\n") - 1, "#define H3_SEGMENTED 1\n");
+                source.insert(version + sizeof("#version 450\n") - 1, defines);
             }
             std::vector<uint32_t> spirv;
             if (ncnn::compile_spirv_module(source.c_str(), opt, spirv) || spirv.empty())

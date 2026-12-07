@@ -86,6 +86,7 @@ bool prepare_conditions(std::string& error, const GenerateRequest& request, int&
             ncnn::Mat image = load_rgb_image(error, path, ram_budget);
             if (image.empty())
                 return false;
+            const bool explicit_size = width != 0;
             if (width == 0)
             {
                 if (image.w > 4 * image.h || image.h > 4 * image.w)
@@ -95,7 +96,7 @@ bool prepare_conditions(std::string& error, const GenerateRequest& request, int&
                 }
                 resolve_canvas(image.w, image.h, width, height);
             }
-            const bool cover = keyframes || !conditions.empty();
+            const bool cover = explicit_size || keyframes || !conditions.empty();
             int resize_width = width, resize_height = height;
             if (cover)
             {
