@@ -132,20 +132,18 @@ bool ReferenceKVCache::register_layer(ncnn::Net& net)
 bool ReferenceKVCache::begin(std::string& error, const ncnn::VulkanDevice* device, int step, int prefix_rows,
     int active_video, int cached_audio, int active_audio)
 {
-    const int refresh_step = mode_ == 3 ? 0 : step - step % 2;
-    reuse_ = step != refresh_step;
     const bool complete = ready_;
     ready_ = false;
     visited_ = -1;
     const std::array<int, 4> shape = { prefix_rows, active_video, cached_audio, active_audio };
     if (step < 0 || prefix_rows <= 0 || active_video <= 0 || active_audio <= 0 || cached_audio < 0
         || int64_t(prefix_rows) + active_video + cached_audio + active_audio > std::numeric_limits<int>::max()
-        || int64_t(active_video) + active_audio + 3 > std::numeric_limits<int>::max()
-        || (reuse_ && (!complete || refreshed_ != refresh_step || shape != shape_)))
+        || int64_t(active_video) + active_audio + 3 > std::numeric_limits<int>::max())
     {
         error = "rough K/V cache shape or refresh step mismatch";
         return false;
     }
+    reuse_ = complete && shape == shape_ && (mode_ == 3 ? step > refreshed_ : step == refreshed_ + 1);
     if (!reuse_)
     {
         const uint64_t payload = uint64_t(prefix_rows + cached_audio) * kDiTBlocks * (2 * kDiTHeads * kDiTHeadWidth * 2);

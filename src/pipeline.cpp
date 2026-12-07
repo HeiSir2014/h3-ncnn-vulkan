@@ -213,9 +213,49 @@ int aligned_frames(std::string& error, int requested)
     return requested + align % kVaeClipFrames;
 }
 
+ncnn::Mat resize_video_latent(const ncnn::Mat& src, int dst_w, int dst_h)
+{
+    if (src.empty() || (src.w == dst_w && src.h == dst_h))
+        return src.clone();
+    ncnn::Mat dst(dst_w, dst_h, src.d, src.c);
+    if (dst.empty())
+        return {};
+    const float scale_x = (float)src.w / (float)dst_w;
+    const float scale_y = (float)src.h / (float)dst_h;
+    for (int c = 0; c < src.c; c++)
+    {
+        for (int f = 0; f < src.d; f++)
+        {
+            const float* sp = src.channel(c).depth(f);
+            float* dp = dst.channel(c).depth(f);
+            for (int y = 0; y < dst_h; y++)
+            {
+                const float sy = std::clamp((y + 0.5f) * scale_y - 0.5f, 0.f, (float)(src.h - 1));
+                const int y0 = (int)std::floor(sy);
+                const int y1 = std::min(y0 + 1, src.h - 1);
+                const float wy = sy - (float)y0;
+                const float* row0 = sp + (size_t)y0 * src.w;
+                const float* row1 = sp + (size_t)y1 * src.w;
+                float* drow = dp + (size_t)y * dst_w;
+                for (int x = 0; x < dst_w; x++)
+                {
+                    const float sx = std::clamp((x + 0.5f) * scale_x - 0.5f, 0.f, (float)(src.w - 1));
+                    const int x0 = (int)std::floor(sx);
+                    const int x1 = std::min(x0 + 1, src.w - 1);
+                    const float wx = sx - (float)x0;
+                    const float v0 = row0[x0] + wx * (row0[x1] - row0[x0]);
+                    const float v1 = row1[x0] + wx * (row1[x1] - row1[x0]);
+                    drow[x] = v0 + wy * (v1 - v0);
+                }
+            }
+        }
+    }
+    return dst;
+}
+
 bool sample_clip(std::string& error, H3ModelSet& models, Component component, ModulationBank& bank,
     const std::vector<float>& video_sigmas, const std::vector<float>& audio_sigmas,
-    uint64_t seed, bool shared_keyframes, Clip& clip)
+    uint64_t seed, bool shared_keyframes, float draft_scale, int draft_steps_req, Clip& clip)
 {
     const auto& workload = clip.workload;
     const int width = workload.width, height = workload.height;
@@ -224,12 +264,30 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
     const bool reference = workload.ref2va;
     auto& conditions = clip.conditions;
     const int latent_w = width / kSpatialScale, latent_h = height / kSpatialScale;
+    const int total_steps = (int)video_sigmas.size() - 1;
+
+    int draft_w = width, draft_h = height;
+    int draft_steps = 0;
+    if (draft_scale > 0.f && draft_scale < 1.f && total_steps >= 2)
+    {
+        draft_w = std::max(64, (int)std::lround(width * draft_scale / 32.f) * 32);
+        draft_h = std::max(64, (int)std::lround(height * draft_scale / 32.f) * 32);
+        if (draft_w < width || draft_h < height)
+        {
+            draft_steps = draft_steps_req > 0 ? std::min(draft_steps_req, total_steps - 1) : (total_steps / 2);
+            if (draft_steps <= 0)
+                draft_steps = 0;
+        }
+    }
+    const bool two_stage = draft_steps > 0;
+    const int draft_latent_w = draft_w / kSpatialScale, draft_latent_h = draft_h / kSpatialScale;
+
+    auto full_tags = clip.prompt.tags;
     auto layout = make_transformer_layout(
         std::move(clip.prompt.tags), conditions, latent_w, latent_h, latent_frames, audio_frames, reference);
     ncnn::Mat video(4 * kVideoLatentChannels, layout.video_rows),
         audio(kAudioLatentChannels, layout.condition_audio_rows + 2 * audio_frames);
-    ncnn::Mat initial(latent_w, latent_h, latent_frames, kVideoLatentChannels);
-    if (video.empty() || audio.empty() || initial.empty())
+    if (video.empty() || audio.empty())
     {
         error = "cannot allocate sampling latents";
         return false;
@@ -237,6 +295,26 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
 
     GaussianNoise noise(seed);
     int video_start = 0, audio_start = 0;
+    std::vector<Condition> draft_conditions;
+    if (two_stage)
+    {
+        draft_conditions.reserve(conditions.size());
+        for (const auto& condition : conditions)
+        {
+            Condition dc = condition;
+            if (!reference && !condition.video.empty())
+            {
+                dc.video = resize_video_latent(condition.video, draft_latent_w, draft_latent_h);
+                if (dc.video.empty())
+                {
+                    error = "cannot resize keyframe latent for draft stage";
+                    return false;
+                }
+            }
+            draft_conditions.push_back(std::move(dc));
+        }
+    }
+
     for (auto& condition : conditions)
     {
         if (!condition.video.empty())
@@ -259,17 +337,135 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
         }
     }
     conditions.clear();
-    fill_video_noise(noise, initial, false);
-    patchify_video(initial, video, video_start);
-    initial.release();
     noise.fill(audio.row(audio_start), (size_t)audio.w * (audio.h - audio_start));
 
-    std::fprintf(stderr, "packed rows %d text + %d video + %d audio\n", layout.text_rows, video.h, audio.h);
-    Clock::time_point denoise_start;
+    Clock::time_point denoise_start = Clock::now();
+    int start_step = 0;
+
+    if (two_stage)
+    {
+        auto draft_layout = make_transformer_layout(
+            std::move(full_tags), draft_conditions, draft_latent_w, draft_latent_h, latent_frames, audio_frames, reference);
+        ncnn::Mat draft_video(4 * kVideoLatentChannels, draft_layout.video_rows);
+        ncnn::Mat draft_initial(draft_latent_w, draft_latent_h, latent_frames, kVideoLatentChannels);
+        if (draft_video.empty() || draft_initial.empty())
+        {
+            error = "cannot allocate draft sampling latents";
+            return false;
+        }
+        int draft_video_start = 0;
+        for (auto& dc : draft_conditions)
+        {
+            if (!dc.video.empty())
+            {
+                ncnn::Mat noisy = dc.video.clone();
+                if (noisy.empty())
+                {
+                    error = "cannot allocate draft keyframe latent";
+                    return false;
+                }
+                fill_video_noise(noise, noisy, true);
+                patchify_video(noisy, draft_video, draft_video_start);
+                draft_video_start += dc.video.w * dc.video.h * dc.video.d / 4;
+            }
+        }
+        draft_conditions.clear();
+        fill_video_noise(noise, draft_initial, false);
+        patchify_video(draft_initial, draft_video, draft_video_start);
+        draft_initial.release();
+
+        std::fprintf(stderr, "coarse-to-fine stage 1 (draft %dx%d, steps 1..%d/%d): packed rows %d text + %d video + %d audio\n",
+            draft_w, draft_h, draft_steps, total_steps, draft_layout.text_rows, draft_video.h, audio.h);
+
+        ncnn::Mat draft_x0_patch(draft_video.w, draft_video.h - draft_video_start);
+        if (draft_x0_patch.empty())
+        {
+            error = "cannot allocate draft x0 buffer";
+            return false;
+        }
+        {
+            Transformer draft_transformer(models, component, draft_layout, bank);
+            denoise_start = Clock::now();
+            for (int i = 0; i < draft_steps; i++)
+            {
+                const auto step = Clock::now();
+                ncnn::Mat video_velocity, audio_velocity;
+                const float video_time = 1.f - video_sigmas[i], audio_time = 1.f - audio_sigmas[i];
+                if (!draft_transformer.predict(error, draft_video, audio, clip.text, i, video_time, audio_time,
+                        video_velocity, audio_velocity))
+                    return false;
+
+                const size_t count = (size_t)(draft_video.h - draft_video_start) * draft_video.w;
+                float* v_samples = draft_video.row(draft_video_start);
+                const float* v_vel = video_velocity.row(video_velocity.h - (draft_video.h - draft_video_start));
+                if (i + 1 == draft_steps)
+                {
+                    // Extract clean draft prediction x0_hat = x_sigma + sigma * v for full-res upsampling.
+                    float* x0 = draft_x0_patch.row(0);
+                    const float sigma = video_sigmas[i];
+                    for (size_t k = 0; k < count; k++)
+                        x0[k] = v_samples[k] + sigma * v_vel[k];
+                }
+                else
+                {
+                    euler_step(v_samples, v_vel, count, video_sigmas[i], video_sigmas[i + 1]);
+                }
+                const int generated_audio = audio.h - audio_start;
+                euler_step(audio.row(audio_start), audio_velocity.row(audio_velocity.h - generated_audio),
+                    (size_t)audio.w * generated_audio, audio_sigmas[i], audio_sigmas[i + 1]);
+                std::fprintf(stderr, "DiT[draft %dx%d] %d/%d %.2f s\n", draft_w, draft_h, i + 1, total_steps, elapsed_seconds(step));
+            }
+        }
+        if (auto* cache = models.reference_cache())
+            cache->clear();
+
+        ncnn::Mat draft_x0 = unpatchify_video(draft_x0_patch, 0, draft_latent_w, draft_latent_h, latent_frames);
+        draft_x0_patch.release();
+        draft_video.release();
+        ncnn::Mat full_x0 = resize_video_latent(draft_x0, latent_w, latent_h);
+        draft_x0.release();
+        if (full_x0.empty())
+        {
+            error = "cannot upsample draft latent to full resolution";
+            return false;
+        }
+        // Re-noise upsampled x0_hat onto the Rectified Flow trajectory at sigma_next.
+        const float sigma_next = video_sigmas[draft_steps];
+        const size_t channel_size = (size_t)full_x0.w * full_x0.h * full_x0.d;
+        std::vector<float> eps(channel_size * full_x0.c);
+        noise.fill(eps.data(), eps.size());
+        const float keep = 1.f - sigma_next;
+        for (int c = 0; c < full_x0.c; c++)
+        {
+            float* ch = full_x0.channel(c);
+            const float* nch = eps.data() + c * channel_size;
+            for (size_t k = 0; k < channel_size; k++)
+                ch[k] = keep * ch[k] + sigma_next * nch[k];
+        }
+        patchify_video(full_x0, video, video_start);
+        full_x0.release();
+        start_step = draft_steps;
+        std::fprintf(stderr, "coarse-to-fine stage 2 (refine %dx%d, steps %d..%d/%d, sigma=%.4f): packed rows %d text + %d video + %d audio\n",
+            width, height, draft_steps + 1, total_steps, total_steps, sigma_next, layout.text_rows, video.h, audio.h);
+    }
+    else
+    {
+        ncnn::Mat initial(latent_w, latent_h, latent_frames, kVideoLatentChannels);
+        if (initial.empty())
+        {
+            error = "cannot allocate initial video latent";
+            return false;
+        }
+        fill_video_noise(noise, initial, false);
+        patchify_video(initial, video, video_start);
+        initial.release();
+        std::fprintf(stderr, "packed rows %d text + %d video + %d audio\n", layout.text_rows, video.h, audio.h);
+        denoise_start = Clock::now();
+    }
+
     {
         Transformer transformer(models, component, layout, bank);
-        denoise_start = Clock::now();
-        for (int i = 0; i + 1 < (int)video_sigmas.size(); i++)
+        for (int i = start_step; i < total_steps; i++)
         {
             const auto step = Clock::now();
             ncnn::Mat video_velocity, audio_velocity;
@@ -284,7 +480,7 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
             const int generated_audio = audio.h - audio_start;
             euler_step(audio.row(audio_start), audio_velocity.row(audio_velocity.h - generated_audio),
                 (size_t)audio.w * generated_audio, audio_sigmas[i], audio_sigmas[i + 1]);
-            std::fprintf(stderr, "DiT %d/%d %.2f s\n", i + 1, (int)video_sigmas.size() - 1, elapsed_seconds(step));
+            std::fprintf(stderr, "DiT %d/%d %.2f s\n", i + 1, total_steps, elapsed_seconds(step));
         }
     }
     layout = {};
@@ -557,7 +753,7 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
         if (joined)
             std::fprintf(stderr, "FL2VA segment %zu/%zu\n", i + 1, count);
         if (!sample_clip(error, models, component, banks[clip.bank].data, video_sigmas, audio_sigmas,
-                request.seed, joined, clip))
+                request.seed, joined, request.draft_scale, request.draft_steps, clip))
             return false;
     }
     models.release();

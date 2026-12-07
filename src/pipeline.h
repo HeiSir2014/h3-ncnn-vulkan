@@ -55,6 +55,8 @@ struct GenerateRequest
     bool steps_explicit = false;
     int reference_short_edge = 2048;
     int reference_video_short_edge = 768;
+    float draft_scale = 0.f;
+    int draft_steps = 0;
     uint64_t seed = 42;
 };
 

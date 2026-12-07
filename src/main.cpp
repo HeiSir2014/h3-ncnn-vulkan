@@ -40,6 +40,8 @@ void print_usage()
         "  --lora-scale VALUE                adapter strengths in --lora order (default: 1)\n"
         "  --bake-modulations TYPE           build a bank only: none, video, audio, both\n"
         "  --rough-mode 0|1|2|3              exact, alternate text, alternate full, freeze full (default: 0)\n"
+        "  --draft-scale VALUE               coarse-to-fine draft scale in (0,1), 0=off (default: 0)\n"
+        "  --draft-steps N                   draft denoising steps before full-res refine (default: steps/2)\n"
         "  --kv-cache-mib N                  Vulkan K/V cache ceiling (default: 6144)\n"
         "  --ram-budget MiB                  process RAM budget (0=auto, default)\n"
         "  --vram-budget MiB                 Vulkan memory budget (0=auto, default)\n"
@@ -161,6 +163,13 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
         }
         else if (option == "--rough-mode")
             config.rough_mode = number<int>(error, value, option);
+        else if (option == "--draft-scale")
+        {
+            if (!h3::parse_float(std::string(value), request.draft_scale))
+                return fail("invalid --draft-scale value");
+        }
+        else if (option == "--draft-steps")
+            request.draft_steps = number<int>(error, value, option);
         else if (option == "--kv-cache-mib")
             config.kv_cache_mib = number<int>(error, value, option);
         else if (option == "--seed" || option == "-r")
@@ -259,6 +268,8 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
         return fail("invalid frame count, step count, reference short edge or GPU index");
     if (config.rough_mode < 0 || config.rough_mode > 3 || config.kv_cache_mib <= 0)
         return fail("invalid rough mode or K/V cache ceiling");
+    if (request.draft_scale < 0.f || request.draft_scale >= 1.f || request.draft_steps < 0)
+        return fail("invalid --draft-scale (expected 0 or (0, 1)) or --draft-steps");
     if (config.bake_modulations >= 0 && (config.rough_mode || !images.empty()
             || !request.references.empty() || !request.last_image.empty()))
         return fail("modulation baking takes a workflow and condition type without media inputs");
