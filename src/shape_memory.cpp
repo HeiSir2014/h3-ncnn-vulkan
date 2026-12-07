@@ -2244,9 +2244,13 @@ void inspect_weight_storage(std::string& error, const std::string& path, MemoryG
             const uint64_t qtype = get(0), n = get(1), k = get(2), gs = get(3, 32);
             const uint64_t num_groups = gs ? (k / gs) : 0;
             const uint64_t qbytes = (qtype == 4) ? multiply(error, n, k / 4)
-                                  : (qtype == 3) ? multiply(error, n, k / 2)
-                                                 : multiply(error, n, k);
-            const uint64_t sbytes = multiply(error, multiply(error, n, num_groups), (qtype == 3 || qtype == 4) ? 4 : 2);
+                                  : (qtype == 3 || qtype == 5) ? multiply(error, n, k / 2)
+                                                               : multiply(error, n, k);
+            const uint64_t sbytes = (qtype == 5)
+                                  ? add(error, multiply(error, n, num_groups), multiply(error, add(error, n, k), 4))
+                                  : (qtype == 6)
+                                  ? multiply(error, add(error, n, k), 4)
+                                  : multiply(error, multiply(error, n, num_groups), (qtype == 3 || qtype == 4) ? 4 : 2);
             if (!error.empty())
                 return;
             const uint64_t total_q = add(error, qbytes, sbytes);
@@ -2530,9 +2534,13 @@ std::vector<WeightAllocation> model_weight_allocations(
                            k = static_cast<uint64_t>(get(2)), gs = static_cast<uint64_t>(get(3, 32));
             const uint64_t num_groups = gs ? (k / gs) : 0;
             const uint64_t qbytes = (qtype == 4) ? multiply(error, n, k / 4)
-                                  : (qtype == 3) ? multiply(error, n, k / 2)
-                                                 : multiply(error, n, k);
-            const uint64_t sbytes = multiply(error, multiply(error, n, num_groups), (qtype == 3 || qtype == 4) ? 4 : 2);
+                                  : (qtype == 3 || qtype == 5) ? multiply(error, n, k / 2)
+                                                               : multiply(error, n, k);
+            const uint64_t sbytes = (qtype == 5)
+                                  ? add(error, multiply(error, n, num_groups), multiply(error, add(error, n, k), 4))
+                                  : (qtype == 6)
+                                  ? multiply(error, add(error, n, k), 4)
+                                  : multiply(error, multiply(error, n, num_groups), (qtype == 3 || qtype == 4) ? 4 : 2);
             if (!error.empty())
                 return {};
             value.tensors.push_back(qbytes);
