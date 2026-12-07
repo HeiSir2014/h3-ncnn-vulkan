@@ -22,7 +22,9 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <list>
 #include <map>
+#include <unordered_map>
 
 namespace h3
 {
@@ -49,6 +51,84 @@ struct Bank
     int preset = -1;
     bool needs_build = false;
 };
+
+struct TextConditionCache
+{
+    static constexpr size_t kMaxEntries = 16;
+    std::list<std::pair<std::string, ncnn::Mat>> lru;
+    std::unordered_map<std::string, decltype(lru)::iterator> index;
+
+    bool get(const std::string& key, ncnn::Mat& out)
+    {
+        auto it = index.find(key);
+        if (it == index.end())
+            return false;
+        lru.splice(lru.begin(), lru, it->second);
+        out = it->second->second.clone();
+        return !out.empty();
+    }
+
+    void put(const std::string& key, const ncnn::Mat& val)
+    {
+        if (val.empty())
+            return;
+        auto it = index.find(key);
+        if (it != index.end())
+        {
+            it->second->second = val.clone();
+            lru.splice(lru.begin(), lru, it->second);
+            return;
+        }
+        if (lru.size() >= kMaxEntries)
+        {
+            index.erase(lru.back().first);
+            lru.pop_back();
+        }
+        lru.emplace_front(key, val.clone());
+        index[key] = lru.begin();
+    }
+};
+
+TextConditionCache& text_condition_cache()
+{
+    static TextConditionCache cache;
+    return cache;
+}
+
+std::string clip_text_cache_key(const std::string& model_dir, const PromptInput& prompt)
+{
+    std::string key = model_dir;
+    key.push_back('\x1f');
+    key.append(std::to_string(prompt.ids.size()));
+    key.push_back(':');
+    for (int id : prompt.ids)
+    {
+        key.append(std::to_string(id));
+        key.push_back(',');
+    }
+    key.push_back('\x1f');
+    key.append(std::to_string(prompt.blocks.size()));
+    for (const auto& block : prompt.blocks)
+    {
+        key.push_back('|');
+        key.append(std::to_string(block.width));
+        key.push_back('x');
+        key.append(std::to_string(block.height));
+        key.push_back('x');
+        key.append(std::to_string(block.frames.size()));
+        if (!block.frames.empty() && !block.frames[0].empty())
+        {
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(block.frames[0].data);
+            const size_t n = std::min<size_t>((size_t)block.frames[0].total() * block.frames[0].elemsize, 65536);
+            uint64_t h = 14695981039346656037ULL;
+            for (size_t i = 0; i < n; i += 17)
+                h = (h ^ p[i]) * 1099511628211ULL;
+            key.push_back('#');
+            key.append(std::to_string(h));
+        }
+    }
+    return key;
+}
 
 bool encode_vision(std::string& error, H3ModelSet& models, std::vector<Clip>& clips)
 {
@@ -728,9 +808,40 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
         return true;
     if (!bake_only)
     {
-        if (!encode_vision(error, models, clips) || !encode_text(error, models, clips)
-            || !encode_references(error, models, clips))
-            return false;
+        bool all_text_cached = request.persistent_cache && !clips.empty();
+        std::vector<std::string> cache_keys;
+        if (all_text_cached)
+        {
+            cache_keys.reserve(clips.size());
+            for (auto& clip : clips)
+            {
+                std::string k = clip_text_cache_key(config.model, clip.prompt);
+                cache_keys.push_back(k);
+                if (!text_condition_cache().get(k, clip.text))
+                    all_text_cached = false;
+            }
+        }
+        if (all_text_cached)
+        {
+            for (auto& clip : clips)
+                clip.prompt.blocks.clear();
+            std::fprintf(stderr, "text/vision conditioning cache hit\n");
+            if (!encode_references(error, models, clips))
+                return false;
+        }
+        else
+        {
+            for (auto& clip : clips)
+                clip.text.release();
+            if (!encode_vision(error, models, clips) || !encode_text(error, models, clips)
+                || !encode_references(error, models, clips))
+                return false;
+            if (request.persistent_cache)
+            {
+                for (size_t i = 0; i < clips.size(); i++)
+                    text_condition_cache().put(cache_keys[i], clips[i].text);
+            }
+        }
         models.release();
         std::fprintf(stderr, "conditioning %.2f s\n", elapsed_seconds(start));
     }

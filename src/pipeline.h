@@ -62,6 +62,7 @@ struct GenerateRequest
     int upscale_height = 0;
     float upscale_scale = 0.f;
     uint64_t seed = 42;
+    bool persistent_cache = false;
 };
 
 bool generate(std::string& error, const RuntimeConfig& config, const GenerateRequest& request);

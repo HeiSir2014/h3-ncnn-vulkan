@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
+#include <iostream>
 #include <limits>
 #include <string_view>
 #ifdef _WIN32
@@ -45,6 +47,7 @@ void print_usage()
         "  --latent-upscaler DIR             ncnn 3D latent upscaler directory (upscaler_in/upscaler_out)\n"
         "  --upscale-size W,H                target pixel dimensions after 3D latent upscaling (multiples of 32)\n"
         "  --upscale-scale VALUE             upscale multiplier for 3D latent upscaler (e.g. 1.5, 2.0)\n"
+        "  --serve                           persistent worker mode reading RUN <argc> jobs from stdin\n"
         "  --kv-cache-mib N                  Vulkan K/V cache ceiling (default: 6144)\n"
         "  --ram-budget MiB                  process RAM budget (0=auto, default)\n"
         "  --vram-budget MiB                 Vulkan memory budget (0=auto, default)\n"
@@ -330,6 +333,90 @@ int main(int argc, char** argv)
         print_usage();
         return argc == 1 ? 1 : 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--serve")
+    {
+        std::fprintf(stdout, "H3_SERVE_READY\n");
+        std::fflush(stdout);
+        std::string line;
+        while (std::getline(std::cin, line))
+        {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
+                line.pop_back();
+            if (line.empty())
+                continue;
+            if (line == "QUIT")
+                break;
+            if (line.rfind("RUN ", 0) == 0)
+            {
+                const int n = std::atoi(line.c_str() + 4);
+                if (n < 1 || n > 256)
+                {
+                    std::fprintf(stdout, "H3_SERVE_ERR invalid arg count\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                std::vector<std::string> args;
+                args.reserve((size_t)n + 1);
+                args.emplace_back(argv[0]);
+                bool eof = false;
+                for (int i = 0; i < n; i++)
+                {
+                    std::string tok;
+                    if (!std::getline(std::cin, tok))
+                    {
+                        eof = true;
+                        break;
+                    }
+                    while (!tok.empty() && (tok.back() == '\r' || tok.back() == '\n'))
+                        tok.pop_back();
+                    std::string unescaped;
+                    unescaped.reserve(tok.size());
+                    for (size_t j = 0; j < tok.size(); j++)
+                    {
+                        if (tok[j] == '\\' && j + 1 < tok.size())
+                        {
+                            const char next = tok[++j];
+                            if (next == 'n') unescaped.push_back('\n');
+                            else if (next == 'r') unescaped.push_back('\r');
+                            else unescaped.push_back(next);
+                        }
+                        else
+                            unescaped.push_back(tok[j]);
+                    }
+                    args.push_back(std::move(unescaped));
+                }
+                if (eof)
+                    break;
+                std::vector<char*> cargv;
+                cargv.reserve(args.size());
+                for (auto& s : args)
+                    cargv.push_back(s.data());
+
+                h3::RuntimeConfig config;
+                h3::GenerateRequest request;
+                std::string error;
+                bool ok = parse(error, (int)cargv.size(), cargv.data(), config, request);
+                if (ok)
+                {
+                    request.persistent_cache = true;
+                    ok = h3::generate(error, config, request);
+                }
+                if (ok)
+                {
+                    std::fprintf(stdout, "H3_SERVE_OK\n");
+                }
+                else
+                {
+                    for (char& ch : error)
+                        if (ch == '\r' || ch == '\n') ch = ' ';
+                    std::fprintf(stdout, "H3_SERVE_ERR %s\n", error.c_str());
+                }
+                std::fflush(stdout);
+            }
+        }
+        return 0;
+    }
+
     h3::RuntimeConfig config;
     h3::GenerateRequest request;
     std::string error;
