@@ -116,10 +116,12 @@ std::string clip_text_cache_key(const std::string& model_dir, const PromptInput&
         key.append(std::to_string(block.height));
         key.push_back('x');
         key.append(std::to_string(block.frames.size()));
-        if (!block.frames.empty() && !block.frames[0].empty())
+        for (const auto& frame : block.frames)
         {
-            const uint8_t* p = reinterpret_cast<const uint8_t*>(block.frames[0].data);
-            const size_t n = std::min<size_t>((size_t)block.frames[0].total() * block.frames[0].elemsize, 65536);
+            if (frame.empty())
+                continue;
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(frame.data);
+            const size_t n = std::min<size_t>((size_t)frame.total() * frame.elemsize, 65536);
             uint64_t h = 14695981039346656037ULL;
             for (size_t i = 0; i < n; i += 17)
                 h = (h ^ p[i]) * 1099511628211ULL;
