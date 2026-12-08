@@ -590,195 +590,289 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
 
 bool generate(std::string& error, const RuntimeConfig& config, const GenerateRequest& request)
 {
-    const auto start = Clock::now();
-    const bool bake_only = config.bake_modulations >= 0;
-    const auto output_format = video_output_format(request.output);
-    if (!bake_only && output_format == VideoFormat::Unknown)
-        return video_ok(VideoUnsupportedFormat, error);
+    return generate_batch(error, { BatchJob { config, request } });
+}
 
-    const bool joined = !request.segments.empty();
-    const size_t count = joined ? request.segments.size() : 1;
-    std::vector<Clip> clips(count);
-    int64_t total_frames = 1;
-    for (size_t i = 0; i < count; i++)
+bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
+{
+    if (jobs.empty())
     {
-        const int requested = joined ? request.segments[i].frames : request.frames;
-        const int frames = bake_only ? 0 : aligned_frames(error, requested);
-        if (!bake_only && !frames)
-            return false;
-        clips[i].workload.frames = frames;
-        total_frames += frames - 1;
-        if (total_frames > std::numeric_limits<int>::max())
+        error = "empty batch";
+        return false;
+    }
+
+    const auto start = Clock::now();
+    const RuntimeConfig& config = jobs.front().config;
+    const bool bake_only = config.bake_modulations >= 0;
+    const bool reference = jobs.front().request.workflow == Workflow::ReferenceToVideo;
+    const auto& first_loras = jobs.front().request.loras;
+
+    for (size_t j = 1; j < jobs.size(); j++)
+    {
+        const auto& c = jobs[j].config;
+        const auto& r = jobs[j].request;
+        if (c.model != config.model || c.gpu != config.gpu || c.rough_mode != config.rough_mode
+            || (r.workflow == Workflow::ReferenceToVideo) != reference)
         {
-            error = "the joined video has too many frames";
+            error = "batch jobs must share the same model, gpu, rough-mode, and transformer family (t2va/fl2va vs ref2va)";
             return false;
         }
+        if (r.loras.size() != first_loras.size())
+        {
+            error = "batch jobs must share the same LoRA configuration";
+            return false;
+        }
+        for (size_t k = 0; k < first_loras.size(); k++)
+        {
+            if (r.loras[k].path != first_loras[k].path || r.loras[k].strength != first_loras[k].strength)
+            {
+                error = "batch jobs must share the same LoRA configuration";
+                return false;
+            }
+        }
     }
+
+    struct BatchItem
+    {
+        const GenerateRequest* request = nullptr;
+        VideoFormat output_format = VideoFormat::Unknown;
+        bool joined = false;
+        size_t clip_offset = 0;
+        size_t clip_count = 0;
+        int64_t total_frames = 1;
+        int width = 0;
+        int height = 0;
+        int steps = 50;
+        int pi_steps = 0;
+        std::vector<float> video_sigmas;
+        std::vector<float> audio_sigmas;
+        std::array<Bank, 4> banks;
+    };
+
     constexpr float default_video_shift = 12.f;
     float video_shift = default_video_shift;
     constexpr float audio_shift = 3.f;
-    const bool reference = request.workflow == Workflow::ReferenceToVideo;
     std::unique_ptr<Lora> lora;
-    int steps = request.steps;
-    int pi_steps = 0;
-    if (!request.loras.empty())
+    if (!first_loras.empty())
     {
-        lora = std::make_unique<Lora>(error, request.loras);
+        lora = std::make_unique<Lora>(error, first_loras);
         if (!error.empty() || !lora->configure(error, config.model, reference))
             return false;
-        if (!request.steps_explicit && lora->default_steps())
-            steps = lora->default_steps();
         video_shift = lora->video_shift(video_shift, reference);
-        pi_steps = lora->pi_steps();
-        if (pi_steps < 0)
+    }
+
+    std::vector<BatchItem> items(jobs.size());
+    std::vector<Clip> clips;
+    int max_steps = 0;
+    for (size_t j = 0; j < jobs.size(); j++)
+    {
+        auto& item = items[j];
+        const auto& request = jobs[j].request;
+        item.request = &request;
+        item.output_format = video_output_format(request.output);
+        if (!bake_only && item.output_format == VideoFormat::Unknown)
+            return video_ok(VideoUnsupportedFormat, error);
+
+        item.joined = !request.segments.empty();
+        item.clip_count = item.joined ? request.segments.size() : 1;
+        item.clip_offset = clips.size();
+        item.total_frames = 1;
+        item.width = request.width;
+        item.height = request.height;
+        item.steps = request.steps;
+        if (lora)
         {
-            if (!request.steps_explicit || (steps != 3 && steps != 5))
+            if (!request.steps_explicit && lora->default_steps())
+                item.steps = lora->default_steps();
+            item.pi_steps = lora->pi_steps();
+            if (item.pi_steps < 0)
             {
-                error = "use the original pi-H3 adapter name or specify -l 3 or -l 5";
+                if (!request.steps_explicit || (item.steps != 3 && item.steps != 5))
+                {
+                    error = "use the original pi-H3 adapter name or specify -l 3 or -l 5";
+                    return false;
+                }
+                item.pi_steps = item.steps - 1;
+            }
+        }
+        max_steps = std::max(max_steps, item.steps);
+
+        const auto schedule_for = [&](float shift)
+        {
+            if (item.pi_steps)
+                return pi_sigma_schedule(item.steps, shift, item.pi_steps);
+            if (lora && lora->simple_schedule())
+                return simple_sigma_schedule(item.steps, shift);
+            return sigma_schedule(item.steps, shift);
+        };
+        item.video_sigmas = schedule_for(video_shift);
+        item.audio_sigmas = schedule_for(audio_shift);
+
+        clips.resize(item.clip_offset + item.clip_count);
+        for (size_t i = 0; i < item.clip_count; i++)
+        {
+            const int requested = item.joined ? request.segments[i].frames : request.frames;
+            const int frames = bake_only ? 0 : aligned_frames(error, requested);
+            if (!bake_only && !frames)
+                return false;
+            clips[item.clip_offset + i].workload.frames = frames;
+            item.total_frames += frames - 1;
+            if (item.total_frames > std::numeric_limits<int>::max())
+            {
+                error = "the joined video has too many frames";
                 return false;
             }
-            pi_steps = steps - 1;
         }
     }
-    const auto schedule_for = [&](float shift)
-    {
-        if (pi_steps)
-            return pi_sigma_schedule(steps, shift, pi_steps);
-        if (lora && lora->simple_schedule())
-            return simple_sigma_schedule(steps, shift);
-        return sigma_schedule(steps, shift);
-    };
-    const auto video_sigmas = schedule_for(video_shift);
-    const auto audio_sigmas = schedule_for(audio_shift);
-    const uint64_t kv_limit = config.rough_mode && steps > 2 ? uint64_t(config.kv_cache_mib) * kMiB : 0;
+
+    const uint64_t kv_limit = config.rough_mode && max_steps > 2 ? uint64_t(config.kv_cache_mib) * kMiB : 0;
     H3ModelSet models(error, config.model, config.gpu, config.rough_mode, kv_limit);
     if (!error.empty())
         return false;
     models.set_lora(lora.get());
     const auto* device = models.device();
 
-    const char* workflow = "t2va";
-    if (request.workflow == Workflow::KeyframesToVideo)
-        workflow = "fl2va";
-    else if (reference)
-        workflow = "ref2va";
-
-    if (!bake_only)
+    if (items.size() > 1)
     {
-        const auto& prompt = joined ? request.segments.front().prompt : request.prompt;
-        if (std::any_of(request.segments.begin(), request.segments.end(),
-                [&](const KeyframeSegment& segment) { return segment.prompt != prompt; }))
-        {
-            for (size_t i = 0; i < count; i++)
-                std::fprintf(stderr, "prompt[%zu] = %s\n", i + 1, request.segments[i].prompt.c_str());
-        }
-        else
-            std::fprintf(stderr, "prompt = %s\n", prompt.c_str());
-        std::fprintf(stderr, "output-path = %s\n", request.output.c_str());
+        std::fprintf(stderr, "=== H3 Two-Phase Batch: %zu jobs (%zu clips), model=%s, gpu=%d ===\n",
+            items.size(), clips.size(), config.model.c_str(), device->info.device_index());
     }
-    std::fprintf(stderr, "model = %s\ngpu-id = %d\nworkflow = %s\nsteps = %d\n",
-        config.model.c_str(), device->info.device_index(), workflow, steps);
-    if (!bake_only)
-        std::fprintf(stderr, "seed = %llu\nrough-mode = %d\n", (unsigned long long)request.seed, config.rough_mode);
-    if (joined)
-        std::fprintf(stderr, "FL2VA %zu segments, %lld output frames at %d fps\n", count, (long long)total_frames, kVideoFps);
-    if (lora)
-        std::fprintf(stderr, "LoRA sampling %s, %d DiT forwards, video shift %.4g, audio shift %.4g\n",
-            pi_steps                      ? "pi-H3"
-                : lora->simple_schedule() ? "simple Euler"
-                                          : "H3 Euler",
-            steps - 1, video_shift, audio_shift);
+    else
+    {
+        const auto& request = *items[0].request;
+        const char* workflow = "t2va";
+        if (request.workflow == Workflow::KeyframesToVideo)
+            workflow = "fl2va";
+        else if (reference)
+            workflow = "ref2va";
+        if (!bake_only)
+        {
+            const auto& prompt = items[0].joined ? request.segments.front().prompt : request.prompt;
+            if (std::any_of(request.segments.begin(), request.segments.end(),
+                    [&](const KeyframeSegment& segment) { return segment.prompt != prompt; }))
+            {
+                for (size_t i = 0; i < items[0].clip_count; i++)
+                    std::fprintf(stderr, "prompt[%zu] = %s\n", i + 1, request.segments[i].prompt.c_str());
+            }
+            else
+                std::fprintf(stderr, "prompt = %s\n", prompt.c_str());
+            std::fprintf(stderr, "output-path = %s\n", request.output.c_str());
+        }
+        std::fprintf(stderr, "model = %s\ngpu-id = %d\nworkflow = %s\nsteps = %d\n",
+            config.model.c_str(), device->info.device_index(), workflow, items[0].steps);
+        if (!bake_only)
+            std::fprintf(stderr, "seed = %llu\nrough-mode = %d\n", (unsigned long long)request.seed, config.rough_mode);
+        if (items[0].joined)
+            std::fprintf(stderr, "FL2VA %zu segments, %lld output frames at %d fps\n",
+                items[0].clip_count, (long long)items[0].total_frames, kVideoFps);
+        if (lora)
+            std::fprintf(stderr, "LoRA sampling %s, %d DiT forwards, video shift %.4g, audio shift %.4g\n",
+                items[0].pi_steps             ? "pi-H3"
+                    : lora->simple_schedule() ? "simple Euler"
+                                              : "H3 Euler",
+                items[0].steps - 1, video_shift, audio_shift);
+    }
+
     const auto memory = query_memory(error, device);
     if (!error.empty())
         return false;
 
-    std::array<Bank, 4> banks;
-    int width = request.width, height = request.height;
     std::map<std::string, ncnn::Mat> keyframes;
-    GenerateRequest clip_request = request;
-    clip_request.segments.clear();
-    for (size_t i = 0; i < count; i++)
+    for (size_t j = 0; j < items.size(); j++)
     {
-        auto& clip = clips[i];
-        auto& workload = clip.workload;
-        auto& conditions = clip.conditions;
-        auto& prompt = clip.prompt;
-        const int frames = workload.frames;
-        workload.lora = lora.get();
-        workload.base_ram = memory.process_anonymous;
-        workload.ref2va = reference;
-        workload.steps = steps;
-        workload.rough_mode = config.rough_mode;
-        workload.kv_cache_mib = config.kv_cache_mib;
-        workload.lossless = output_format == VideoFormat::Matroska;
-        workload.pi_modulations = pi_steps != 0;
-        bool has_video = bake_only && (config.bake_modulations & 1);
-        bool has_audio = bake_only && (config.bake_modulations & 2);
-        if (!bake_only)
+        auto& item = items[j];
+        const auto& request = *item.request;
+        GenerateRequest clip_request = request;
+        clip_request.segments.clear();
+        for (size_t i = 0; i < item.clip_count; i++)
         {
-            if (joined)
+            auto& clip = clips[item.clip_offset + i];
+            auto& workload = clip.workload;
+            auto& conditions = clip.conditions;
+            auto& prompt = clip.prompt;
+            const int frames = workload.frames;
+            workload.lora = lora.get();
+            workload.base_ram = memory.process_anonymous;
+            workload.ref2va = reference;
+            workload.steps = item.steps;
+            workload.rough_mode = config.rough_mode;
+            workload.kv_cache_mib = config.kv_cache_mib;
+            workload.lossless = item.output_format == VideoFormat::Matroska;
+            workload.pi_modulations = item.pi_steps != 0;
+            bool has_video = bake_only && (config.bake_modulations & 1);
+            bool has_audio = bake_only && (config.bake_modulations & 2);
+            if (!bake_only)
             {
-                const auto& segment = request.segments[i];
-                clip_request.first_image = segment.first_image;
-                clip_request.last_image = segment.last_image;
-                clip_request.prompt = segment.prompt;
-            }
-            const uint64_t available = memory.ram_available + memory.process_resident;
-            const uint64_t preprocess_limit = config.ram_budget && !config.estimate_memory
-                ? std::min(config.ram_budget, available)
-                : available;
-            if (!prepare_conditions(error, clip_request, width, height, frames, preprocess_limit,
-                    conditions, joined ? &keyframes : nullptr))
-                return false;
-            std::fprintf(stderr, "canvas %dx%d, %d frames at %d fps\n", width, height, frames, kVideoFps);
+                if (item.joined)
+                {
+                    const auto& segment = request.segments[i];
+                    clip_request.first_image = segment.first_image;
+                    clip_request.last_image = segment.last_image;
+                    clip_request.prompt = segment.prompt;
+                }
+                const uint64_t available = memory.ram_available + memory.process_resident;
+                const uint64_t preprocess_limit = config.ram_budget && !config.estimate_memory
+                    ? std::min(config.ram_budget, available)
+                    : available;
+                if (!prepare_conditions(error, clip_request, item.width, item.height, frames, preprocess_limit,
+                        conditions, (item.joined || items.size() > 1) ? &keyframes : nullptr))
+                    return false;
+                if (items.size() > 1)
+                    std::fprintf(stderr, "[Batch %zu/%zu] canvas %dx%d, %d frames, seed=%llu -> %s\n",
+                        j + 1, items.size(), item.width, item.height, frames,
+                        (unsigned long long)request.seed, request.output.c_str());
+                else
+                    std::fprintf(stderr, "canvas %dx%d, %d frames at %d fps\n", item.width, item.height, frames, kVideoFps);
 
-            workload.width = width;
-            workload.height = height;
-            workload.frames = frames;
-            workload.audio_frames = audio_latent_frames(frames);
-            for (const auto& condition : conditions)
+                workload.width = item.width;
+                workload.height = item.height;
+                workload.frames = frames;
+                workload.audio_frames = audio_latent_frames(frames);
+                for (const auto& condition : conditions)
+                {
+                    const auto& media = condition.frames;
+                    workload.references.push_back({ media.empty() ? 0 : media[0].w, media.empty() ? 0 : media[0].h,
+                        (int)media.size(), (int)condition.samples[0].size() });
+                    has_video |= !media.empty();
+                    has_audio |= !condition.samples[0].empty();
+                }
+
+                prompt = prepare_prompt(error, config.model, clip_request.prompt, conditions);
+                if (!error.empty())
+                    return false;
+                workload.text_rows = (int)prompt.ids.size();
+                for (const auto& block : prompt.blocks)
+                {
+                    const int patches = block.width / 16 * (block.height / 16);
+                    workload.vision_patches += patches;
+                    workload.max_vision_patches = std::max(workload.max_vision_patches, patches);
+                    workload.resized_vision_bytes = std::max(workload.resized_vision_bytes,
+                        uint64_t(block.width) * block.height * 3 * (block.frames[0].data == block.frames[1].data ? 1 : 2));
+                }
+            }
+            clip.bank = int(has_video) + 2 * int(has_audio);
+            auto& bank = item.banks[clip.bank];
+            if (bank.schedule.empty())
             {
-                const auto& media = condition.frames;
-                workload.references.push_back({ media.empty() ? 0 : media[0].w, media.empty() ? 0 : media[0].h,
-                    (int)media.size(), (int)condition.samples[0].size() });
-                has_video |= !media.empty();
-                has_audio |= !condition.samples[0].empty();
-            }
+                for (int step = 0; step + 1 < item.steps; step++)
+                    bank.schedule.push_back(
+                        modulation_times(1.f - item.video_sigmas[step], 1.f - item.audio_sigmas[step], has_video, has_audio));
 
-            prompt = prepare_prompt(error, config.model, clip_request.prompt, conditions);
-            if (!error.empty())
-                return false;
-            workload.text_rows = (int)prompt.ids.size();
-            for (const auto& block : prompt.blocks)
+                const bool base_schedule = !item.pi_steps && video_shift == default_video_shift
+                    && (!lora || (!lora->simple_schedule() && lora->modulation_key().empty()));
+                const bool pi_schedule = (item.pi_steps == 2 || item.pi_steps == 4) && item.steps == item.pi_steps + 1
+                    && video_shift == default_video_shift && !has_audio;
+                bank.preset = base_schedule || pi_schedule ? clip.bank : -1;
+                if (!bank.data.prepare(error, models, reference, bank.schedule, bank.preset,
+                        bake_only && bank.preset >= 0, &bank.needs_build))
+                    return false;
+                workload.prepare_modulations = bank.needs_build;
+            }
+            for (const auto& times : bank.schedule)
             {
-                const int patches = block.width / 16 * (block.height / 16);
-                workload.vision_patches += patches;
-                workload.max_vision_patches = std::max(workload.max_vision_patches, patches);
-                workload.resized_vision_bytes = std::max(workload.resized_vision_bytes,
-                    uint64_t(block.width) * block.height * 3 * (block.frames[0].data == block.frames[1].data ? 1 : 2));
+                workload.modulation_step_rows.push_back((int)times.size());
+                workload.modulation_rows = std::max(workload.modulation_rows, (int)times.size());
             }
-        }
-        clip.bank = int(has_video) + 2 * int(has_audio);
-        auto& bank = banks[clip.bank];
-        if (bank.schedule.empty())
-        {
-            for (int step = 0; step + 1 < steps; step++)
-                bank.schedule.push_back(modulation_times(1.f - video_sigmas[step], 1.f - audio_sigmas[step], has_video, has_audio));
-
-            const bool base_schedule = !pi_steps && video_shift == default_video_shift
-                && (!lora || (!lora->simple_schedule() && lora->modulation_key().empty()));
-            const bool pi_schedule = (pi_steps == 2 || pi_steps == 4) && steps == pi_steps + 1
-                && video_shift == default_video_shift && !has_audio;
-            bank.preset = base_schedule || pi_schedule ? clip.bank : -1;
-            if (!bank.data.prepare(error, models, reference, bank.schedule, bank.preset,
-                    bake_only && bank.preset >= 0, &bank.needs_build))
-                return false;
-            workload.prepare_modulations = bank.needs_build;
-        }
-        for (const auto& times : bank.schedule)
-        {
-            workload.modulation_step_rows.push_back((int)times.size());
-            workload.modulation_rows = std::max(workload.modulation_rows, (int)times.size());
         }
     }
     keyframes.clear();
@@ -808,18 +902,20 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
     models.set_memory_plan(std::move(plan));
     if (config.estimate_memory)
         return true;
+
+    // Phase 1 (Encode-All): Vision + Text Encoder + Image/Audio VAE Encode loaded ONCE across all batch clips
     if (!bake_only)
     {
-        bool all_text_cached = request.persistent_cache && !clips.empty();
-        std::vector<std::string> cache_keys;
-        if (all_text_cached)
+        const bool use_cache = std::any_of(items.begin(), items.end(),
+            [](const BatchItem& it) { return it.request->persistent_cache; });
+        std::vector<std::string> cache_keys(clips.size());
+        bool all_text_cached = use_cache && !clips.empty();
+        if (use_cache)
         {
-            cache_keys.reserve(clips.size());
-            for (auto& clip : clips)
+            for (size_t i = 0; i < clips.size(); i++)
             {
-                std::string k = clip_text_cache_key(config.model, clip.prompt);
-                cache_keys.push_back(k);
-                if (!text_condition_cache().get(k, clip.text))
+                cache_keys[i] = clip_text_cache_key(config.model, clips[i].prompt);
+                if (!text_condition_cache().get(cache_keys[i], clips[i].text))
                     all_text_cached = false;
             }
         }
@@ -838,7 +934,7 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
             if (!encode_vision(error, models, clips) || !encode_text(error, models, clips)
                 || !encode_references(error, models, clips))
                 return false;
-            if (request.persistent_cache)
+            if (use_cache)
             {
                 for (size_t i = 0; i < clips.size(); i++)
                     text_condition_cache().put(cache_keys[i], clips[i].text);
@@ -848,59 +944,80 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
         std::fprintf(stderr, "conditioning %.2f s\n", elapsed_seconds(start));
     }
 
-    for (auto& bank : banks)
+    for (auto& item : items)
     {
-        if (!bank.needs_build)
-            continue;
-        const auto bank_start = Clock::now();
-        if (!bank.data.prepare(error, models, reference, bank.schedule, bank.preset, bake_only && bank.preset >= 0))
-            return false;
-        std::fprintf(stderr, "modulation bank %.2f s\n", elapsed_seconds(bank_start));
+        for (auto& bank : item.banks)
+        {
+            if (!bank.needs_build)
+                continue;
+            const auto bank_start = Clock::now();
+            if (!bank.data.prepare(error, models, reference, bank.schedule, bank.preset, bake_only && bank.preset >= 0))
+                return false;
+            std::fprintf(stderr, "modulation bank %.2f s\n", elapsed_seconds(bank_start));
+        }
     }
     if (bake_only)
         return true;
 
+    // Phase 2 (Denoise-All): Load DiT Core ONCE and denoise every shot in the batch back-to-back
     const auto component = reference ? Component::ReferenceTransformerCore : Component::TransformerCore;
     const auto load_start = Clock::now();
     if (!models.prepare(error, component))
         return false;
     std::fprintf(stderr, "DiT load %.2f s\n", elapsed_seconds(load_start));
-    for (size_t i = 0; i < count; i++)
+    for (size_t j = 0; j < items.size(); j++)
     {
-        auto& clip = clips[i];
-        if (joined)
-            std::fprintf(stderr, "FL2VA segment %zu/%zu\n", i + 1, count);
-        if (!sample_clip(error, models, component, banks[clip.bank].data, video_sigmas, audio_sigmas,
-                request.seed, joined, request.draft_scale, request.draft_steps, request.latent_upscaler, clip))
-            return false;
+        auto& item = items[j];
+        const auto& request = *item.request;
+        for (size_t i = 0; i < item.clip_count; i++)
+        {
+            auto& clip = clips[item.clip_offset + i];
+            if (items.size() > 1)
+                std::fprintf(stderr, ">>> [Batch DiT %zu/%zu] %s\n", j + 1, items.size(), request.output.c_str());
+            else if (item.joined)
+                std::fprintf(stderr, "FL2VA segment %zu/%zu\n", i + 1, item.clip_count);
+            if (!sample_clip(error, models, component, item.banks[clip.bank].data, item.video_sigmas, item.audio_sigmas,
+                    request.seed, item.joined, request.draft_scale, request.draft_steps, request.latent_upscaler, clip))
+                return false;
+        }
     }
     models.release();
 
-    int out_width = width, out_height = height;
-    if (!request.latent_upscaler.empty())
+    // Phase 3 (Upscale-All & Decode-All): Optional 3D Latent Upscaler + Audio VAE Decode + Video VAE Decode loaded ONCE
+    std::vector<int> out_widths(items.size()), out_heights(items.size());
+    for (size_t j = 0; j < items.size(); j++)
     {
-        if (request.upscale_width > 0 && request.upscale_height > 0)
+        auto& item = items[j];
+        const auto& request = *item.request;
+        int out_w = item.width, out_h = item.height;
+        if (!request.latent_upscaler.empty())
         {
-            out_width = request.upscale_width;
-            out_height = request.upscale_height;
-        }
-        else if (request.upscale_scale > 1.f)
-        {
-            out_width = std::max(32, (int)std::lround(width * request.upscale_scale / 32.f) * 32);
-            out_height = std::max(32, (int)std::lround(height * request.upscale_scale / 32.f) * 32);
-        }
-        if (out_width > width || out_height > height)
-        {
-            const int target_lw = out_width / kSpatialScale;
-            const int target_lh = out_height / kSpatialScale;
-            for (auto& clip : clips)
+            if (request.upscale_width > 0 && request.upscale_height > 0)
             {
-                clip.video = upscale_video_latent_3d(
-                    error, device, request.latent_upscaler, clip.video, target_lw, target_lh);
-                if (clip.video.empty())
-                    return false;
+                out_w = request.upscale_width;
+                out_h = request.upscale_height;
+            }
+            else if (request.upscale_scale > 1.f)
+            {
+                out_w = std::max(32, (int)std::lround(item.width * request.upscale_scale / 32.f) * 32);
+                out_h = std::max(32, (int)std::lround(item.height * request.upscale_scale / 32.f) * 32);
+            }
+            if (out_w > item.width || out_h > item.height)
+            {
+                const int target_lw = out_w / kSpatialScale;
+                const int target_lh = out_h / kSpatialScale;
+                for (size_t i = 0; i < item.clip_count; i++)
+                {
+                    auto& clip = clips[item.clip_offset + i];
+                    clip.video = upscale_video_latent_3d(
+                        error, device, request.latent_upscaler, clip.video, target_lw, target_lh);
+                    if (clip.video.empty())
+                        return false;
+                }
             }
         }
+        out_widths[j] = out_w;
+        out_heights[j] = out_h;
     }
 
     const auto decode_start = Clock::now();
@@ -912,30 +1029,37 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
             return false;
     }
 
-    MediaWriter muxer;
-    if (!video_ok(muxer.open(request.output, out_width, out_height, (int)total_frames), error))
-        return false;
-    for (size_t i = 0; i < count; i++)
+    for (size_t j = 0; j < items.size(); j++)
     {
-        auto& clip = clips[i];
-        if (!video_ok(muxer.append_audio(clip.waveform, clip.workload.frames), error))
+        auto& item = items[j];
+        const auto& request = *item.request;
+        if (items.size() > 1)
+            std::fprintf(stderr, ">>> [Batch Decode %zu/%zu] -> %s\n", j + 1, items.size(), request.output.c_str());
+        MediaWriter muxer;
+        if (!video_ok(muxer.open(request.output, out_widths[j], out_heights[j], (int)item.total_frames), error))
             return false;
-        clip.waveform = {};
-        bool skip_first = i != 0;
-        if (!decode_video(error, models, clip.video, [&](std::string& frame_error, const ncnn::Mat& frame)
-                {
-                    if (skip_first)
+        for (size_t i = 0; i < item.clip_count; i++)
+        {
+            auto& clip = clips[item.clip_offset + i];
+            if (!video_ok(muxer.append_audio(clip.waveform, clip.workload.frames), error))
+                return false;
+            clip.waveform = {};
+            bool skip_first = i != 0;
+            if (!decode_video(error, models, clip.video, [&](std::string& frame_error, const ncnn::Mat& frame)
                     {
-                        skip_first = false;
-                        return true;
-                    }
-                    return video_ok(muxer.write_video(frame), frame_error);
-                }))
+                        if (skip_first)
+                        {
+                            skip_first = false;
+                            return true;
+                        }
+                        return video_ok(muxer.write_video(frame), frame_error);
+                    }))
+                return false;
+            clip.video.release();
+        }
+        if (!video_ok(muxer.finish(), error))
             return false;
-        clip.video.release();
     }
-    if (!video_ok(muxer.finish(), error))
-        return false;
     std::fprintf(stderr, "VAE and media output %.2f s, total %.2f s\n", elapsed_seconds(decode_start), elapsed_seconds(start));
     return true;
 }

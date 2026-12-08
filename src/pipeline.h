@@ -65,5 +65,12 @@ struct GenerateRequest
     bool persistent_cache = false;
 };
 
+struct BatchJob
+{
+    RuntimeConfig config;
+    GenerateRequest request;
+};
+
 bool generate(std::string& error, const RuntimeConfig& config, const GenerateRequest& request);
+bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs);
 }

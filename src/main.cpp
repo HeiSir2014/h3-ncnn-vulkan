@@ -337,6 +337,66 @@ int main(int argc, char** argv)
     {
         std::fprintf(stdout, "H3_SERVE_READY\n");
         std::fflush(stdout);
+        std::vector<h3::BatchJob> batch_jobs;
+        const auto read_serve_job = [&](int n, h3::BatchJob& out, std::string& error, bool& eof) -> bool
+        {
+            if (n < 1 || n > 256)
+            {
+                error = "invalid arg count";
+                return false;
+            }
+            std::vector<std::string> args;
+            args.reserve((size_t)n + 1);
+            args.emplace_back(argv[0]);
+            for (int i = 0; i < n; i++)
+            {
+                std::string tok;
+                if (!std::getline(std::cin, tok))
+                {
+                    eof = true;
+                    return false;
+                }
+                while (!tok.empty() && (tok.back() == '\r' || tok.back() == '\n'))
+                    tok.pop_back();
+                std::string unescaped;
+                unescaped.reserve(tok.size());
+                for (size_t j = 0; j < tok.size(); j++)
+                {
+                    if (tok[j] == '\\' && j + 1 < tok.size())
+                    {
+                        const char next = tok[++j];
+                        if (next == 'n') unescaped.push_back('\n');
+                        else if (next == 'r') unescaped.push_back('\r');
+                        else unescaped.push_back(next);
+                    }
+                    else
+                        unescaped.push_back(tok[j]);
+                }
+                args.push_back(std::move(unescaped));
+            }
+            std::vector<char*> cargv;
+            cargv.reserve(args.size() + 1);
+            for (auto& s : args)
+                cargv.push_back(s.data());
+            cargv.push_back(nullptr);
+            if (!parse(error, (int)args.size(), cargv.data(), out.config, out.request))
+                return false;
+            out.request.persistent_cache = true;
+            return true;
+        };
+        const auto reply_serve = [](bool ok, std::string error)
+        {
+            if (ok)
+                std::fprintf(stdout, "H3_SERVE_OK\n");
+            else
+            {
+                for (char& ch : error)
+                    if (ch == '\r' || ch == '\n') ch = ' ';
+                std::fprintf(stdout, "H3_SERVE_ERR %s\n", error.c_str());
+            }
+            std::fflush(stdout);
+        };
+
         std::string line;
         while (std::getline(std::cin, line))
         {
@@ -346,72 +406,43 @@ int main(int argc, char** argv)
                 continue;
             if (line == "QUIT")
                 break;
-            if (line.rfind("RUN ", 0) == 0)
+            if (line == "BATCH_BEGIN")
             {
-                const int n = std::atoi(line.c_str() + 4);
-                if (n < 1 || n > 256)
-                {
-                    std::fprintf(stdout, "H3_SERVE_ERR invalid arg count\n");
-                    std::fflush(stdout);
-                    continue;
-                }
-                std::vector<std::string> args;
-                args.reserve((size_t)n + 1);
-                args.emplace_back(argv[0]);
+                batch_jobs.clear();
+                reply_serve(true, {});
+            }
+            else if (line.rfind("BATCH_ADD ", 0) == 0)
+            {
+                const int n = std::atoi(line.c_str() + 10);
+                h3::BatchJob job;
+                std::string error;
                 bool eof = false;
-                for (int i = 0; i < n; i++)
-                {
-                    std::string tok;
-                    if (!std::getline(std::cin, tok))
-                    {
-                        eof = true;
-                        break;
-                    }
-                    while (!tok.empty() && (tok.back() == '\r' || tok.back() == '\n'))
-                        tok.pop_back();
-                    std::string unescaped;
-                    unescaped.reserve(tok.size());
-                    for (size_t j = 0; j < tok.size(); j++)
-                    {
-                        if (tok[j] == '\\' && j + 1 < tok.size())
-                        {
-                            const char next = tok[++j];
-                            if (next == 'n') unescaped.push_back('\n');
-                            else if (next == 'r') unescaped.push_back('\r');
-                            else unescaped.push_back(next);
-                        }
-                        else
-                            unescaped.push_back(tok[j]);
-                    }
-                    args.push_back(std::move(unescaped));
-                }
+                const bool ok = read_serve_job(n, job, error, eof);
                 if (eof)
                     break;
-                std::vector<char*> cargv;
-                cargv.reserve(args.size());
-                for (auto& s : args)
-                    cargv.push_back(s.data());
-
-                h3::RuntimeConfig config;
-                h3::GenerateRequest request;
+                if (ok)
+                    batch_jobs.push_back(std::move(job));
+                reply_serve(ok, std::move(error));
+            }
+            else if (line == "BATCH_RUN")
+            {
                 std::string error;
-                bool ok = parse(error, (int)cargv.size(), cargv.data(), config, request);
+                const bool ok = h3::generate_batch(error, batch_jobs);
+                batch_jobs.clear();
+                reply_serve(ok, std::move(error));
+            }
+            else if (line.rfind("RUN ", 0) == 0)
+            {
+                const int n = std::atoi(line.c_str() + 4);
+                h3::BatchJob job;
+                std::string error;
+                bool eof = false;
+                bool ok = read_serve_job(n, job, error, eof);
+                if (eof)
+                    break;
                 if (ok)
-                {
-                    request.persistent_cache = true;
-                    ok = h3::generate(error, config, request);
-                }
-                if (ok)
-                {
-                    std::fprintf(stdout, "H3_SERVE_OK\n");
-                }
-                else
-                {
-                    for (char& ch : error)
-                        if (ch == '\r' || ch == '\n') ch = ' ';
-                    std::fprintf(stdout, "H3_SERVE_ERR %s\n", error.c_str());
-                }
-                std::fflush(stdout);
+                    ok = h3::generate(error, job.config, job.request);
+                reply_serve(ok, std::move(error));
             }
         }
         return 0;
