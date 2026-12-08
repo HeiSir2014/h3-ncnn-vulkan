@@ -170,7 +170,9 @@ bool Transformer::predict(std::string& error, const ncnn::Mat& video, const ncnn
         attn->sparse_text_rows = layout_.text_rows + layout_.condition_video_rows;
         attn->sparse_video_rows = std::max(0, layout_.video_rows - layout_.condition_video_rows);
         attn->sparse_frame_tokens = layout_.frame_tokens;
-        attn->sparse_window = sparse_window_;
+        // Keep step 0 100% dense to lock global temporal coherence across all beats,
+        // then activate Radial block-sparse attention on refinement steps >= 1.
+        attn->sparse_window = (step == 0) ? 0 : sparse_window_;
     }
     std::vector<ncnn::Mat> outputs;
     if (!net || !run_model(error, *net, inputs, { "video_velocity", "audio_velocity" }, outputs, reuse)
