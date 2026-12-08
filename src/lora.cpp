@@ -12,6 +12,7 @@
 #include <paramdict.h>
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -23,6 +24,7 @@
 #include <set>
 #include <sstream>
 #include <string_view>
+#include <thread>
 
 namespace h3
 {
@@ -180,6 +182,31 @@ public:
         // layer's weights. Position tracks the original model stream.
         if (next_live_ != live_.end() && position_ == next_live_->first)
             return read_live(data, bytes);
+        if (!q4_tail_.empty() && position_ == q4_tail_pos_)
+        {
+            if (bytes != q4_tail_.size())
+                return 0;
+            std::memcpy(data, q4_tail_.data(), bytes);
+            q4_tail_.clear();
+            position_ += bytes;
+            return bytes;
+        }
+        if (patch_ != patches_.end() && patch_->first == position_ && patch_->second.front().span.tag == 3
+            && bytes < patch_->second.front().span.bytes)
+        {
+            const uint64_t total_q = patch_->second.front().span.bytes;
+            const uint64_t sbytes = total_q - bytes;
+            std::vector<uint8_t> combined(total_q);
+            if (!base_.read(reinterpret_cast<char*>(combined.data()), total_q)
+                || !merge(patch_->second, combined.data()))
+                return 0;
+            std::memcpy(data, combined.data(), bytes);
+            q4_tail_.assign(combined.begin() + bytes, combined.end());
+            q4_tail_pos_ = position_ + bytes;
+            ++patch_;
+            position_ += bytes;
+            return bytes;
+        }
         if (!base_.read(static_cast<char*>(data), bytes))
             return 0;
         if (patch_ != patches_.end() && patch_->first < position_ + bytes)
@@ -289,9 +316,99 @@ private:
 
         const bool bf16 = shape.span.tag == kBf16Tag;
         const bool half = shape.span.tag == kF16Tag;
+        const bool q4_1 = shape.span.tag == 3 && (shape.cols % 32) == 0
+            && shape.span.bytes
+                == uint64_t(shape.rows) * (shape.cols / 2) + uint64_t(shape.rows) * (shape.cols / 32) * 4;
         const float scale = updates.size() == 1 ? updates.front()->scale : 1.f;
         const auto update = [&](size_t offset, size_t count, const float* delta)
         {
+            if (q4_1)
+            {
+                auto* qbytes = static_cast<uint8_t*>(data);
+                auto* s_u16 = reinterpret_cast<uint16_t*>(qbytes + size_t(shape.rows) * (shape.cols / 2));
+                const int r0 = int(offset / shape.cols);
+                const int nr = int(count / shape.cols);
+                const int groups = shape.cols / 32;
+                const int nthreads = std::min(8, std::max(1, nr / 16));
+                std::atomic<bool> ok(true);
+                auto worker = [&](int t_begin, int t_end)
+                {
+                    float vals[32];
+                    for (int r = t_begin; r < t_end && ok.load(std::memory_order_relaxed); r++)
+                    {
+                        uint8_t* row_q = qbytes + size_t(r0 + r) * (shape.cols / 2);
+                        uint16_t* row_s = s_u16 + size_t(r0 + r) * groups * 2;
+                        for (int g = 0; g < groups; g++)
+                        {
+                            if (replacement)
+                            {
+                                const float* src = base_values.data() + size_t(r0 + r) * shape.cols + g * 32;
+                                std::memcpy(vals, src, sizeof(vals));
+                            }
+                            else
+                            {
+                                const float sc = ncnn::float16_to_float32(row_s[g * 2]);
+                                const float mn = ncnn::float16_to_float32(row_s[g * 2 + 1]);
+                                const uint8_t* gq = row_q + g * 16;
+                                for (int p = 0; p < 16; p++)
+                                {
+                                    vals[p * 2] = float(gq[p] & 0x0Fu) * sc + mn;
+                                    vals[p * 2 + 1] = float((gq[p] >> 4) & 0x0Fu) * sc + mn;
+                                }
+                            }
+                            if (delta)
+                            {
+                                const float* dp = delta + size_t(r) * shape.cols + g * 32;
+                                for (int i = 0; i < 32; i++)
+                                    vals[i] = scale == 1.f ? vals[i] + dp[i] : std::fma(scale, dp[i], vals[i]);
+                            }
+                            float mn = vals[0], mx = vals[0];
+                            for (int i = 0; i < 32; i++)
+                            {
+                                if (!std::isfinite(vals[i]))
+                                {
+                                    ok.store(false, std::memory_order_relaxed);
+                                    return;
+                                }
+                                mn = std::min(mn, vals[i]);
+                                mx = std::max(mx, vals[i]);
+                            }
+                            const float sc = (mx > mn) ? (mx - mn) / 15.f : 0.f;
+                            const float inv_sc = (sc > 0.f) ? 1.f / sc : 0.f;
+                            row_s[g * 2] = ncnn::float32_to_float16(sc);
+                            row_s[g * 2 + 1] = ncnn::float32_to_float16(mn);
+                            uint8_t* gq = row_q + g * 16;
+                            for (int p = 0; p < 16; p++)
+                            {
+                                const int q0 = std::clamp(int(std::lround((vals[p * 2] - mn) * inv_sc)), 0, 15);
+                                const int q1 = std::clamp(int(std::lround((vals[p * 2 + 1] - mn) * inv_sc)), 0, 15);
+                                gq[p] = static_cast<uint8_t>(q0 | (q1 << 4));
+                            }
+                        }
+                    }
+                };
+                if (nthreads <= 1)
+                {
+                    worker(0, nr);
+                }
+                else
+                {
+                    std::vector<std::thread> pool;
+                    pool.reserve(nthreads - 1);
+                    const int chunk = (nr + nthreads - 1) / nthreads;
+                    for (int t = 1; t < nthreads; t++)
+                    {
+                        const int b = t * chunk;
+                        const int e = std::min(nr, b + chunk);
+                        if (b < e)
+                            pool.emplace_back(worker, b, e);
+                    }
+                    worker(0, std::min(nr, chunk));
+                    for (auto& th : pool)
+                        th.join();
+                }
+                return ok.load();
+            }
             auto* wide = static_cast<float*>(data);
             auto* narrow = static_cast<uint16_t*>(data);
             for (size_t i = 0; i < count; i++)
@@ -399,6 +516,8 @@ private:
     mutable LivePatches::const_iterator next_live_;
     mutable int live_part_ = 0;
     mutable uint64_t position_ = 0;
+    mutable std::vector<uint8_t> q4_tail_;
+    mutable uint64_t q4_tail_pos_ = 0;
 };
 
 struct Adapter
@@ -415,8 +534,8 @@ struct Adapter
         for (const auto& entry : file.tensors)
             if (entry.first.find("dwd_") == 0)
             {
-                error = "pi-H3 DWD requires a pixel refiner model";
-                return;
+                dwd = true;
+                break;
             }
         pika = name.find("pika_h3_flex_turbo_") == 0;
         turbo = file.tensors.count("blocks.0.adaln_proj.linear.lora_A.weight") != 0
@@ -425,6 +544,7 @@ struct Adapter
         {
             const auto label = parent + "/" + name;
             pi_nfe = label.find("2step") != std::string::npos ? 2 : label.find("4step") != std::string::npos ? 4 : -1;
+            pi_v15 = label.find("1_5") != std::string::npos || label.find("1.5") != std::string::npos;
         }
     }
 
@@ -432,6 +552,8 @@ struct Adapter
     std::string name, parent;
     float strength;
     bool pi = false;
+    bool pi_v15 = false;
+    bool dwd = false;
     bool pika = false;
     bool turbo = false;
     int pi_nfe = 0;
@@ -467,6 +589,9 @@ struct Lora::Impl
     const Adapter* pi = nullptr;
     const Adapter* preset = nullptr;
     std::unique_ptr<SafeTensors> pi_base;
+    std::vector<float> pi_table_fallback;
+    std::vector<std::vector<float>> pi_bias_fallback;
+    std::string pi_fallback_key;
     std::string bank_key;
     std::map<Component, Patches> patches;
     std::map<Component, LivePatches> live;
@@ -501,6 +626,18 @@ bool Lora::simple_schedule() const
 int Lora::pi_steps() const
 {
     return impl_->pi ? impl_->pi->pi_nfe : 0;
+}
+bool Lora::pi_v15() const
+{
+    return impl_->pi && impl_->pi->pi_v15;
+}
+bool Lora::has_dwd() const
+{
+    return impl_->pi && impl_->pi->dwd;
+}
+const SafeTensors* Lora::dwd_file() const
+{
+    return has_dwd() ? &impl_->pi->file : nullptr;
 }
 float Lora::video_shift(float base, bool reference) const
 {
@@ -564,14 +701,17 @@ bool Lora::configure(std::string& error, const std::string& model, bool referenc
                 return fail("missing LoRA weight target: " + layer);
             const auto& spans = target->second;
             patch.span = spans[index];
+            const auto* target_node = node(component, layer);
+            const bool is_quant = target_node && target_node->type == "QuantGemm";
             const uint64_t elements = uint64_t(patch.rows) * patch.cols;
-            if (patch.span.elements != elements)
+            if (!is_quant && patch.span.elements != elements)
                 return fail("incompatible LoRA weight target: " + layer);
             if (adapter.strength == 0.f)
                 return true;
             patch.file = &adapter.file;
             patch.cast_bf16 = adapter.pi;
-            if (adapter.pika && patch.up)
+            const bool q4_1_inplace = is_quant && patch.span.tag == 3;
+            if ((adapter.pika || (is_quant && !q4_1_inplace)) && patch.up)
             {
                 patch.layer = layer;
                 const auto& last = spans.back();
@@ -589,19 +729,115 @@ bool Lora::configure(std::string& error, const std::string& model, bool referenc
         std::set<std::string> consumed;
         if (adapter.pi)
         {
-            lora.pi_base = std::make_unique<SafeTensors>(error, model + "/transformer/pi-h3.safetensors");
-            if (!error.empty() || !lora.pi_base->tensor(error, "time_embedder.table", { 1025, 8 }))
-                return false;
+            const std::string pi_base_path = model + "/transformer/pi-h3.safetensors";
+            if (std::filesystem::exists(std::filesystem::u8path(pi_base_path)))
+            {
+                lora.pi_base = std::make_unique<SafeTensors>(error, pi_base_path);
+                if (!error.empty() || !lora.pi_base->tensor(error, "time_embedder.table", { 1025, 8 }))
+                    return false;
+            }
+            else
+            {
+                // Zero-download fallback: read time_embedder.table from fixed-build/adaln_t_table.bin
+                // and folded_bias[0..49] directly from fixed-build/modulations.ncnn.bin.
+                const std::string tbl_path = model + "/transformer/fl2va/fixed-build/adaln_t_table.bin";
+                const std::string mod_path = model + "/transformer/fl2va/fixed-build/modulations.ncnn.bin";
+                std::ifstream tf(std::filesystem::u8path(tbl_path), std::ios::binary);
+                if (!tf)
+                    return fail("missing pi-h3.safetensors and fixed-build/adaln_t_table.bin");
+                uint32_t hdr[2] {};
+                tf.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+                lora.pi_table_fallback.resize(1025 * 8);
+                if (!tf.read(reinterpret_cast<char*>(lora.pi_table_fallback.data()),
+                        static_cast<std::streamsize>(lora.pi_table_fallback.size() * sizeof(float))))
+                    return fail("cannot read fixed-build/adaln_t_table.bin");
+                std::ifstream mf(std::filesystem::u8path(mod_path), std::ios::binary);
+                if (!mf)
+                    return fail("missing fixed-build/modulations.ncnn.bin");
+                lora.pi_bias_fallback.resize(kDiTBlocks);
+                for (int block = 0; block < kDiTBlocks; block++)
+                {
+                    const int width = modulation_width(block);
+                    uint32_t wtag = 0;
+                    mf.read(reinterpret_cast<char*>(&wtag), 4);
+                    const size_t wbytes = (wtag == kBf16Tag || wtag == kF16Tag)
+                        ? size_t(width) * 8 * 2
+                        : size_t(width) * 8 * 4;
+                    mf.seekg(static_cast<std::streamoff>(wbytes), std::ios::cur);
+                    uint32_t btag = 0;
+                    mf.read(reinterpret_cast<char*>(&btag), 4);
+                    lora.pi_bias_fallback[block].resize(width);
+                    if (btag == kBf16Tag || btag == kF16Tag)
+                    {
+                        std::vector<uint16_t> raw(width);
+                        if (!mf.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size() * 2)))
+                            return fail("cannot read folded_bias from modulations.ncnn.bin");
+                        for (int i = 0; i < width; i++)
+                            lora.pi_bias_fallback[block][i] = (btag == kBf16Tag)
+                                ? ncnn::bfloat16_to_float32(raw[i])
+                                : ncnn::float16_to_float32(raw[i]);
+                    }
+                    else if (btag == 0)
+                    {
+                        if (!mf.read(reinterpret_cast<char*>(lora.pi_bias_fallback[block].data()),
+                                static_cast<std::streamsize>(size_t(width) * 4)))
+                            return fail("cannot read FP32 folded_bias from modulations.ncnn.bin");
+                    }
+                    else
+                    {
+                        return fail("unexpected tag in modulations.ncnn.bin");
+                    }
+                }
+                lora.pi_fallback_key = "fixed-build-fallback";
+            }
             for (int block = 0; block <= kDiTBlocks; block++)
             {
-                const auto& bias = block == kDiTBlocks ? adapter.file : *lora.pi_base;
                 const int width = modulation_width(block);
-                if (!adapter.file.tensor(error, modulation_weight(block), { width, 8 })
-                    || !bias.tensor(error, modulation_bias(block), { width }))
+                if (!adapter.file.tensor(error, modulation_weight(block), { width, 8 }))
                     return false;
+                const std::string inline_bias = block < kDiTBlocks
+                    ? "transformer_blocks." + std::to_string(block) + ".adaln_proj.linear.bias"
+                    : modulation_bias(kDiTBlocks);
+                if (adapter.file.tensors.count(inline_bias))
+                {
+                    if (!adapter.file.tensor(error, inline_bias, { width }))
+                        return false;
+                    consumed.insert(inline_bias);
+                }
+                else if (block == kDiTBlocks || lora.pi_base)
+                {
+                    const auto& bias = block == kDiTBlocks ? adapter.file : *lora.pi_base;
+                    if (!bias.tensor(error, modulation_bias(block), { width }))
+                        return false;
+                }
                 consumed.insert(modulation_weight(block));
             }
             consumed.insert(modulation_bias(kDiTBlocks));
+            // pi-H3 1.5 DWD also full-replaces selected projection weights in the final blocks (e.g. blocks 46..49).
+            for (const auto& entry : adapter.file.tensors)
+            {
+                const std::string_view name(entry.first);
+                constexpr std::string_view w_suffix = ".weight";
+                if (consumed.count(entry.first) || name.find("transformer_blocks.") != 0
+                    || name.find(".lora_") != std::string_view::npos
+                    || name.size() <= w_suffix.size() || name.substr(name.size() - w_suffix.size()) != w_suffix)
+                    continue;
+                const std::string prefix(name.substr(0, name.size() - w_suffix.size()));
+                const auto target = target_for(prefix);
+                if (target.segment < 0 || target.modulation || target.projections != 1)
+                    continue;
+                const auto layer = gemm_name(target.segment, target.slot);
+                const auto* base = node(core, layer);
+                if (!base)
+                    return false;
+                const bool is_quant = base->type == "QuantGemm";
+                const int rows = base->integer(error, is_quant ? 1 : 8);
+                const int cols = base->integer(error, is_quant ? 2 : 9);
+                const auto* tensor = adapter.file.tensor(error, entry.first, { rows, cols });
+                if (!tensor || !insert(core, layer, 0, { {}, tensor, nullptr, rows, cols }))
+                    return false;
+                consumed.insert(entry.first);
+            }
             const auto replace = [&](const std::string& name, int count, int width, const std::string& layer, int index)
             {
                 if (!node(core, layer))
@@ -647,11 +883,13 @@ bool Lora::configure(std::string& error, const std::string& model, bool referenc
             const auto* base = node(component, layer);
             if (!base)
                 return false;
-            const int cols = base->integer(error, 9);
-            const int rows = base->integer(error, 8);
+            const bool is_quant = base->type == "QuantGemm";
+            const int cols = base->integer(error, is_quant ? 2 : 9);
+            const int rows = base->integer(error, is_quant ? 1 : 8);
             const auto& down = entry.second;
-            if (base->type != "Gemm" || base->integer(error, 4) != 0 || base->integer(error, 5) != 1
-                || base->integer(error, 3) != 1 || !error.empty() || cols <= 0 || rows <= 0 || down.shape.size() != 2
+            const bool valid_gemm = base->type == "Gemm" && base->integer(error, 4) == 0 && base->integer(error, 5) == 1
+                && base->integer(error, 3) == 1;
+            if ((!valid_gemm && !is_quant) || !error.empty() || cols <= 0 || rows <= 0 || down.shape.size() != 2
                 || down.shape[1] != cols || (target.swap_gate && rows % 2 != 0))
                 return fail("incompatible H3 LoRA projection " + prefix + " at " + layer);
             const int rank = down.shape[0];
@@ -694,7 +932,9 @@ bool Lora::configure(std::string& error, const std::string& model, bool referenc
                 const auto* projection_node = node(component, part);
                 if (!projection_node)
                     return false;
-                if (projection_node->integer(error, 8) != rows || projection_node->integer(error, 9) != cols)
+                const bool p_quant = projection_node->type == "QuantGemm";
+                if (projection_node->integer(error, p_quant ? 1 : 8) != rows
+                    || projection_node->integer(error, p_quant ? 2 : 9) != cols)
                     return fail("incompatible Q/K/V projection in " + part);
                 if (!insert(component, part, 0, { {}, &down, up, rows, cols, rows * projection, target.swap_gate, scale }))
                     return false;
@@ -706,7 +946,7 @@ bool Lora::configure(std::string& error, const std::string& model, bool referenc
         if (!pairs)
             return fail("no H3 LoRA tensors found");
         for (const auto& entry : adapter.file.tensors)
-            if (!consumed.count(entry.first))
+            if (!consumed.count(entry.first) && entry.first.find("dwd_") != 0)
                 return fail("unsupported or unpaired adapter tensor: " + entry.first);
 
         if (modifies_modulations)
@@ -727,10 +967,10 @@ bool Lora::configure(std::string& error, const std::string& model, bool referenc
         const auto adapter_key = lora.pi->file.content_key(error);
         if (!error.empty())
             return false;
-        const auto base_key = lora.pi_base->content_key(error);
+        const auto base_key = lora.pi_base ? lora.pi_base->content_key(error) : lora.pi_fallback_key;
         if (!error.empty())
             return false;
-        lora.bank_key = "pi-h3-v2:" + adapter_key + ":0x1p+0:" + base_key;
+        lora.bank_key = (lora.pi->pi_v15 ? "pi-h3-v15:" : "pi-h3-v2:") + adapter_key + ":0x1p+0:" + base_key;
     }
 
     for (const auto& [component, groups] : lora.patches)
@@ -801,7 +1041,7 @@ void Lora::add_live_graph(std::string& error, Component component, MemoryGraph& 
             nodes.push_back(std::move(node));
             continue;
         }
-        if (node.type != "Gemm" || node.inputs.size() != 1 || node.outputs.size() != 1)
+        if ((node.type != "Gemm" && node.type != "QuantGemm") || node.inputs.size() != 1 || node.outputs.size() != 1)
         {
             error = "incompatible runtime LoRA target " + node.name;
             return;
@@ -872,18 +1112,77 @@ bool Lora::load_model(std::string& error, ncnn::Net& net, Component component, c
     return false;
 }
 
+bool Lora::dwd_norm_params(std::string& error, float time, std::vector<float>& scale, std::vector<float>& shift) const
+{
+    if (!has_dwd())
+    {
+        error = "no DWD adapter loaded";
+        return false;
+    }
+    std::vector<float> table(1025 * 8);
+    if (impl_->pi_base)
+    {
+        const auto* table_tensor = impl_->pi_base->tensor(error, "time_embedder.table", { 1025, 8 });
+        if (!table_tensor || !impl_->pi_base->read(*table_tensor, 0, table.size(), table.data()))
+            return false;
+    }
+    else
+    {
+        table = impl_->pi_table_fallback;
+    }
+    for (float& value : table)
+        value = round_bf16(value);
+    float emb[8];
+    const float coord = std::clamp(time, 0.f, 1.f) * 1024.f;
+    const int lo = int(coord), hi = std::min(lo + 1, 1024);
+    for (int j = 0; j < 8; j++)
+    {
+        const float v = round_bf16(std::fma(coord - lo, table[hi * 8 + j] - table[lo * 8 + j], table[lo * 8 + j]));
+        // Matches LakonLab MiniMaxH3DWDNormOut: linear(silu(t_emb)).chunk(2, dim=-1)
+        emb[j] = v / (1.f + std::exp(-v));
+    }
+
+    const auto& file = impl_->pi->file;
+    constexpr int kOut = kDiTWidth * 2;
+    std::vector<float> weight(size_t(kOut) * 8), bias(kOut);
+    const auto* w_tensor = file.tensor(error, "dwd_norm_out.linear.weight", { kOut, 8 });
+    const auto* b_tensor = file.tensor(error, "dwd_norm_out.linear.bias", { kOut });
+    if (!w_tensor || !b_tensor || !file.read(*w_tensor, 0, weight.size(), weight.data())
+        || !file.read(*b_tensor, 0, bias.size(), bias.data()))
+        return false;
+    scale.resize(kDiTWidth);
+    shift.resize(kDiTWidth);
+    for (int i = 0; i < kOut; i++)
+    {
+        float sum = bias[i];
+        for (int j = 0; j < 8; j++)
+            sum = std::fma(weight[i * 8 + j], emb[j], sum);
+        if (i < kDiTWidth)
+            scale[i] = sum;
+        else
+            shift[i - kDiTWidth] = sum;
+    }
+    return true;
+}
+
 bool Lora::make_modulations(std::string& error, const std::vector<float>& times, std::vector<ncnn::Mat>& values) const
 {
-    const auto& base = *impl_->pi_base;
     const auto& file = impl_->pi->file;
     std::vector<float> table(1025 * 8);
-    const auto* table_tensor = base.tensor(error, "time_embedder.table", { 1025, 8 });
-    if (!table_tensor)
-        return false;
-    if (!base.read(*table_tensor, 0, table.size(), table.data()))
+    if (impl_->pi_base)
     {
-        error = "cannot read pi-H3 timestep table";
-        return false;
+        const auto* table_tensor = impl_->pi_base->tensor(error, "time_embedder.table", { 1025, 8 });
+        if (!table_tensor)
+            return false;
+        if (!impl_->pi_base->read(*table_tensor, 0, table.size(), table.data()))
+        {
+            error = "cannot read pi-H3 timestep table";
+            return false;
+        }
+    }
+    else
+    {
+        table = impl_->pi_table_fallback;
     }
     // LakonLab casts the pruned checkpoint and replacement weights to the
     // transformer's dtype before evaluating the timestep path.
@@ -903,20 +1202,41 @@ bool Lora::make_modulations(std::string& error, const std::vector<float>& times,
     }
     for (int block = 0; block <= kDiTBlocks; block++)
     {
-        const auto& bias_file = block == kDiTBlocks ? file : base;
         const int width = modulation_width(block);
         std::vector<float> weight(size_t(width) * 8), bias(width);
         const auto* weight_tensor = file.tensor(error, modulation_weight(block), { width, 8 });
         if (!weight_tensor)
             return false;
-        const auto* bias_tensor = bias_file.tensor(error, modulation_bias(block), { width });
-        if (!bias_tensor)
-            return false;
-        if (!file.read(*weight_tensor, 0, weight.size(), weight.data())
-            || !bias_file.read(*bias_tensor, 0, bias.size(), bias.data()))
+        if (!file.read(*weight_tensor, 0, weight.size(), weight.data()))
         {
             error = "cannot read pi-H3 modulation projection";
             return false;
+        }
+        const std::string inline_bias = block < kDiTBlocks
+            ? "transformer_blocks." + std::to_string(block) + ".adaln_proj.linear.bias"
+            : modulation_bias(kDiTBlocks);
+        if (file.tensors.count(inline_bias))
+        {
+            const auto* bias_tensor = file.tensor(error, inline_bias, { width });
+            if (!bias_tensor || !file.read(*bias_tensor, 0, bias.size(), bias.data()))
+            {
+                error = "cannot read pi-H3 inline modulation bias";
+                return false;
+            }
+        }
+        else if (block == kDiTBlocks || impl_->pi_base)
+        {
+            const auto& bias_file = block == kDiTBlocks ? file : *impl_->pi_base;
+            const auto* bias_tensor = bias_file.tensor(error, modulation_bias(block), { width });
+            if (!bias_tensor || !bias_file.read(*bias_tensor, 0, bias.size(), bias.data()))
+            {
+                error = "cannot read pi-H3 modulation bias";
+                return false;
+            }
+        }
+        else
+        {
+            bias = impl_->pi_bias_fallback[block];
         }
         ncnn::Mat output(width, int(times.size()));
         if (output.empty())

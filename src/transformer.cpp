@@ -69,7 +69,8 @@ Transformer::Transformer(H3ModelSet& models, Component component, const Transfor
 }
 
 bool Transformer::predict(std::string& error, const ncnn::Mat& video, const ncnn::Mat& audio, const ncnn::Mat& text,
-    int step, float video_time, float audio_time, ncnn::Mat& video_velocity, ncnn::Mat& audio_velocity)
+    int step, float video_time, float audio_time, ncnn::Mat& video_velocity, ncnn::Mat& audio_velocity,
+    ncnn::Mat* final_hidden)
 {
     const int count = (int)layout_.tags.size();
     const int audio_start = layout_.text_rows + layout_.video_rows;
@@ -174,12 +175,34 @@ bool Transformer::predict(std::string& error, const ncnn::Mat& video, const ncnn
         // then activate Radial block-sparse attention on refinement steps >= 1.
         attn->sparse_window = (step == 0) ? 0 : sparse_window_;
     }
+    std::vector<const char*> output_names;
+    if (final_hidden)
+        output_names.push_back("hidden_50");
+    output_names.push_back("video_velocity");
+    output_names.push_back("audio_velocity");
     std::vector<ncnn::Mat> outputs;
-    if (!net || !run_model(error, *net, inputs, { "video_velocity", "audio_velocity" }, outputs, reuse)
+    if (!net || !run_model(error, *net, inputs, output_names, outputs, reuse)
         || (cache && !cache->finish(error)))
         return false;
-    video_velocity = outputs[0];
-    audio_velocity = outputs[1];
+    video_velocity = outputs[final_hidden ? 1 : 0];
+    audio_velocity = outputs[final_hidden ? 2 : 1];
+    if (final_hidden)
+    {
+        const ncnn::Mat& hidden = outputs[0];
+        const int gen_video_rows = layout_.video_rows - layout_.condition_video_rows;
+        const int hidden_start = (reuse ? 0 : layout_.text_rows) + (active_video.h - gen_video_rows);
+        if (hidden.dims != 2 || hidden.w != kDiTWidth || hidden_start < 0 || hidden_start + gen_video_rows > hidden.h)
+        {
+            error = "unexpected hidden_50 shape for DWD decoder";
+            return false;
+        }
+        *final_hidden = hidden.row_range(hidden_start, gen_video_rows).clone();
+        if (final_hidden->empty())
+        {
+            error = "cannot allocate DWD final_hidden";
+            return false;
+        }
+    }
     if (video_velocity.w != active_video.w || video_velocity.h != active_video.h || audio_velocity.w != active_audio.w
         || audio_velocity.h != active_audio.h || video_velocity.dims != 2 || audio_velocity.dims != 2)
     {

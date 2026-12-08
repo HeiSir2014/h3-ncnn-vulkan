@@ -2,6 +2,7 @@
 #include "pipeline.h"
 #include "audio_vae.h"
 #include "condition_tables.h"
+#include "dwd_decoder.h"
 #include "latent_upscaler.h"
 #include "lora.h"
 #include "reference_input.h"
@@ -38,10 +39,12 @@ struct Clip
     PromptInput prompt;
     std::vector<Condition> conditions;
     std::vector<VisionResult> vision;
-    ncnn::Mat grids, text, video, audio;
+    ncnn::Mat grids, text, video, audio, dwd_hidden;
     std::array<ncnn::Mat, 2> waveform;
     int bank = 0;
     int audio_start = 0;
+    float dwd_time = 0.f;
+    int dwd_lw = 0, dwd_lh = 0, dwd_lt = 0;
 };
 
 struct Bank
@@ -557,9 +560,17 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
             const auto step = Clock::now();
             ncnn::Mat video_velocity, audio_velocity;
             const float video_time = 1.f - video_sigmas[i], audio_time = 1.f - audio_sigmas[i];
+            const bool capture_dwd = (i + 1 == total_steps) && models.lora() && models.lora()->has_dwd();
             if (!transformer.predict(error, video, audio, clip.text, i, video_time, audio_time,
-                    video_velocity, audio_velocity))
+                    video_velocity, audio_velocity, capture_dwd ? &clip.dwd_hidden : nullptr))
                 return false;
+            if (capture_dwd)
+            {
+                clip.dwd_time = video_time;
+                clip.dwd_lw = latent_w;
+                clip.dwd_lh = latent_h;
+                clip.dwd_lt = latent_frames;
+            }
 
             const size_t count = (size_t)(video.h - video_start) * video.w;
             euler_step(video.row(video_start), video_velocity.row(video_velocity.h - (video.h - video_start)), count,
@@ -700,7 +711,7 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
         const auto schedule_for = [&](float shift)
         {
             if (item.pi_steps)
-                return pi_sigma_schedule(item.steps, shift, item.pi_steps);
+                return pi_sigma_schedule(item.steps, shift, item.pi_steps, lora && lora->pi_v15());
             if (lora && lora->simple_schedule())
                 return simple_sigma_schedule(item.steps, shift);
             return sigma_schedule(item.steps, shift);
@@ -1007,7 +1018,8 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
         auto& item = items[j];
         const auto& request = *item.request;
         int out_w = item.width, out_h = item.height;
-        if (!request.latent_upscaler.empty())
+        const bool use_dwd = lora && lora->has_dwd() && !clips[item.clip_offset].dwd_hidden.empty();
+        if (!use_dwd && !request.latent_upscaler.empty())
         {
             if (request.upscale_width > 0 && request.upscale_height > 0)
             {
@@ -1062,17 +1074,29 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
                 return false;
             clip.waveform = {};
             bool skip_first = i != 0;
-            if (!decode_video(error, models, clip.video, [&](std::string& frame_error, const ncnn::Mat& frame)
-                    {
-                        if (skip_first)
-                        {
-                            skip_first = false;
-                            return true;
-                        }
-                        return video_ok(muxer.write_video(frame), frame_error);
-                    }))
-                return false;
-            clip.video.release();
+            const auto write_frame = [&](std::string& frame_error, const ncnn::Mat& frame)
+            {
+                if (skip_first)
+                {
+                    skip_first = false;
+                    return true;
+                }
+                return video_ok(muxer.write_video(frame), frame_error);
+            };
+            if (!clip.dwd_hidden.empty() && lora && lora->has_dwd())
+            {
+                clip.video.release();
+                if (!decode_dwd_video(error, models, *lora, clip.dwd_hidden, clip.dwd_time, clip.dwd_lw, clip.dwd_lh,
+                        clip.dwd_lt, write_frame))
+                    return false;
+                clip.dwd_hidden.release();
+            }
+            else
+            {
+                if (!decode_video(error, models, clip.video, write_frame))
+                    return false;
+                clip.video.release();
+            }
         }
         if (!video_ok(muxer.finish(), error))
             return false;

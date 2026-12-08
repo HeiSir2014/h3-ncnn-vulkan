@@ -35,7 +35,8 @@ public:
     Transformer(H3ModelSet& models, Component component, const TransformerLayout& layout, ModulationBank& bank,
         int sparse_window = 0);
     bool predict(std::string& error, const ncnn::Mat& video, const ncnn::Mat& audio, const ncnn::Mat& text, int step,
-        float video_time, float audio_time, ncnn::Mat& video_velocity, ncnn::Mat& audio_velocity);
+        float video_time, float audio_time, ncnn::Mat& video_velocity, ncnn::Mat& audio_velocity,
+        ncnn::Mat* final_hidden = nullptr);
 
 private:
     H3ModelSet& models_;

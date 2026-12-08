@@ -87,10 +87,11 @@ std::vector<float> simple_sigma_schedule(int steps, float shift)
     return sigmas;
 }
 
-std::vector<float> pi_sigma_schedule(int steps, float shift, int adapter_steps)
+std::vector<float> pi_sigma_schedule(int steps, float shift, int adapter_steps, bool v15)
 {
-    const float maximum = adapter_steps == 2 ? 0.93f : 0.96f;
-    const float stride = maximum / (steps - 2 + 0.6f);
+    const float maximum = v15 ? 1.0f : (adapter_steps == 2 ? 0.93f : 0.96f);
+    const float final_scale = v15 ? 0.5f : 0.6f;
+    const float stride = maximum / (steps - 2 + final_scale);
     std::vector<float> sigmas(steps);
     for (int i = 0; i < steps - 1; i++)
     {

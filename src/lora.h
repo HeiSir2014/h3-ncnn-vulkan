@@ -15,6 +15,8 @@ class Net;
 
 namespace h3
 {
+class SafeTensors;
+
 struct LoraInput
 {
     std::string path;
@@ -31,6 +33,10 @@ public:
     int default_steps() const;
     bool simple_schedule() const;
     int pi_steps() const;
+    bool pi_v15() const;
+    bool has_dwd() const;
+    const SafeTensors* dwd_file() const;
+    bool dwd_norm_params(std::string& error, float time, std::vector<float>& scale, std::vector<float>& shift) const;
     float video_shift(float base, bool reference) const;
     uint64_t loading_workspace(Component component) const;
     bool live(Component component) const;

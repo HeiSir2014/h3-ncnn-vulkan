@@ -2261,6 +2261,11 @@ void inspect_weight_storage(std::string& error, const std::string& path, MemoryG
                 error = "QuantGemm tensor storage exceeds the weight file: " + node.name;
                 return;
             }
+            if (spans)
+                (*spans)[node.name].push_back(
+                    { offset, multiply(error, n, k), total_q, static_cast<uint32_t>(qtype) });
+            if (!error.empty())
+                return;
             offset += total_q;
         }
         else if (node.type == "Convolution" || node.type == "Convolution3D" || node.type == "ConvolutionDepthWise"

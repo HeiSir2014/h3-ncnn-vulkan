@@ -40,6 +40,7 @@ add_executable(h3-ncnn-vulkan
     transformer.cpp
     quant_gemm.cpp
     latent_upscaler.cpp
+    dwd_decoder.cpp
     vae.cpp
     vae_encoder.cpp
     vae_tiles.cpp
