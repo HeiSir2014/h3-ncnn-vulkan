@@ -19,7 +19,7 @@ class WebmVideoWriter
 public:
     ~WebmVideoWriter();
 
-    int open(const std::filesystem::path& path, bool lossless, int width, int height, int frames);
+    int open(const std::filesystem::path& path, bool lossless, bool raw, int width, int height, int frames);
     int append_audio(const std::array<ncnn::Mat, 2>& audio, int clip_frames);
     int write_video(const ncnn::Mat& rgb);
     int finish();
@@ -57,8 +57,12 @@ private:
     int audio_frames_ = 0;
     int opus_delay_ = 0;
     int rate_ = 0;
+    int width_ = 0;
+    int height_ = 0;
     int frames_ = 0;
     int written_ = 0;
     bool lossless_ = false;
+    bool raw_ = false;
+    std::vector<uint8_t> raw_i420_;
 };
 }

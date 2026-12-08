@@ -85,7 +85,38 @@ layout(push_constant) uniform parameter
     uint RK_base;
     uint RV_base;
 #endif
+#if H3_SPARSE
+    int sparse_text_rows;
+    int sparse_video_rows;
+    int sparse_frame_tokens;
+    int sparse_window;
+    int sparse_q_offset;
+#endif
 } p;
+
+#if H3_SPARSE
+bool sparse_skip_tile(bool q_in_video, uint tq0, uint tq1, uint total_frames, uint stride, uint k_start, uint k_end)
+{
+    if (!q_in_video)
+        return false;
+    const uint v_start = uint(p.sparse_text_rows);
+    const uint v_end = v_start + uint(p.sparse_video_rows);
+    if (k_start < v_start || k_end > v_end)
+        return false;
+    const uint ft = uint(p.sparse_frame_tokens);
+    const uint tk0 = (k_start - v_start) / ft;
+    const uint tk1 = (k_end - 1u - v_start) / ft;
+    if (tk0 == 0u || tk1 + 1u >= total_frames)
+        return false;
+    const uint dist = (tq1 < tk0) ? (tk0 - tq1) : ((tk1 < tq0) ? (tq0 - tk1) : 0u);
+    if (dist <= uint(p.sparse_window))
+        return false;
+    const uint b0 = tk0 / stride;
+    if (tk0 == b0 * stride || b0 != (tk1 / stride))
+        return false;
+    return true;
+}
+#endif
 
 uvec4 load_q(uint head, uint row, uint col)
 {
@@ -357,10 +388,29 @@ void main()
         smem_pv_active = 0u;
 #endif
 
+#if H3_SPARSE
+    const uint q_wg_start = wgi * M * UNROLL_SG_M * UNROLL_WG_M;
+    const uint q_wg_end = min(q_wg_start + M * UNROLL_SG_M * UNROLL_WG_M, uint(p.src_seqlen));
+    const uint sp_v_start = uint(p.sparse_text_rows);
+    const uint sp_v_end = sp_v_start + uint(p.sparse_video_rows);
+    const uint sp_qa0 = q_wg_start + uint(p.sparse_q_offset);
+    const uint sp_qa1 = q_wg_end + uint(p.sparse_q_offset);
+    const bool sp_q_video = (p.sparse_window > 0 && p.sparse_frame_tokens > 0 && p.sparse_video_rows > 0
+        && sp_qa0 >= sp_v_start && sp_qa1 <= sp_v_end);
+    const uint sp_ft = max(1u, uint(p.sparse_frame_tokens));
+    const uint sp_total_frames = uint(p.sparse_video_rows) / sp_ft;
+    const uint sp_stride = max(4u, sp_total_frames / 10u);
+    const uint sp_tq0 = sp_q_video ? (sp_qa0 - sp_v_start) / sp_ft : 0u;
+    const uint sp_tq1 = sp_q_video ? (sp_qa1 - 1u - sp_v_start) / sp_ft : 0u;
+#endif
     uint j = 0;
 
     [[dont_unroll]] for (; j + (UNROLL_P_N - 1) < dst_seqlen_d16; j += UNROLL_P_N)
     {
+#if H3_SPARSE
+        if (sparse_skip_tile(sp_q_video, sp_tq0, sp_tq1, sp_total_frames, sp_stride, j * N, min((j + UNROLL_P_N) * N, uint(p.dst_seqlen))))
+            continue;
+#endif
 #if H3_SEGMENTED
         const KeyTile tile = key_tile(gz, j * N, UNROLL_P_N * N);
 #endif
@@ -836,6 +886,10 @@ void main()
 
     [[dont_unroll]] for (; j < dst_seqlen_d16; j++)
     {
+#if H3_SPARSE
+        if (sparse_skip_tile(sp_q_video, sp_tq0, sp_tq1, sp_total_frames, sp_stride, j * N, min((j + 1u) * N, uint(p.dst_seqlen))))
+            continue;
+#endif
 #if H3_SEGMENTED
         const KeyTile tile = key_tile(gz, j * N, N);
 #endif

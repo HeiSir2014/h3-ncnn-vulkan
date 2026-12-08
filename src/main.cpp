@@ -47,10 +47,12 @@ void print_usage()
         "  --latent-upscaler DIR             ncnn 3D latent upscaler directory (upscaler_in/upscaler_out)\n"
         "  --upscale-size W,H                target pixel dimensions after 3D latent upscaling (multiples of 32)\n"
         "  --upscale-scale VALUE             upscale multiplier for 3D latent upscaler (e.g. 1.5, 2.0)\n"
+        "  --sparse-attn N                   Radial block-sparse attention temporal window in latent frames (0=off)\n"
         "  --serve                           persistent worker mode reading RUN <argc> jobs from stdin\n"
         "  --kv-cache-mib N                  Vulkan K/V cache ceiling (default: 6144)\n"
         "  --ram-budget MiB                  process RAM budget (0=auto, default)\n"
         "  --vram-budget MiB                 Vulkan memory budget (0=auto, default)\n"
+        "  --strict-vram                     abort if any stage requires PCIe weight paging (100% VRAM resident only)\n"
         "  --estimate-memory                 calculate the memory plan without running inference\n");
 }
 
@@ -79,6 +81,11 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
         if (option == "--estimate-memory")
         {
             config.estimate_memory = true;
+            continue;
+        }
+        if (option == "--strict-vram")
+        {
+            config.strict_vram = true;
             continue;
         }
         if (i + 1 == argc)
@@ -191,6 +198,8 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
             if (!h3::parse_float(std::string(value), request.upscale_scale))
                 return fail("invalid --upscale-scale value");
         }
+        else if (option == "--sparse-attn")
+            request.sparse_attn = number<int>(error, value, option);
         else if (option == "--kv-cache-mib")
             config.kv_cache_mib = number<int>(error, value, option);
         else if (option == "--seed" || option == "-r")
@@ -296,6 +305,8 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
         || request.upscale_width % 32 || request.upscale_height % 32 || request.upscale_scale < 0.f
         || request.upscale_scale > 4.f)
         return fail("invalid --upscale-size (multiples of 32 up to 4096) or --upscale-scale");
+    if (request.sparse_attn < 0)
+        return fail("invalid --sparse-attn (expected >= 0)");
     if (config.bake_modulations >= 0 && (config.rough_mode || !images.empty()
             || !request.references.empty() || !request.last_image.empty()))
         return fail("modulation baking takes a workflow and condition type without media inputs");

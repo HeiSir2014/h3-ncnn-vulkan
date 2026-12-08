@@ -21,6 +21,7 @@ struct RuntimeConfig
     uint64_t ram_budget = 0;
     uint64_t vram_budget = 0;
     bool estimate_memory = false;
+    bool strict_vram = false;
 };
 
 struct MemorySnapshot

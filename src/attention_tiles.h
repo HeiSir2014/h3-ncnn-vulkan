@@ -33,13 +33,24 @@ struct AttentionKernels
     std::unique_ptr<ncnn::Pipeline> segmented;
     std::unique_ptr<ncnn::Pipeline> unpacked;
     std::unique_ptr<ncnn::Pipeline> unpacked_segmented;
+    std::unique_ptr<ncnn::Pipeline> contiguous_sparse;
+    std::unique_ptr<ncnn::Pipeline> segmented_sparse;
+    std::unique_ptr<ncnn::Pipeline> unpacked_sparse;
+    std::unique_ptr<ncnn::Pipeline> unpacked_segmented_sparse;
     bool prefer_unpacked = false;
     int unpack_heads = 0;
     int unpacked_tile = 0, unpacked_threads = 0;
     std::unique_ptr<ncnn::Pipeline> permute;
     std::unique_ptr<ncnn::Pipeline> concat;
-    const ncnn::Pipeline* pipeline(bool split, int unpack) const
+    const ncnn::Pipeline* pipeline(bool split, int unpack, bool sparse = false) const
     {
+        if (sparse)
+        {
+            const ncnn::Pipeline* p = unpack ? (split ? unpacked_segmented_sparse.get() : unpacked_sparse.get())
+                                             : (split ? segmented_sparse.get() : contiguous_sparse.get());
+            if (p)
+                return p;
+        }
         if (unpack)
             return split ? unpacked_segmented.get() : unpacked.get();
         return split ? segmented.get() : contiguous.get();
@@ -48,6 +59,10 @@ struct AttentionKernels
     int query_tile = 0;
     int threads = 0;
     ReferenceKVCache* cache = nullptr;
+    int sparse_text_rows = 0;
+    int sparse_video_rows = 0;
+    int sparse_frame_tokens = 0;
+    int sparse_window = 0;
 };
 
 struct AttentionPlane

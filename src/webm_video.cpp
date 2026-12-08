@@ -43,12 +43,15 @@ WebmVideoWriter::~WebmVideoWriter()
     }
 }
 
-int WebmVideoWriter::open(const std::filesystem::path& path, bool lossless, int width, int height, int frames)
+int WebmVideoWriter::open(const std::filesystem::path& path, bool lossless, bool raw, int width, int height, int frames)
 {
     if (width <= 0 || height <= 0 || width % 2 || height % 2 || frames <= 0)
         return VideoInvalidDimensions;
     path_ = path;
     lossless_ = lossless;
+    raw_ = raw;
+    width_ = width;
+    height_ = height;
     frames_ = frames;
     rate_ = lossless ? kAudioSampleRate : kOpusRate;
 
@@ -76,9 +79,16 @@ int WebmVideoWriter::open(const std::filesystem::path& path, bool lossless, int 
     if (!file_.stream)
         return VideoFileError;
 
-    const int status = encoder_.open(width, height, lossless_);
-    if (status != VideoOk)
-        return status;
+    if (raw_)
+    {
+        raw_i420_.resize(static_cast<size_t>(width_) * height_ * 3 / 2);
+    }
+    else
+    {
+        const int status = encoder_.open(width, height, lossless_);
+        if (status != VideoOk)
+            return status;
+    }
     if (!mux_.Init(&file_))
         return VideoMuxingFailed;
     mux_.set_mode(mkvmuxer::Segment::kFile);
@@ -91,7 +101,26 @@ int WebmVideoWriter::open(const std::filesystem::path& path, bool lossless, int 
     audio_track_ = mux_.AddAudioTrack(rate_, 2, 0);
     if (!video_track_ || !audio_track_)
         return VideoMuxingFailed;
-    mux_.GetTrackByNumber(video_track_)->set_codec_id("V_VP9");
+    if (raw_)
+    {
+        // Uncompressed I420 (4:2:0 planar YUV) via standard Matroska V_MS/VFW/FOURCC BITMAPINFOHEADER
+        auto* vtrack = mux_.GetTrackByNumber(video_track_);
+        vtrack->set_codec_id("V_MS/VFW/FOURCC");
+        uint8_t bih[40] {};
+        write_le(bih + 0, 40, 4);                                                    // biSize
+        write_le(bih + 4, static_cast<uint32_t>(width_), 4);                         // biWidth
+        write_le(bih + 8, static_cast<uint32_t>(height_), 4);                        // biHeight
+        write_le(bih + 12, 1, 2);                                                    // biPlanes
+        write_le(bih + 14, 12, 2);                                                   // biBitCount (I420 = 12 bpp)
+        bih[16] = 'I'; bih[17] = '4'; bih[18] = '2'; bih[19] = '0';                  // biCompression = I420
+        write_le(bih + 20, static_cast<uint32_t>(raw_i420_.size()), 4);              // biSizeImage
+        if (!vtrack->SetCodecPrivate(bih, sizeof(bih)))
+            return VideoMuxingFailed;
+    }
+    else
+    {
+        mux_.GetTrackByNumber(video_track_)->set_codec_id("V_VP9");
+    }
     mux_.GetTrackByNumber(video_track_)->set_default_duration(media_ns(1, kVideoFps));
     auto& track = *static_cast<mkvmuxer::AudioTrack*>(mux_.GetTrackByNumber(audio_track_));
     return open_audio(track);
@@ -241,6 +270,44 @@ int WebmVideoWriter::write_video(const ncnn::Mat& rgb)
 {
     if (written_ >= audio_frames_)
         return VideoInvalidFrame;
+    if (raw_)
+    {
+        if (rgb.dims != 2 || rgb.w != width_ || rgb.h != height_ || rgb.elemsize != 3 || rgb.elempack != 3 || rgb.empty())
+            return VideoInvalidFrame;
+        const auto* src = static_cast<const uint8_t*>(rgb.data);
+        const size_t y_size = static_cast<size_t>(width_) * height_;
+        const size_t uv_size = y_size / 4;
+        uint8_t* plane_y = raw_i420_.data();
+        uint8_t* plane_u = plane_y + y_size;
+        uint8_t* plane_v = plane_u + uv_size;
+        for (int y = 0; y < height_; ++y)
+        {
+            const uint8_t* row = src + static_cast<size_t>(y) * width_ * 3;
+            uint8_t* dst_y = plane_y + static_cast<size_t>(y) * width_;
+            for (int x = 0; x < width_; ++x)
+                dst_y[x] = static_cast<uint8_t>(std::clamp(
+                    (47 * row[3 * x] + 157 * row[3 * x + 1] + 16 * row[3 * x + 2] + 128) / 256 + 16, 16, 235));
+        }
+        const int half_w = width_ / 2;
+        for (int y = 0; y < height_; y += 2)
+        {
+            const uint8_t* row0 = src + static_cast<size_t>(y) * width_ * 3;
+            const uint8_t* row1 = src + static_cast<size_t>(y + 1) * width_ * 3;
+            uint8_t* dst_u = plane_u + static_cast<size_t>(y / 2) * half_w;
+            uint8_t* dst_v = plane_v + static_cast<size_t>(y / 2) * half_w;
+            for (int x = 0; x < width_; x += 2)
+            {
+                const int r = row0[3 * x] + row0[3 * x + 3] + row1[3 * x] + row1[3 * x + 3];
+                const int g = row0[3 * x + 1] + row0[3 * x + 4] + row1[3 * x + 1] + row1[3 * x + 4];
+                const int b = row0[3 * x + 2] + row0[3 * x + 5] + row1[3 * x + 2] + row1[3 * x + 5];
+                dst_u[x / 2] = static_cast<uint8_t>(std::clamp((128 * 1024 - 26 * r - 87 * g + 112 * b + 512) / 1024, 16, 240));
+                dst_v[x / 2] = static_cast<uint8_t>(std::clamp((128 * 1024 + 112 * r - 102 * g - 10 * b + 512) / 1024, 16, 240));
+            }
+        }
+        if (!mux_.AddFrame(raw_i420_.data(), raw_i420_.size(), video_track_, media_ns(written_, kVideoFps), true))
+            return VideoMuxingFailed;
+        return write_audio(media_ns(++written_, kVideoFps));
+    }
     const int status = encoder_.encode(rgb, written_, [&](const uint8_t* bytes, size_t size, bool key) {
         return mux_.AddFrame(bytes, size, video_track_, media_ns(written_, kVideoFps), key) ? VideoOk : VideoMuxingFailed;
     });

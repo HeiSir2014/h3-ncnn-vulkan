@@ -16,13 +16,14 @@ constexpr int kVideoLatentChannels = 24;
 constexpr int kAudioLatentChannels = 32;
 constexpr int kSpatialScale = 16;
 constexpr int kVaeTile = 16;
-constexpr int kVaeTileOverlap = 4;
+constexpr int kVaeTileOverlap = 2;
 constexpr int kVaeTileStride = kVaeTile - kVaeTileOverlap;
 constexpr int kAudioSampleRate = 32000;
 constexpr int kAudioHop = 800;
 constexpr int kVideoFps = 24;
 constexpr int kDefaultFrames = 124;
-constexpr int kMaxClipFrames = 345;
+constexpr int kNativeTrainFrames = 345;
+constexpr int kMaxClipFrames = 725;
 
 // The video VAE keeps five latent frames per 17-frame clip. The last
 // clip contributes a five-frame tail, represented by two latent frames.

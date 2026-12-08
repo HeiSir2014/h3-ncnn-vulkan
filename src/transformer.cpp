@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "transformer.h"
+#include "attention_tiles.h"
 #include "condition_tables.h"
 #include "h3_config.h"
 #include "reference_input.h"
@@ -8,23 +9,49 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace h3
 {
-Transformer::Transformer(
-    H3ModelSet& models, Component component, const TransformerLayout& layout, ModulationBank& bank)
+Transformer::Transformer(H3ModelSet& models, Component component, const TransformerLayout& layout,
+    ModulationBank& bank, int sparse_window)
     : models_(models)
     , component_(component)
     , bank_(bank)
     , layout_(layout)
+    , sparse_window_(sparse_window)
 {
     const int count = (int)layout.positions.size();
     cos_.create(96, count, 1);
     sin_.create(96, count, 1);
     float frequency[16];
+    float freq_t[16];
     for (int j = 0; j < 16; j++)
+    {
         frequency[j] = 1.f / std::pow(10000.f, (float)j / 16);
+        freq_t[j] = frequency[j];
+    }
+    // RIFLEx (ICML 2025): when extrapolating beyond native 345-frame (~14.4s, span ~578) training
+    // length, reduce ONLY the single intrinsic temporal frequency (k=8, period ~628) so long
+    // 20-30s videos never loop or repeat, while leaving <= 14.4s videos 100% bit-exact.
+    const int v_begin = layout.text_rows + layout.condition_video_rows;
+    const int v_end = layout.text_rows + layout.video_rows;
+    if (v_end > v_begin)
+    {
+        const double t_span = layout.positions[v_end - 1][0] - layout.positions[v_begin][0];
+        if (t_span > 580.0)
+        {
+            constexpr int kIntrinsicIdx = 8;
+            const float target = 0.9f * 6.28318530717958647692f / static_cast<float>(t_span);
+            if (target < freq_t[kIntrinsicIdx])
+            {
+                freq_t[kIntrinsicIdx] = target;
+                std::fprintf(stderr, "[RIFLEx] Long-video temporal RoPE active (span=%.1f, freq_t[%d]: %.6f -> %.6f)\n",
+                    t_span, kIntrinsicIdx, frequency[kIntrinsicIdx], freq_t[kIntrinsicIdx]);
+            }
+        }
+    }
     for (int i = 0; i < count; i++)
     {
         float* cosine = cos_.channel(0).row(i);
@@ -32,7 +59,8 @@ Transformer::Transformer(
         for (int axis = 0; axis < 3; axis++)
             for (int j = 0; j < 16; j++)
             {
-                const float angle = (float)layout.positions[i][axis] * frequency[j];
+                const float f = axis == 0 ? freq_t[j] : frequency[j];
+                const float angle = (float)layout.positions[i][axis] * f;
                 const int offset = axis * 16 + j;
                 cosine[offset] = cosine[offset + 48] = std::cos(angle);
                 sine[offset] = sine[offset + 48] = std::sin(angle);
@@ -137,6 +165,13 @@ bool Transformer::predict(std::string& error, const ncnn::Mat& video, const ncnn
     if (!bank_.bind(error, step, inputs))
         return false;
     const auto* net = models_.prepare(error, component_);
+    if (auto* attn = models_.attention_mut())
+    {
+        attn->sparse_text_rows = layout_.text_rows + layout_.condition_video_rows;
+        attn->sparse_video_rows = std::max(0, layout_.video_rows - layout_.condition_video_rows);
+        attn->sparse_frame_tokens = layout_.frame_tokens;
+        attn->sparse_window = sparse_window_;
+    }
     std::vector<ncnn::Mat> outputs;
     if (!net || !run_model(error, *net, inputs, { "video_velocity", "audio_velocity" }, outputs, reuse)
         || (cache && !cache->finish(error)))
@@ -221,6 +256,7 @@ TransformerLayout make_transformer_layout(std::vector<int> tags, const std::vect
         layout.positions.push_back({ (double)i, 0.0, 0.0 });
     const double area = std::sqrt((double)width * height);
     const auto xs = spatial_axis(width, area), ys = spatial_axis(height, area);
+    layout.frame_tokens = (int)(xs.size() * ys.size());
 
     double origin = layout.text_rows;
     double keyframe_origin = origin;

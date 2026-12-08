@@ -45,14 +45,18 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
 
         auto& full = unpack ? kernels.unpacked : kernels.contiguous;
         auto& split = unpack ? kernels.unpacked_segmented : kernels.segmented;
+        auto& full_sp = unpack ? kernels.unpacked_sparse : kernels.contiguous_sparse;
+        auto& split_sp = unpack ? kernels.unpacked_segmented_sparse : kernels.segmented_sparse;
+        const bool is_cm = (shader == attention_cm_pack1_shader || shader == attention_cm_shader);
         std::vector<ncnn::vk_specialization_type> specs(values.size());
         size_t index = 0;
         for (int value : values)
             specs[index++].u32 = value;
+        for (int sparse = 0; sparse <= int(is_cm); sparse++)
         for (int segmented = 0; segmented <= int(kernels.cache != nullptr); segmented++)
         {
             const uint32_t buffers = segmented ? 8 : 4;
-            const uint32_t words = segmented ? 24 : 13;
+            const uint32_t words = (segmented ? 24 : 13) + (sparse ? 5 : 0);
             if (buffers > limits.maxPerStageDescriptorStorageBuffers || buffers > limits.maxDescriptorSetStorageBuffers
                 || 4 * (words + 6) > limits.maxPushConstantsSize)
                 break;
@@ -60,6 +64,8 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
             std::string defines;
             if (segmented)
                 defines += "#define H3_SEGMENTED 1\n";
+            if (sparse)
+                defines += "#define H3_SPARSE 1\n";
             if (const char* pv_skip = std::getenv("H3_PV_SKIP"))
             {
                 const float threshold = std::strtof(pv_skip, nullptr);
@@ -89,7 +95,10 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
             if (pipeline->create(spirv.data(), spirv.size() * sizeof(uint32_t), specs)
                 || pipeline->shader_info().binding_count != int(buffers) || pipeline->shader_info().push_constant_count != int(words))
                 break;
-            (segmented ? split : full) = std::move(pipeline);
+            if (sparse)
+                (segmented ? split_sp : full_sp) = std::move(pipeline);
+            else
+                (segmented ? split : full) = std::move(pipeline);
         }
         if (!full)
             return false;
@@ -472,11 +481,25 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
         &kv.prefix[0], &kv.prefix[1], &kv.reference_audio[0], &kv.reference_audio[1] };
     const size_t count_bindings = segmented ? 8 : 4;
     const size_t base_index = segmented ? 16 : 9;
-    std::vector<ncnn::vk_constant_type> constants(base_index + count_bindings);
+    const size_t sparse_index = base_index + count_bindings;
+    const bool use_sparse = kernels.sparse_window > 0 && kernels.sparse_frame_tokens > 0 && kernels.sparse_video_rows > 0;
+    const auto* pipeline = kernels.pipeline(segmented, kernels.unpack_heads, use_sparse);
+    if (!pipeline)
+        return -1;
+    const bool sparse_active = use_sparse && (pipeline->shader_info().push_constant_count == int(sparse_index + 5));
+    std::vector<ncnn::vk_constant_type> constants(sparse_active ? sparse_index + 5 : sparse_index);
     constants[0].f = scale;
     constants[1].i = q.h;
     constants[2].i = keys;
     constants[8].u32 = 0;
+    if (sparse_active)
+    {
+        constants[sparse_index + 0].i = kernels.sparse_text_rows;
+        constants[sparse_index + 1].i = kernels.sparse_video_rows;
+        constants[sparse_index + 2].i = kernels.sparse_frame_tokens;
+        constants[sparse_index + 3].i = kernels.sparse_window;
+        constants[sparse_index + 4].i = 0;
+    }
     if (segmented)
     {
         constants[9].i = kv.rows.prefix;
@@ -492,14 +515,11 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
         if (!attention_plane(tensor, geometry[i]))
             return -1;
     }
-    const auto* pipeline = kernels.pipeline(segmented, kernels.unpack_heads);
-    if (!pipeline)
-        return -1;
     auto dispatch_limits = attention_dispatch_limits(kernels, device, kernels.unpack_heads);
     std::vector<int> head_counts;
     if (!attention_head_groups(geometry, keys, dispatch_limits, head_counts))
     {
-        pipeline = kernels.pipeline(segmented, 0);
+        pipeline = kernels.pipeline(segmented, 0, sparse_active);
         if (!dispatch_limits.unpack_heads || !pipeline)
             return -1;
         dispatch_limits = attention_dispatch_limits(kernels, device);
@@ -555,6 +575,8 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
             }
             constants[1].i = rows;
             constants[3].i = count;
+            if (sparse_active)
+                constants[sparse_index + 4].i = row + (segmented ? kv.rows.prefix : 0);
             ncnn::VkMat dispatcher;
             dispatcher.w = int((uint64_t(rows) + dispatch_limits.tile - 1) / dispatch_limits.tile * dispatch_limits.threads);
             dispatcher.h = 1;

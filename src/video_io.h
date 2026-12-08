@@ -16,7 +16,8 @@ enum class VideoFormat
 {
     Unknown,
     WebM,
-    Matroska
+    Matroska,
+    RawMatroska
 };
 
 enum VideoStatus

@@ -339,7 +339,7 @@ ncnn::Mat resize_video_latent(const ncnn::Mat& src, int dst_w, int dst_h)
 bool sample_clip(std::string& error, H3ModelSet& models, Component component, ModulationBank& bank,
     const std::vector<float>& video_sigmas, const std::vector<float>& audio_sigmas,
     uint64_t seed, bool shared_keyframes, float draft_scale, int draft_steps_req,
-    const std::string& latent_upscaler, Clip& clip)
+    const std::string& latent_upscaler, int sparse_attn, Clip& clip)
 {
     const auto& workload = clip.workload;
     const int width = workload.width, height = workload.height;
@@ -468,7 +468,7 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
             return false;
         }
         {
-            Transformer draft_transformer(models, component, draft_layout, bank);
+            Transformer draft_transformer(models, component, draft_layout, bank, sparse_attn);
             denoise_start = Clock::now();
             for (int i = 0; i < draft_steps; i++)
             {
@@ -551,7 +551,7 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
     }
 
     {
-        Transformer transformer(models, component, layout, bank);
+        Transformer transformer(models, component, layout, bank, sparse_attn);
         for (int i = start_step; i < total_steps; i++)
         {
             const auto step = Clock::now();
@@ -899,6 +899,22 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
         }
         std::fprintf(stderr, "Selected plan exceeds currently available memory. %s\n", plan.failure.c_str());
     }
+    if (config.strict_vram)
+    {
+        for (size_t i = 0; i < plan.stages.size(); ++i)
+        {
+            const auto& st = plan.stages[i].selected;
+            if (st.paged && (st.host_weights || st.disk_weights))
+            {
+                error = std::string("--strict-vram: ") + component_name(static_cast<Component>(i))
+                    + " requires PCIe weight paging (host " + std::to_string(st.host_weights / kMiB)
+                    + " MiB, disk " + std::to_string(st.disk_weights / kMiB)
+                    + " MiB); reduce resolution/frames or free GPU VRAM";
+                return false;
+            }
+        }
+    }
+    models.set_strict_vram(config.strict_vram);
     models.set_memory_plan(std::move(plan));
     if (config.estimate_memory)
         return true;
@@ -977,7 +993,8 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
             else if (item.joined)
                 std::fprintf(stderr, "FL2VA segment %zu/%zu\n", i + 1, item.clip_count);
             if (!sample_clip(error, models, component, item.banks[clip.bank].data, item.video_sigmas, item.audio_sigmas,
-                    request.seed, item.joined, request.draft_scale, request.draft_steps, request.latent_upscaler, clip))
+                    request.seed, item.joined, request.draft_scale, request.draft_steps, request.latent_upscaler,
+                    request.sparse_attn, clip))
                 return false;
         }
     }

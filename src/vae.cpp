@@ -11,8 +11,8 @@ namespace h3
 {
 namespace
 {
-ncnn::Mat decode_video_tile(
-    std::string& error, const ncnn::Net& net, const ncnn::Mat& video, int start, const TileSpan& x, const TileSpan& y)
+ncnn::Mat decode_video_tile(std::string& error, const ncnn::Net& net, const ncnn::Mat& video, int start,
+    const TileSpan& x, const TileSpan& y, ReusableWorkspace* workspace)
 {
     const int frames = kVaeClipLatents + kVaeTailLatents;
     const int rows = frames * x.size * y.size;
@@ -52,7 +52,7 @@ ncnn::Mat decode_video_tile(
     }
 
     std::vector<ncnn::Mat> outputs;
-    if (!run_model(error, net, { { "in0", input }, { "in1", cosine }, { "in2", sine } }, { "out0" }, outputs))
+    if (!run_model(error, net, { { "in0", input }, { "in1", cosine }, { "in2", sine } }, { "out0" }, outputs, false, workspace))
         return {};
     const ncnn::Mat& patches = outputs[0];
     if (patches.dims != 2 || patches.h != rows || patches.w != 3 * kVaeTemporalScale * kSpatialScale * kSpatialScale)
@@ -109,13 +109,14 @@ bool decode_video(std::string& error, H3ModelSet& models, ncnn::Mat& video, cons
     const int tail_start = kVaeClipLatents * kVaeTemporalScale + kVaeHeadPadding;
     const int clip_length = (kVaeClipLatents + kVaeTailLatents) * kVaeTemporalScale;
     const int chunks = (video.d - kVaeTailLatents) / kVaeClipLatents;
+    auto workspace = make_reusable_workspace(models.device());
     for (int i = 0; i < chunks; i++)
     {
         std::vector<ncnn::Mat> tiles;
         for (const auto& y : vertical)
             for (const auto& x : horizontal)
             {
-                ncnn::Mat tile = decode_video_tile(error, *net, video, i * kVaeClipLatents, x, y);
+                ncnn::Mat tile = decode_video_tile(error, *net, video, i * kVaeClipLatents, x, y, workspace.get());
                 if (tile.empty())
                     return false;
                 tiles.push_back(tile);

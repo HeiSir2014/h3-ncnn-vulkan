@@ -100,6 +100,11 @@ bool load_video_frames(std::string& error, const std::string& path, int max_fram
 
 VideoFormat video_output_format(const std::string& path)
 {
+    std::string lower = path;
+    for (char& c : lower)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (lower.size() >= 8 && lower.compare(lower.size() - 8, 8, ".raw.mkv") == 0)
+        return VideoFormat::RawMatroska;
     auto ext = std::filesystem::u8path(path).extension().string();
     for (char& c : ext)
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -117,7 +122,7 @@ const char* video_error_message(int status)
     case VideoOk:
         return "success";
     case VideoUnsupportedFormat:
-        return "output must end in .webm for lossy or .mkv for lossless video";
+        return "output must end in .webm (VP9), .mkv (lossless VP9), or .raw.mkv (fast uncompressed I420)";
     case VideoInvalidDimensions:
         return "invalid video output dimensions or frame count";
     case VideoInvalidAudio:
@@ -154,8 +159,9 @@ int MediaWriter::open(const std::string& path, int width, int height, int frames
     std::unique_ptr<WebmVideoWriter> writer(new (std::nothrow) WebmVideoWriter);
     if (!writer)
         return VideoAllocationFailed;
-    const int status = writer->open(
-        std::filesystem::u8path(path), format == VideoFormat::Matroska, width, height, frames);
+    const int status = writer->open(std::filesystem::u8path(path),
+        format == VideoFormat::Matroska || format == VideoFormat::RawMatroska, format == VideoFormat::RawMatroska,
+        width, height, frames);
     if (status == VideoOk)
         writer_ = std::move(writer);
     return status;
