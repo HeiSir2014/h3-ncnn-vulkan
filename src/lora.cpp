@@ -195,7 +195,6 @@ public:
             && bytes < patch_->second.front().span.bytes)
         {
             const uint64_t total_q = patch_->second.front().span.bytes;
-            const uint64_t sbytes = total_q - bytes;
             std::vector<uint8_t> combined(total_q);
             if (!base_.read(reinterpret_cast<char*>(combined.data()), total_q)
                 || !merge(patch_->second, combined.data()))
@@ -374,14 +373,16 @@ private:
                                 mx = std::max(mx, vals[i]);
                             }
                             const float sc = (mx > mn) ? (mx - mn) / 15.f : 0.f;
-                            const float inv_sc = (sc > 0.f) ? 1.f / sc : 0.f;
                             row_s[g * 2] = ncnn::float32_to_float16(sc);
                             row_s[g * 2 + 1] = ncnn::float32_to_float16(mn);
+                            const float sc_q = ncnn::float16_to_float32(row_s[g * 2]);
+                            const float mn_q = ncnn::float16_to_float32(row_s[g * 2 + 1]);
+                            const float inv_sc = (sc_q > 0.f) ? 1.f / sc_q : 0.f;
                             uint8_t* gq = row_q + g * 16;
                             for (int p = 0; p < 16; p++)
                             {
-                                const int q0 = std::clamp(int(std::lround((vals[p * 2] - mn) * inv_sc)), 0, 15);
-                                const int q1 = std::clamp(int(std::lround((vals[p * 2 + 1] - mn) * inv_sc)), 0, 15);
+                                const int q0 = std::clamp(int(std::lround((vals[p * 2] - mn_q) * inv_sc)), 0, 15);
+                                const int q1 = std::clamp(int(std::lround((vals[p * 2 + 1] - mn_q) * inv_sc)), 0, 15);
                                 gq[p] = static_cast<uint8_t>(q0 | (q1 << 4));
                             }
                         }
@@ -711,6 +712,8 @@ bool Lora::configure(std::string& error, const std::string& model, bool referenc
             patch.file = &adapter.file;
             patch.cast_bf16 = adapter.pi;
             const bool q4_1_inplace = is_quant && patch.span.tag == 3;
+            if (is_quant && !q4_1_inplace && !patch.up)
+                return fail("full-weight replacement is not supported on quantized layer: " + layer);
             if ((adapter.pika || (is_quant && !q4_1_inplace)) && patch.up)
             {
                 patch.layer = layer;
@@ -729,6 +732,11 @@ bool Lora::configure(std::string& error, const std::string& model, bool referenc
         std::set<std::string> consumed;
         if (adapter.pi)
         {
+            std::string lower_model = model;
+            std::transform(lower_model.begin(), lower_model.end(), lower_model.begin(),
+                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (lower_model.find("turbo") != std::string::npos)
+                return fail("pi-H3 adapters are trained on Base 50-step H3 and cannot be stacked on turbo checkpoints: " + model);
             const std::string pi_base_path = model + "/transformer/pi-h3.safetensors";
             if (std::filesystem::exists(std::filesystem::u8path(pi_base_path)))
             {

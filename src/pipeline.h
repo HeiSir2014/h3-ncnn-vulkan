@@ -65,6 +65,7 @@ struct GenerateRequest
     int md_window = 0;
     int md_overlap = 22;
     std::string md_blend = "pin"; // pin (default, autoregressive clean-history), warmup, or average
+    std::string preview_dir;      // optional directory for 0-VAE live denoising preview PNGs
     uint64_t seed = 42;
     bool persistent_cache = false;
 };

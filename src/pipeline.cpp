@@ -3,6 +3,7 @@
 #include "audio_vae.h"
 #include "condition_tables.h"
 #include "dwd_decoder.h"
+#include "image_io.h"
 #include "latent_upscaler.h"
 #include "lora.h"
 #include "reference_input.h"
@@ -22,6 +23,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <list>
 #include <map>
@@ -362,10 +364,121 @@ ncnn::Mat resize_video_latent(const ncnn::Mat& src, int dst_w, int dst_h)
     return dst;
 }
 
+// Official MiniMax-H3 24x3 latent-to-RGB projection for <3ms 0-VAE live denoising previews.
+constexpr float kH3LatentRgb[24][3] = {
+    { -0.018555f,  0.024344f, -0.017536f },
+    {  0.150164f,  0.137244f,  0.129221f },
+    {  0.027367f, -0.050369f, -0.208606f },
+    { -0.000793f, -0.164622f, -0.323161f },
+    { -0.048556f,  0.013970f, -0.074286f },
+    {  0.011740f,  0.014172f, -0.006906f },
+    {  0.061517f,  0.061212f,  0.110025f },
+    {  0.035321f,  0.086879f,  0.110059f },
+    { -0.017426f,  0.002997f,  0.035356f },
+    {  0.531539f,  0.548819f,  0.624404f },
+    { -0.024968f, -0.040234f, -0.034302f },
+    { -0.032549f, -0.029096f, -0.017221f },
+    {  0.022609f,  0.020286f,  0.050661f },
+    { -0.084001f, -0.038131f, -0.020805f },
+    { -0.018830f,  0.010412f,  0.061120f },
+    {  0.020777f,  0.011196f, -0.030994f },
+    { -0.008390f, -0.012201f, -0.025687f },
+    { -0.013281f, -0.002924f,  0.006331f },
+    {  0.000260f,  0.001833f, -0.011038f },
+    {  0.105471f,  0.100482f,  0.132106f },
+    {  0.016529f,  0.015213f,  0.009999f },
+    { -0.014015f, -0.017438f, -0.019134f },
+    { -0.033787f, -0.009984f, -0.019725f },
+    {  0.004224f,  0.017284f,  0.027196f },
+};
+constexpr float kH3LatentRgbBias[3] = { 0.057426f, -0.022078f, -0.071449f };
+
+void write_latent_preview(const std::string& dir, int step_idx, int total_steps, float sigma,
+    const ncnn::Mat& video, const ncnn::Mat& video_vel, int video_start, int latent_w, int latent_h, int latent_frames)
+{
+    if (dir.empty() || latent_frames <= 0 || latent_w <= 0 || latent_h <= 0)
+        return;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+
+    const int h_tok = latent_h / 2, w_tok = latent_w / 2, hw_tok = h_tok * w_tok;
+    const int vel_offset = video_vel.h - (video.h - video_start);
+    const int sample_t[3] = { 0, latent_frames / 2, latent_frames - 1 };
+    constexpr int kScale = 4;
+    constexpr int kGap = 4;
+    const int pw = latent_w * kScale, ph = latent_h * kScale;
+    const int out_w = pw * 3 + kGap * 2, out_h = ph;
+    std::vector<unsigned char> canvas(size_t(out_w) * out_h * 3, 24);
+    std::vector<float> panel(size_t(latent_w) * latent_h * 3);
+
+    for (int p = 0; p < 3; p++)
+    {
+        const int t = sample_t[p];
+        for (int y = 0; y < latent_h; y++)
+            for (int x = 0; x < latent_w; x++)
+            {
+                const int row_rel = t * hw_tok + (y / 2) * w_tok + (x / 2);
+                const int sub = (y & 1) * 2 + (x & 1);
+                const float* xr = video.row(video_start + row_rel);
+                const float* vr = video_vel.row(vel_offset + row_rel);
+                float r = kH3LatentRgbBias[0], g = kH3LatentRgbBias[1], b = kH3LatentRgbBias[2];
+                for (int c = 0; c < kVideoLatentChannels; c++)
+                {
+                    const float x0 = xr[c * 4 + sub] + sigma * vr[c * 4 + sub];
+                    r += x0 * kH3LatentRgb[c][0];
+                    g += x0 * kH3LatentRgb[c][1];
+                    b += x0 * kH3LatentRgb[c][2];
+                }
+                float* dst = &panel[(size_t(y) * latent_w + x) * 3];
+                dst[0] = std::clamp(r * 0.5f + 0.5f, 0.f, 1.f);
+                dst[1] = std::clamp(g * 0.5f + 0.5f, 0.f, 1.f);
+                dst[2] = std::clamp(b * 0.5f + 0.5f, 0.f, 1.f);
+            }
+        // 4x bilinear upscale into the 3-panel contact strip.
+        const int ox = p * (pw + kGap);
+        for (int dy = 0; dy < ph; dy++)
+        {
+            const float sy = std::clamp((dy + 0.5f) / kScale - 0.5f, 0.f, float(latent_h - 1));
+            const int y0 = int(std::floor(sy)), y1 = std::min(y0 + 1, latent_h - 1);
+            const float wy = sy - y0;
+            for (int dx = 0; dx < pw; dx++)
+            {
+                const float sx = std::clamp((dx + 0.5f) / kScale - 0.5f, 0.f, float(latent_w - 1));
+                const int x0 = int(std::floor(sx)), x1 = std::min(x0 + 1, latent_w - 1);
+                const float wx = sx - x0;
+                const float* c00 = &panel[(size_t(y0) * latent_w + x0) * 3];
+                const float* c10 = &panel[(size_t(y0) * latent_w + x1) * 3];
+                const float* c01 = &panel[(size_t(y1) * latent_w + x0) * 3];
+                const float* c11 = &panel[(size_t(y1) * latent_w + x1) * 3];
+                unsigned char* out = &canvas[(size_t(dy) * out_w + ox + dx) * 3];
+                for (int ch = 0; ch < 3; ch++)
+                {
+                    const float top = c00[ch] + wx * (c10[ch] - c00[ch]);
+                    const float bot = c01[ch] + wx * (c11[ch] - c01[ch]);
+                    out[ch] = static_cast<unsigned char>(std::lround(std::clamp(top + wy * (bot - top), 0.f, 1.f) * 255.f));
+                }
+            }
+        }
+    }
+
+    char fname[64];
+    std::snprintf(fname, sizeof(fname), "step_%02d.png", step_idx);
+    const auto step_p = std::filesystem::path(dir) / fname;
+    const auto tmp_p = std::filesystem::path(dir) / "latest.tmp.png";
+    const auto latest_p = std::filesystem::path(dir) / "latest.png";
+    std::string png_err;
+    if (save_rgb_png(png_err, step_p.string(), canvas.data(), out_w, out_h))
+    {
+        if (save_rgb_png(png_err, tmp_p.string(), canvas.data(), out_w, out_h))
+            std::filesystem::rename(tmp_p, latest_p, ec);
+        std::fprintf(stderr, "[PREVIEW] step=%d/%d sigma=%.4f path=%s\n", step_idx, total_steps, sigma, step_p.string().c_str());
+    }
+}
+
 bool sample_clip(std::string& error, H3ModelSet& models, Component component, ModulationBank& bank,
     const std::vector<float>& video_sigmas, const std::vector<float>& audio_sigmas,
     uint64_t seed, bool shared_keyframes, float draft_scale, int draft_steps_req,
-    const std::string& latent_upscaler, int sparse_attn, Clip& clip)
+    const std::string& latent_upscaler, int sparse_attn, const std::string& preview_dir, Clip& clip)
 {
     const auto& workload = clip.workload;
     const int width = workload.width, height = workload.height;
@@ -969,10 +1082,22 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                 clip.dwd_lt = latent_frames;
             }
 
+            std::string active_preview = preview_dir;
+            if (active_preview.empty())
+            {
+                if (const char* env = std::getenv("NCNN_PREVIEW_DIR"); env && env[0])
+                    active_preview = env;
+            }
+            if (!active_preview.empty())
+            {
+                write_latent_preview(active_preview, i + 1, total_steps, video_sigmas[i], video, video_velocity,
+                    video_start, latent_w, latent_h, latent_frames);
+            }
+
             const size_t count = (size_t)(video.h - video_start) * video.w;
+            const int generated_audio = audio.h - audio_start;
             euler_step(video.row(video_start), video_velocity.row(video_velocity.h - (video.h - video_start)), count,
                 video_sigmas[i], video_sigmas[i + 1]);
-            const int generated_audio = audio.h - audio_start;
             euler_step(audio.row(audio_start), audio_velocity.row(audio_velocity.h - generated_audio),
                 (size_t)audio.w * generated_audio, audio_sigmas[i], audio_sigmas[i + 1]);
             std::fprintf(stderr, "DiT %d/%d %.2f s\n", i + 1, total_steps, elapsed_seconds(step));
@@ -1449,7 +1574,7 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
                 std::fprintf(stderr, "FL2VA segment %zu/%zu\n", i + 1, item.clip_count);
             if (!sample_clip(error, models, component, item.banks[clip.bank].data, item.video_sigmas, item.audio_sigmas,
                     request.seed, item.joined, request.draft_scale, request.draft_steps, request.latent_upscaler,
-                    request.sparse_attn, clip))
+                    request.sparse_attn, request.preview_dir, clip))
                 return false;
         }
     }

@@ -354,9 +354,19 @@ bool decode_dwd_video(std::string& error, H3ModelSet& models, const Lora& lora, 
     }
     // Release DiT core first so we have ~15 GiB free VRAM for the tiny 8-layer DWD head!
     models.release();
+    if (!models.device())
+    {
+        error = "DWD decoder requires a Vulkan GPU device";
+        return false;
+    }
     const int gpu = models.device()->info.device_index();
     auto workspace = make_reusable_workspace(models.device());
 
+    if ((latent_h % 2) != 0 || (latent_w % 2) != 0)
+    {
+        error = "DWD decoder requires even latent spatial dimensions";
+        return false;
+    }
     const int h_tok = latent_h / 2;
     const int w_tok = latent_w / 2;
     const int hw_tok = h_tok * w_tok;
@@ -371,6 +381,11 @@ bool decode_dwd_video(std::string& error, H3ModelSet& models, const Lora& lora, 
     if (!lora.dwd_norm_params(error, final_time, norm_scale, norm_shift))
         return false;
     ncnn::Mat normed(kDiTWidth, final_hidden.h);
+    if (normed.empty())
+    {
+        error = "cannot allocate DWD normed buffer";
+        return false;
+    }
     for (int r = 0; r < final_hidden.h; r++)
     {
         const float* src = final_hidden.row(r);
@@ -406,6 +421,11 @@ bool decode_dwd_video(std::string& error, H3ModelSet& models, const Lora& lora, 
     const int slot_rows = kDwdBlock * HW + kDwdNumGlobal;
 
     ncnn::Mat x(kDwdDim, total_rows);
+    if (x.empty())
+    {
+        error = "cannot allocate DWD feature buffer";
+        return false;
+    }
     x.fill(0.f);
     {
         ncnn::Net expand_net;
@@ -525,6 +545,11 @@ bool decode_dwd_video(std::string& error, H3ModelSet& models, const Lora& lora, 
     ncnn::Mat k_ring(kDwdHeadDim, 2 * slot_rows, kDwdHeads);
     ncnn::Mat v_ring(kDwdHeadDim, 2 * slot_rows, kDwdHeads);
     ncnn::Mat attn_ring(kDwdDim, 2 * slot_rows);
+    if (q_ring.empty() || k_ring.empty() || v_ring.empty() || attn_ring.empty())
+    {
+        error = "cannot allocate DWD attention ring buffers";
+        return false;
+    }
 
     for (int li = 0; li < kDwdLayers; li++)
     {
@@ -617,6 +642,11 @@ bool decode_dwd_video(std::string& error, H3ModelSet& models, const Lora& lora, 
 
     const int out_w = W * kDwdPatch, out_h = H * kDwdPatch;
     ncnn::Mat frame(out_w, out_h, (size_t)3, 3);
+    if (frame.empty())
+    {
+        error = "cannot allocate DWD output frame";
+        return false;
+    }
     const auto emit_patches = [&](const ncnn::Mat& patches, int n_lat, int pt_count) -> bool
     {
         for (int f = 0; f < n_lat; f++)
@@ -637,7 +667,13 @@ bool decode_dwd_video(std::string& error, H3ModelSet& models, const Lora& lora, 
                                 for (int px = 0; px < kDwdPatch; px++)
                                 {
                                     const int ix = wx * kDwdPatch + px;
-                                    const float val = std::clamp(ch[py * kDwdPatch + px] * kColorStd[c] + kColorMean[c], -1.f, 1.f);
+                                    const float raw = ch[py * kDwdPatch + px] * kColorStd[c] + kColorMean[c];
+                                    if (!std::isfinite(raw))
+                                    {
+                                        error = "non-finite DWD decoder output";
+                                        return false;
+                                    }
+                                    const float val = std::clamp(raw, -1.f, 1.f);
                                     dst[(iy * out_w + ix) * 3 + c] = static_cast<unsigned char>(std::lround((val + 1.f) * 127.5f));
                                 }
                             }

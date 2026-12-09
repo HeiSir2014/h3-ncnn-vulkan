@@ -51,6 +51,7 @@ void print_usage()
         "  --md-window N                     Flat-VRAM MultiDiffusion sliding window in video frames (0=off, e.g. 73)\n"
         "  --md-overlap N                    MultiDiffusion overlap in video frames (default: 22)\n"
         "  --md-blend MODE                   Window blend: pin (default, clean-history), warmup, average\n"
+        "  --preview-dir DIR                 save 0-VAE live denoising preview PNGs after each DiT step\n"
         "  --serve                           persistent worker mode reading RUN <argc> jobs from stdin\n"
         "  --kv-cache-mib N                  Vulkan K/V cache ceiling (default: 6144)\n"
         "  --ram-budget MiB                  process RAM budget (0=auto, default)\n"
@@ -213,6 +214,8 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
                 return fail("--md-blend expects pin, warmup, or average");
             request.md_blend = std::string(value);
         }
+        else if (option == "--preview-dir")
+            request.preview_dir = std::string(value);
         else if (option == "--kv-cache-mib")
             config.kv_cache_mib = number<int>(error, value, option);
         else if (option == "--seed" || option == "-r")

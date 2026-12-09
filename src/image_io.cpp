@@ -4,6 +4,9 @@
 #include "png_image.h"
 #include "runtime.h"
 #include "webp_image.h"
+#define STB_IMAGE_WRITE_STATIC
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "ncnn/src/stb_image_write.h"
 
 #include <algorithm>
 #include <cmath>
@@ -252,5 +255,20 @@ ncnn::Mat cover_rgb_image(std::string& error, const ncnn::Mat& image, int width,
     for (int y = 0; y < height; y++)
         std::memcpy(crop.row<unsigned char>(y), scaled.row<unsigned char>(y + top) + left * 3, (size_t)width * 3);
     return crop;
+}
+
+bool save_rgb_png(std::string& error, const std::string& path, const unsigned char* rgb, int width, int height)
+{
+    if (!rgb || width <= 0 || height <= 0)
+    {
+        error = "invalid RGB image for PNG export";
+        return false;
+    }
+    if (!stbi_write_png(path.c_str(), width, height, 3, rgb, width * 3))
+    {
+        error = "cannot write PNG preview: " + path;
+        return false;
+    }
+    return true;
 }
 }
