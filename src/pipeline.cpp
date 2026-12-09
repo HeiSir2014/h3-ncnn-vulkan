@@ -43,6 +43,8 @@ struct Clip
     std::array<ncnn::Mat, 2> waveform;
     int bank = 0;
     int audio_start = 0;
+    int md_window_frames = 0;
+    int md_overlap_frames = 22;
     float dwd_time = 0.f;
     int dwd_lw = 0, dwd_lh = 0, dwd_lt = 0;
 };
@@ -553,6 +555,168 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
         denoise_start = Clock::now();
     }
 
+    const bool use_md = clip.md_window_frames > 0 && workload.frames > clip.md_window_frames && conditions.empty();
+    if (use_md)
+    {
+        const int win_lat = video_latent_frames(clip.md_window_frames);
+        const int win_audio = audio_latent_frames(clip.md_window_frames);
+        const int ov_lat_req = std::max(kVaeClipLatents, video_latent_frames(std::max(kVaeTailFrames + 1, clip.md_overlap_frames)));
+        const int stride_lat = std::max(kVaeClipLatents, ((win_lat - std::min(ov_lat_req, win_lat - kVaeClipLatents)) / kVaeClipLatents) * kVaeClipLatents);
+        const int hw_tok = (latent_h / 2) * (latent_w / 2);
+
+        std::vector<int> win_starts;
+        for (int t0 = 0; t0 + win_lat < latent_frames; t0 += stride_lat)
+            win_starts.push_back(t0);
+        if (win_starts.empty() || win_starts.back() != latent_frames - win_lat)
+            win_starts.push_back(latent_frames - win_lat);
+        const int num_win = (int)win_starts.size();
+
+        std::vector<int> audio_starts(num_win, 0);
+        for (int w = 0; w < num_win; w++)
+        {
+            audio_starts[w] = std::min(audio_frames - win_audio,
+                (int)std::lround((double)win_starts[w] * (audio_frames - win_audio) / std::max(1, latent_frames - win_lat)));
+        }
+
+        std::fprintf(stderr, "Flat-VRAM MultiDiffusion: %d windows x %d frames (%d latents, stride %d latents) for %d total frames\n",
+            num_win, clip.md_window_frames, win_lat, stride_lat, workload.frames);
+
+        std::vector<int> text_tags(layout.tags.begin(), layout.tags.begin() + layout.text_rows);
+        layout = {};
+        TransformerLayout win_layout = make_transformer_layout(
+            std::move(text_tags), conditions, latent_w, latent_h, win_lat, win_audio, reference);
+        Transformer transformer(models, component, win_layout, bank, sparse_attn);
+
+        const int gen_video_rows = latent_frames * hw_tok;
+        const int gen_audio_rows = 2 * audio_frames;
+        ncnn::Mat v_vel_sum(video.w, gen_video_rows);
+        ncnn::Mat a_vel_sum(audio.w, gen_audio_rows);
+        std::vector<float> v_wsum(latent_frames), a_wsum(audio_frames);
+        ncnn::Mat dwd_best;
+        std::vector<float> dwd_best_dist;
+        const bool want_dwd = models.lora() && models.lora()->has_dwd();
+        if (want_dwd)
+        {
+            dwd_best.create(kDiTWidth, gen_video_rows);
+            dwd_best_dist.assign(latent_frames, 1e9f);
+        }
+
+        ncnn::Mat win_video(video.w, win_lat * hw_tok);
+        ncnn::Mat win_audio_mat(audio.w, 2 * win_audio);
+
+        for (int i = start_step; i < total_steps; i++)
+        {
+            const auto step = Clock::now();
+            const float video_time = 1.f - video_sigmas[i], audio_time = 1.f - audio_sigmas[i];
+            const bool capture_dwd = (i + 1 == total_steps) && want_dwd;
+
+            v_vel_sum.fill(0.f);
+            a_vel_sum.fill(0.f);
+            std::fill(v_wsum.begin(), v_wsum.end(), 0.f);
+            std::fill(a_wsum.begin(), a_wsum.end(), 0.f);
+            if (capture_dwd)
+                std::fill(dwd_best_dist.begin(), dwd_best_dist.end(), 1e9f);
+
+            for (int w = 0; w < num_win; w++)
+            {
+                const int t0 = win_starts[w];
+                const int a0 = audio_starts[w];
+                std::memcpy(win_video.data, video.row(video_start + t0 * hw_tok),
+                    size_t(win_lat) * hw_tok * video.w * sizeof(float));
+                std::memcpy(win_audio_mat.row(0), audio.row(audio_start + a0),
+                    size_t(win_audio) * audio.w * sizeof(float));
+                std::memcpy(win_audio_mat.row(win_audio), audio.row(audio_start + audio_frames + a0),
+                    size_t(win_audio) * audio.w * sizeof(float));
+
+                ncnn::Mat v_vel_w, a_vel_w, hidden_w;
+                if (!transformer.predict(error, win_video, win_audio_mat, clip.text, i, video_time, audio_time,
+                        v_vel_w, a_vel_w, capture_dwd ? &hidden_w : nullptr))
+                    return false;
+
+                const int ov_l = (w == 0) ? 0 : (win_starts[w - 1] + win_lat - t0);
+                const int ov_r = (w + 1 == num_win) ? 0 : (t0 + win_lat - win_starts[w + 1]);
+                for (int f = 0; f < win_lat; f++)
+                {
+                    float wt = 1.f;
+                    if (ov_l > 0 && f < ov_l)
+                        wt *= float(f + 1) / float(ov_l + 1);
+                    if (ov_r > 0 && f >= win_lat - ov_r)
+                        wt *= float(win_lat - f) / float(ov_r + 1);
+                    v_wsum[t0 + f] += wt;
+                    const float* src = v_vel_w.row(f * hw_tok);
+                    float* dst = v_vel_sum.row((t0 + f) * hw_tok);
+                    const size_t n = size_t(hw_tok) * video.w;
+                    for (size_t k = 0; k < n; k++)
+                        dst[k] += wt * src[k];
+                    if (capture_dwd)
+                    {
+                        // Nearest-window-center selection for DWD hidden_50 avoids double-exposure ghosting in overlaps.
+                        const float dist = std::abs(float(f) - 0.5f * float(win_lat - 1));
+                        if (dist < dwd_best_dist[t0 + f])
+                        {
+                            dwd_best_dist[t0 + f] = dist;
+                            std::memcpy(dwd_best.row((t0 + f) * hw_tok), hidden_w.row(f * hw_tok),
+                                size_t(hw_tok) * kDiTWidth * sizeof(float));
+                        }
+                    }
+                }
+
+                const int a_ov_l = (w == 0) ? 0 : std::max(0, audio_starts[w - 1] + win_audio - a0);
+                const int a_ov_r = (w + 1 == num_win) ? 0 : std::max(0, a0 + win_audio - audio_starts[w + 1]);
+                for (int af = 0; af < win_audio; af++)
+                {
+                    float wt = 1.f;
+                    if (a_ov_l > 0 && af < a_ov_l)
+                        wt *= float(af + 1) / float(a_ov_l + 1);
+                    if (a_ov_r > 0 && af >= win_audio - a_ov_r)
+                        wt *= float(win_audio - af) / float(a_ov_r + 1);
+                    a_wsum[a0 + af] += wt;
+                    for (int ch = 0; ch < 2; ch++)
+                    {
+                        const float* src = a_vel_w.row(ch * win_audio + af);
+                        float* dst = a_vel_sum.row(ch * audio_frames + a0 + af);
+                        for (int k = 0; k < audio.w; k++)
+                            dst[k] += wt * src[k];
+                    }
+                }
+            }
+
+            for (int f = 0; f < latent_frames; f++)
+            {
+                const float inv_w = 1.f / std::max(1e-6f, v_wsum[f]);
+                float* dst = v_vel_sum.row(f * hw_tok);
+                const size_t n = size_t(hw_tok) * video.w;
+                for (size_t k = 0; k < n; k++)
+                    dst[k] *= inv_w;
+            }
+            for (int af = 0; af < audio_frames; af++)
+            {
+                const float inv_w = 1.f / std::max(1e-6f, a_wsum[af]);
+                for (int ch = 0; ch < 2; ch++)
+                {
+                    float* dst = a_vel_sum.row(ch * audio_frames + af);
+                    for (int k = 0; k < audio.w; k++)
+                        dst[k] *= inv_w;
+                }
+            }
+
+            if (capture_dwd)
+            {
+                clip.dwd_hidden = dwd_best;
+                clip.dwd_time = video_time;
+                clip.dwd_lw = latent_w;
+                clip.dwd_lh = latent_h;
+                clip.dwd_lt = latent_frames;
+            }
+
+            euler_step(video.row(video_start), v_vel_sum.row(0), size_t(gen_video_rows) * video.w,
+                video_sigmas[i], video_sigmas[i + 1]);
+            euler_step(audio.row(audio_start), a_vel_sum.row(0), size_t(gen_audio_rows) * audio.w,
+                audio_sigmas[i], audio_sigmas[i + 1]);
+            std::fprintf(stderr, "DiT[MD %d wins] %d/%d %.2f s\n", num_win, i + 1, total_steps, elapsed_seconds(step));
+        }
+    }
+    else
     {
         Transformer transformer(models, component, layout, bank, sparse_attn);
         for (int i = start_step; i < total_steps; i++)
@@ -727,6 +891,14 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
             if (!bake_only && !frames)
                 return false;
             clips[item.clip_offset + i].workload.frames = frames;
+            if (!bake_only && request.md_window > 0)
+            {
+                const int md_win = aligned_frames(error, request.md_window);
+                if (!md_win)
+                    return false;
+                clips[item.clip_offset + i].md_window_frames = md_win;
+                clips[item.clip_offset + i].md_overlap_frames = request.md_overlap;
+            }
             item.total_frames += frames - 1;
             if (item.total_frames > std::numeric_limits<int>::max())
             {
@@ -894,7 +1066,13 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
     for (auto& clip : clips)
     {
         clip.workload.preprocessing_peak = preprocessing_peak;
-        workloads.push_back(clip.workload);
+        MemoryWorkload planned = clip.workload;
+        if (clip.md_window_frames > 0 && planned.frames > clip.md_window_frames && clip.conditions.empty())
+        {
+            planned.frames = clip.md_window_frames;
+            planned.audio_frames = audio_latent_frames(clip.md_window_frames);
+        }
+        workloads.push_back(planned);
     }
     auto plan = plan_memory(
         error, config.model, device, workloads, config.ram_budget, config.vram_budget, config.estimate_memory, models.attention());

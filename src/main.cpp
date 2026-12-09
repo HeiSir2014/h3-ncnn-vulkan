@@ -48,6 +48,8 @@ void print_usage()
         "  --upscale-size W,H                target pixel dimensions after 3D latent upscaling (multiples of 32)\n"
         "  --upscale-scale VALUE             upscale multiplier for 3D latent upscaler (e.g. 1.5, 2.0)\n"
         "  --sparse-attn N                   Radial block-sparse attention temporal window in latent frames (0=off)\n"
+        "  --md-window N                     Flat-VRAM MultiDiffusion sliding window in video frames (0=off, e.g. 73)\n"
+        "  --md-overlap N                    MultiDiffusion overlap in video frames (default: 22)\n"
         "  --serve                           persistent worker mode reading RUN <argc> jobs from stdin\n"
         "  --kv-cache-mib N                  Vulkan K/V cache ceiling (default: 6144)\n"
         "  --ram-budget MiB                  process RAM budget (0=auto, default)\n"
@@ -200,6 +202,10 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
         }
         else if (option == "--sparse-attn")
             request.sparse_attn = number<int>(error, value, option);
+        else if (option == "--md-window")
+            request.md_window = number<int>(error, value, option);
+        else if (option == "--md-overlap")
+            request.md_overlap = number<int>(error, value, option);
         else if (option == "--kv-cache-mib")
             config.kv_cache_mib = number<int>(error, value, option);
         else if (option == "--seed" || option == "-r")

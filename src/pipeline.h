@@ -62,6 +62,8 @@ struct GenerateRequest
     int upscale_height = 0;
     float upscale_scale = 0.f;
     int sparse_attn = 0;
+    int md_window = 0;
+    int md_overlap = 22;
     uint64_t seed = 42;
     bool persistent_cache = false;
 };
