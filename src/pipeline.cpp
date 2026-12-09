@@ -559,6 +559,13 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
             audio_start += condition.audio.h;
         }
     }
+    std::vector<Condition> md_win0_conditions;
+    if (conditions.size() == 1 && !conditions[0].video.empty() && conditions[0].audio.empty() && !conditions[0].last_frame
+        && clip.md_window_frames > 0 && workload.frames > clip.md_window_frames
+        && (clip.md_blend == "pin" || clip.md_blend == "warmup"))
+    {
+        md_win0_conditions.push_back(conditions[0]);
+    }
     conditions.clear();
     noise.fill(audio.row(audio_start), (size_t)audio.w * (audio.h - audio_start));
 
@@ -689,7 +696,8 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
         denoise_start = Clock::now();
     }
 
-    const bool use_md = clip.md_window_frames > 0 && workload.frames > clip.md_window_frames && conditions.empty();
+    const bool can_md = (video_start == 0 && audio_start == 0) || !md_win0_conditions.empty();
+    const bool use_md = clip.md_window_frames > 0 && workload.frames > clip.md_window_frames && can_md;
     if (use_md)
     {
         const int win_lat = video_latent_frames(clip.md_window_frames);
@@ -763,8 +771,61 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                 const int ov_l = (w == 0) ? 0 : (win_starts[w - 1] + win_lat - t0);
                 const int a_ov_l = (w == 0) ? 0 : std::max(0, audio_starts[w - 1] + win_audio - a0);
                 const int b_idx = beat_for_win(w);
-                auto& transformer = *beat_transformers[b_idx];
                 const ncnn::Mat& beat_text = text_for_beat(b_idx);
+                const bool use_win0_cond = (w == 0 && !md_win0_conditions.empty());
+
+                if (use_win0_cond)
+                {
+                    const auto& tags0 = num_beats > 0 ? clip.md_prompts[b_idx].tags : base_tags;
+                    auto win0_layout = make_transformer_layout(
+                        tags0, md_win0_conditions, latent_w, latent_h, win_lat, win_audio, reference);
+                    Transformer win0_transformer(models, component, win0_layout, bank, sparse_attn);
+                    ncnn::Mat win0_video(video.w, video_start + win_lat * hw_tok);
+                    std::memcpy(win0_video.row(0), video.row(0), size_t(video_start) * video.w * sizeof(float));
+                    std::memcpy(win0_video.row(video_start), video.row(video_start),
+                        size_t(win_lat) * hw_tok * video.w * sizeof(float));
+                    std::memcpy(win_audio_mat.row(0), audio.row(audio_start + a0),
+                        size_t(win_audio) * audio.w * sizeof(float));
+                    std::memcpy(win_audio_mat.row(win_audio), audio.row(audio_start + audio_frames + a0),
+                        size_t(win_audio) * audio.w * sizeof(float));
+
+                    for (int i = start_step; i < seq_end; i++)
+                    {
+                        const float video_time = 1.f - video_sigmas[i], audio_time = 1.f - audio_sigmas[i];
+                        const bool capture_dwd = (!is_warmup) && (i + 1 == total_steps) && want_dwd;
+                        ncnn::Mat v_vel_w, a_vel_w, hidden_w;
+                        if (!win0_transformer.predict(error, win0_video, win_audio_mat, beat_text, i, video_time, audio_time,
+                                v_vel_w, a_vel_w, capture_dwd ? &hidden_w : nullptr))
+                            return false;
+                        const int v_off = v_vel_w.h - win_lat * hw_tok;
+                        euler_step(win0_video.row(video_start), v_vel_w.row(v_off),
+                            size_t(win_lat) * hw_tok * video.w, video_sigmas[i], video_sigmas[i + 1]);
+                        euler_step(win_audio_mat.row(0), a_vel_w.row(a_vel_w.h - 2 * win_audio),
+                            size_t(2 * win_audio) * audio.w, audio_sigmas[i], audio_sigmas[i + 1]);
+                        if (capture_dwd)
+                        {
+                            const int h_off = hidden_w.h - win_lat * hw_tok;
+                            std::memcpy(clip.dwd_hidden.row(0), hidden_w.row(h_off),
+                                size_t(win_lat) * hw_tok * kDiTWidth * sizeof(float));
+                            clip.dwd_time = video_time;
+                            clip.dwd_lw = latent_w;
+                            clip.dwd_lh = latent_h;
+                            clip.dwd_lt = latent_frames;
+                        }
+                    }
+                    std::memcpy(video.row(video_start), win0_video.row(video_start),
+                        size_t(win_lat) * hw_tok * video.w * sizeof(float));
+                    for (int ch = 0; ch < 2; ch++)
+                    {
+                        std::memcpy(audio.row(audio_start + ch * audio_frames + a0), win_audio_mat.row(ch * win_audio),
+                            size_t(win_audio) * audio.w * sizeof(float));
+                    }
+                    std::fprintf(stderr, "DiT[MD %s win %d/%d (fl2va-cond), beat %d/%d] %.2f s\n",
+                        clip.md_blend.c_str(), w + 1, num_win, b_idx + 1, beat_count, elapsed_seconds(win_start_t));
+                    continue;
+                }
+
+                auto& transformer = *beat_transformers[b_idx];
 
                 std::memcpy(win_video.data, video.row(video_start + t0 * hw_tok),
                     size_t(win_lat) * hw_tok * video.w * sizeof(float));
@@ -1383,7 +1444,10 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
                 if (!error.empty())
                     return false;
                 workload.text_rows = (int)prompt.ids.size();
-                if (clip.md_window_frames > 0 && frames > clip.md_window_frames && conditions.empty())
+                const bool md_cond_ok = conditions.empty()
+                    || (conditions.size() == 1 && !conditions[0].frames.empty() && conditions[0].samples[0].empty()
+                        && !conditions[0].last_frame && (clip.md_blend == "pin" || clip.md_blend == "warmup"));
+                if (clip.md_window_frames > 0 && frames > clip.md_window_frames && md_cond_ok)
                 {
                     if (clip.md_blend != "average")
                     {
@@ -1458,7 +1522,10 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
     {
         clip.workload.preprocessing_peak = preprocessing_peak;
         MemoryWorkload planned = clip.workload;
-        if (clip.md_window_frames > 0 && planned.frames > clip.md_window_frames && clip.conditions.empty())
+        const bool md_cond_ok = clip.conditions.empty()
+            || (clip.conditions.size() == 1 && !clip.conditions[0].frames.empty() && clip.conditions[0].samples[0].empty()
+                && !clip.conditions[0].last_frame && (clip.md_blend == "pin" || clip.md_blend == "warmup"));
+        if (clip.md_window_frames > 0 && planned.frames > clip.md_window_frames && md_cond_ok)
         {
             planned.frames = clip.md_window_frames;
             planned.audio_frames = audio_latent_frames(clip.md_window_frames);
