@@ -350,9 +350,100 @@ bool fusable_ffn(const std::vector<MemoryNode>& nodes, size_t i)
         && nodes[i + 3].parameters == std::map<int, std::string> { { 0, "2" } }
         && ffn_projection(nodes[i + 4], kDiTWidth, kDiTFfnWidth);
 }
+bool is_headgroup_qkv_gemm(const MemoryNode& node)
+{
+    if (node.type != "QuantGemm" || node.inputs.size() != 1 || node.outputs.size() != 1)
+        return false;
+    const auto qt = node.parameters.find(0);
+    const auto n = node.parameters.find(1);
+    const auto k = node.parameters.find(2);
+    if (qt == node.parameters.end() || n == node.parameters.end() || k == node.parameters.end())
+        return false;
+    return (qt->second == "5" || qt->second == "6")
+        && n->second == std::to_string(kDiTHeads * kDiTHeadWidth)
+        && k->second == std::to_string(kDiTWidth);
 }
 
-void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool rough, int ffn_rows, int keep_weights, bool segmented, bool pack_kv)
+bool match_headgroup_attention(const std::vector<MemoryNode>& nodes, size_t i,
+    const std::map<std::string, size_t>& consumers)
+{
+    if (i + 20 >= nodes.size())
+        return false;
+    const auto& split = nodes[i];
+    if (split.type != "Split" || split.inputs.size() != 1 || split.outputs.size() != 3)
+        return false;
+    const auto& q_gemm = nodes[i + 1];
+    const auto& q_resh = nodes[i + 2];
+    const auto& q_norm = nodes[i + 3];
+    const auto& q_perm = nodes[i + 4];
+    const auto& k_gemm = nodes[i + 5];
+    const auto& k_resh = nodes[i + 6];
+    const auto& k_norm = nodes[i + 7];
+    const auto& k_perm = nodes[i + 8];
+    const auto& v_gemm = nodes[i + 9];
+    const auto& v_resh = nodes[i + 10];
+    const auto& v_perm = nodes[i + 11];
+    const auto& q_slice = nodes[i + 12];
+    const auto& q_rope = nodes[i + 13];
+    const auto& q_cat = nodes[i + 14];
+    const auto& k_slice = nodes[i + 15];
+    const auto& k_rope = nodes[i + 16];
+    const auto& k_cat = nodes[i + 17];
+    const auto& sdpa = nodes[i + 18];
+    const auto& out_perm = nodes[i + 19];
+    const auto& out_resh = nodes[i + 20];
+
+    if (!is_headgroup_qkv_gemm(q_gemm) || !is_headgroup_qkv_gemm(k_gemm) || !is_headgroup_qkv_gemm(v_gemm))
+        return false;
+    // Verify q/k/v each consume one distinct branch of split
+    std::vector<std::string> split_outs = split.outputs;
+    std::vector<std::string> gemm_ins = { q_gemm.inputs[0], k_gemm.inputs[0], v_gemm.inputs[0] };
+    std::sort(split_outs.begin(), split_outs.end());
+    std::sort(gemm_ins.begin(), gemm_ins.end());
+    if (split_outs != gemm_ins)
+        return false;
+
+    const std::map<int, std::string> resh_heads { { 6, "128,56,0h" } };
+    const std::map<int, std::string> resh_out { { 6, "7168,0c" } };
+    const std::map<int, std::string> perm_axis2 { { 0, "2" } };
+    const std::map<int, std::string> slice_96 { { -23300, "2,96,-233" }, { 1, "2" } };
+
+    if (q_resh.type != "Reshape" || q_resh.inputs != q_gemm.outputs || q_resh.parameters != resh_heads) return false;
+    if (q_norm.type != "RMSNorm" || q_norm.inputs != q_resh.outputs || q_norm.outputs.size() != 1) return false;
+    if (q_perm.type != "Permute" || q_perm.inputs != q_norm.outputs || q_perm.parameters != perm_axis2) return false;
+
+    if (k_resh.type != "Reshape" || k_resh.inputs != k_gemm.outputs || k_resh.parameters != resh_heads) return false;
+    if (k_norm.type != "RMSNorm" || k_norm.inputs != k_resh.outputs || k_norm.outputs.size() != 1) return false;
+    if (k_perm.type != "Permute" || k_perm.inputs != k_norm.outputs || k_perm.parameters != perm_axis2) return false;
+
+    if (v_resh.type != "Reshape" || v_resh.inputs != v_gemm.outputs || v_resh.parameters != resh_heads) return false;
+    if (v_perm.type != "Permute" || v_perm.inputs != v_resh.outputs || v_perm.parameters != perm_axis2) return false;
+
+    if (q_slice.type != "Slice" || q_slice.inputs != q_perm.outputs || q_slice.outputs.size() != 2 || q_slice.parameters != slice_96) return false;
+    if (q_rope.type != "RotaryEmbed" || q_rope.inputs.size() != 3 || q_rope.inputs[0] != q_slice.outputs[0] || q_rope.outputs.size() != 1) return false;
+    if (q_cat.type != "Concat" || q_cat.inputs != std::vector<std::string> { q_rope.outputs[0], q_slice.outputs[1] } || q_cat.parameters != perm_axis2) return false;
+
+    if (k_slice.type != "Slice" || k_slice.inputs != k_perm.outputs || k_slice.outputs.size() != 2 || k_slice.parameters != slice_96) return false;
+    if (k_rope.type != "RotaryEmbed" || k_rope.inputs.size() != 3 || k_rope.inputs[0] != k_slice.outputs[0] || k_rope.outputs.size() != 1) return false;
+    if (k_cat.type != "Concat" || k_cat.inputs != std::vector<std::string> { k_rope.outputs[0], k_slice.outputs[1] } || k_cat.parameters != perm_axis2) return false;
+
+    if (!tiled_attention(sdpa) || sdpa.inputs != std::vector<std::string> { q_cat.outputs[0], k_cat.outputs[0], v_perm.outputs[0] }) return false;
+    if (out_perm.type != "Permute" || out_perm.inputs != sdpa.outputs || out_perm.parameters != perm_axis2) return false;
+    if (out_resh.type != "Reshape" || out_resh.inputs != out_perm.outputs || out_resh.outputs.size() != 1 || out_resh.parameters != resh_out) return false;
+
+    // Ensure no intermediate blob in [i..i+19] is consumed outside this region
+    for (size_t j = 0; j < 20; j++)
+        for (const auto& out : nodes[i + j].outputs)
+        {
+            const auto it = consumers.find(out);
+            if (it == consumers.end() || it->second != 1)
+                return false;
+        }
+    return true;
+}
+}
+
+void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool rough, int ffn_rows, int keep_weights, bool segmented, bool pack_kv, bool headgroup_qkv)
 {
     if (rough)
     {
@@ -360,9 +451,6 @@ void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool roug
         if (!error.empty())
             return;
     }
-
-    if (pack_kv)
-        pack_attention_inputs(graph);
 
     std::vector<MemoryNode> source;
     source.swap(graph.nodes);
@@ -373,6 +461,51 @@ void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool roug
             consumers[input]++;
     for (size_t i = 0; i < source.size();)
     {
+        if (headgroup_qkv && !rough && match_headgroup_attention(source, i, consumers))
+        {
+            const std::string x_blob = source[i].inputs[0];
+            const std::string cos_blob = source[i + 13].inputs[1];
+            const std::string sin_blob = source[i + 13].inputs[2];
+            const std::string out_blob = source[i + 20].outputs[0];
+            const std::string hg_name = source[i + 18].name + "_hg";
+
+            auto emit_weight_holder = [&](MemoryNode&& holder, const char* tag) -> size_t
+            {
+                const std::string din = hg_name + "_" + tag + "_in";
+                const std::string dout = hg_name + "_" + tag + "_out";
+                append_node(graph, { "Input", din, {}, { din }, {}, {} });
+                holder.inputs = { din };
+                holder.outputs = { dout };
+                const size_t idx = graph.nodes.size();
+                append_node(graph, std::move(holder));
+                return idx;
+            };
+
+            // Preserve exact .bin weight order: q_gemm, q_norm, k_gemm, k_norm, v_gemm
+            const size_t q_gemm_idx = emit_weight_holder(std::move(source[i + 1]), "qg");
+            const size_t q_norm_idx = emit_weight_holder(std::move(source[i + 3]), "qn");
+            const size_t k_gemm_idx = emit_weight_holder(std::move(source[i + 5]), "kg");
+            const size_t k_norm_idx = emit_weight_holder(std::move(source[i + 7]), "kn");
+            const size_t v_gemm_idx = emit_weight_holder(std::move(source[i + 9]), "vg");
+
+            append_node(graph, {
+                "H3HeadGroupAttention",
+                hg_name,
+                { x_blob, cos_blob, sin_blob },
+                { out_blob },
+                {
+                    { 0, std::to_string(q_gemm_idx) },
+                    { 1, std::to_string(k_gemm_idx) },
+                    { 2, std::to_string(v_gemm_idx) },
+                    { 3, std::to_string(q_norm_idx) },
+                    { 4, std::to_string(k_norm_idx) },
+                    { 5, std::to_string(kDiTHeads) },
+                },
+                {}
+            });
+            i += 21;
+            continue;
+        }
         auto& node = source[i];
         if (tiled_attention(node))
             node.type = "H3AttentionTiles";
@@ -415,6 +548,9 @@ void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool roug
             append_node(graph, std::move(source[i++]));
         append_node(graph, std::move(tile));
     }
+
+    if (pack_kv)
+        pack_attention_inputs(graph);
 }
 
 std::string graph_param(const MemoryGraph& graph)

@@ -36,6 +36,7 @@ add_executable(h3-ncnn-vulkan
     scheduler.cpp
     attention_layout.cpp
     attention_tiles.cpp
+    headgroup_attention.cpp
     transformer_tiles.cpp
     transformer.cpp
     quant_gemm.cpp

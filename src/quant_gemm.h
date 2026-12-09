@@ -21,6 +21,13 @@ public:
     int destroy_pipeline(const ncnn::Option& opt) override;
     int upload_model(ncnn::VkTransfer& cmd, const ncnn::Option& opt) override;
     int forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, ncnn::VkCompute& cmd, const ncnn::Option& opt) const override;
+    bool supports_headgroup_slice() const { return use_w4a8_int8_ || use_w8a8_int8_; }
+    int output_width() const { return N_; }
+    int input_width() const { return K_; }
+    int quantize_activation(const ncnn::VkMat& bottom_blob, ncnn::VkMat& act_i8, ncnn::VkMat& act_scale,
+        ncnn::VkCompute& cmd, const ncnn::Option& opt) const;
+    int forward_slice_quantized(const ncnn::VkMat& act_i8, const ncnn::VkMat& act_scale, ncnn::VkMat& top_blob,
+        int M, int elempack, int n_offset, int n_count, ncnn::VkCompute& cmd, const ncnn::Option& opt) const;
 #endif
 
 private:

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "shape_memory.h"
 #include "attention_tiles.h"
+#include "headgroup_attention.h"
 #include "h3_config.h"
 #include "h3ffn.h"
 #include "transformer_tiles.h"
@@ -889,6 +890,16 @@ private:
         }
         if (node.type == "ResourceImageRows")
             return { first };
+        if (node.type == "H3HeadGroupAttention")
+        {
+            const uint64_t heads = static_cast<uint64_t>(get(5, kDiTHeads));
+            const uint64_t rows = checked_at(error, first.dimensions, 1);
+            if (!error.empty())
+                return {};
+            auto result = make({ heads * kDiTHeadWidth, rows }, false);
+            result.packing = first.packing;
+            return { result };
+        }
         if (node.type == "SDPA" || node.type == "H3AttentionTiles")
         {
             auto result = make({ checked_at(error, input, 2).dimensions[0], checked_at(error, first.dimensions, 1),
@@ -1482,7 +1493,7 @@ private:
             for (size_t i = 0; i < input_shapes.size(); i++)
             {
                 auto desired = node.type == "Gemm" || node.type == "H3AttentionTiles" || node.type == "H3FFN"
-                    || node.type == "H3AttentionLayout"
+                    || node.type == "H3AttentionLayout" || node.type == "H3HeadGroupAttention"
                     ? input_shapes[i] : input_shapes[i].packed(node.type != "SDPA");
                 if (layout_.bf16 && (node.integer(error, 31) & 4) && node.type != "Packing")
                     desired.scalar_bytes = 4;
@@ -1500,7 +1511,50 @@ private:
                 }
             }
         std::vector<Value> result;
-        if (layout_.gpu && !request_.external_operators && (node.type == "SDPA" || node.type == "H3AttentionTiles"))
+        if (layout_.gpu && !request_.external_operators && node.type == "H3HeadGroupAttention")
+        {
+            const auto& x = checked_at(error, input_shapes, 0);
+            if (!error.empty())
+                return;
+            const uint64_t T = checked_at(error, x.dimensions, 1);
+            const uint64_t K = checked_at(error, x.dimensions, 0);
+            const uint64_t heads = static_cast<uint64_t>(node.integer(error, 5, kDiTHeads));
+            if (!error.empty())
+                return;
+            const uint64_t G = static_cast<uint64_t>(choose_head_group_size(static_cast<int>(heads), static_cast<int>(T)));
+            const uint32_t scalar = layout_.bf16 ? 2 : 4;
+            auto out_shape = shape({ heads * kDiTHeadWidth, T }, scalar, false);
+            out_shape.packing = x.packing;
+            result.push_back(allocate(error, out_shape, node.name));
+            if (!error.empty())
+                return;
+
+            std::vector<Value> scratch;
+            auto add_scratch = [&](MemoryShape s, const char* label)
+            {
+                if (!error.empty())
+                    return;
+                scratch.push_back(allocate(error, std::move(s), node.name + label));
+            };
+            auto raw_g = shape({ G * kDiTHeadWidth, T }, scalar, false);
+            raw_g.packing = x.packing;
+            add_scratch(raw_g, " raw_g");
+            add_scratch(shape({ kDiTHeadWidth, T, G }, scalar, false), " q_g");
+            add_scratch(shape({ kDiTHeadWidth, T, G }, scalar, false), " k_g");
+            add_scratch(shape({ kDiTHeadWidth, T, G }, scalar, false), " v_g");
+            add_scratch(shape({ kDiTHeadWidth, T, G }, scalar, false), " attn_g");
+            const int act_copies = (T <= 18000) ? 3 : 1;
+            for (int c = 0; c < act_copies; c++)
+            {
+                add_scratch(shape({ K, T }, 1, false), " act_i8");
+                add_scratch(shape({ T }, 4, false), " act_scale");
+            }
+            for (const auto& s : scratch)
+                release(error, s);
+            if (!error.empty())
+                return;
+        }
+        else if (layout_.gpu && !request_.external_operators && (node.type == "SDPA" || node.type == "H3AttentionTiles"))
         {
             gpu_attention(error, node, input_shapes, result);
             if (!error.empty())

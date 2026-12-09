@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "memory_budget.h"
 #include "attention_tiles.h"
+#include "headgroup_attention.h"
 #include "runtime.h"
 #include "h3_config.h"
 #include "lora.h"
@@ -727,8 +728,9 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
         MemoryGraph inventory = *graph;
         if (component == Component::TransformerCore || component == Component::ReferenceTransformerCore)
         {
+            const bool headgroup_qkv = !requests[i].front().rough && !lora && attention && device_supports_headgroup_qkv(device);
             prepare_transformer_graph(error, inventory, requests[i].front().rough, 1024, 3, attention && attention->pipeline(true, unpack_heads),
-                attention && attention->pack_keys_values());
+                attention && attention->pack_keys_values(), headgroup_qkv);
             if (!error.empty())
                 return {};
         }

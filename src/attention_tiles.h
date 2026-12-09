@@ -9,7 +9,10 @@
 namespace ncnn
 {
 class Net;
+class Option;
 class Pipeline;
+class VkCompute;
+class VkMat;
 class VulkanDevice;
 }
 
@@ -87,6 +90,9 @@ bool attention_head_groups(const std::vector<AttentionPlane>& planes, int keys, 
     std::vector<int>& head_counts);
 
 void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevice* device);
+int run_direct_attention_group(const AttentionKernels& kernels, const ncnn::VulkanDevice* device,
+    const ncnn::VkMat& q, const ncnn::VkMat& k, const ncnn::VkMat& v, ncnn::VkMat& output,
+    int num_heads, ncnn::VkCompute& cmd, const ncnn::Option& opt, float scale);
 bool direct_attention_plane(uint64_t width, uint64_t heads, uint64_t batch, size_t scalar_bytes, unsigned pack);
 AttentionTile attention_tile(int queries, int keys, int heads, size_t scalar_bytes, bool flash, bool packed);
 bool register_attention_tiles(ncnn::Net& net, AttentionKernels* kernels = nullptr);

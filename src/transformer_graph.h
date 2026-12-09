@@ -6,6 +6,6 @@
 namespace h3
 {
 void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool rough, int ffn_rows = 1024,
-    int keep_weights = 3, bool segmented = false, bool pack_kv = false);
+    int keep_weights = 3, bool segmented = false, bool pack_kv = false, bool headgroup_qkv = false);
 std::string graph_param(const MemoryGraph& graph);
 }

@@ -763,6 +763,83 @@ ncnn::Layer* create_attention_tiles(void* kernels)
 }
 }
 
+int run_direct_attention_group(const AttentionKernels& kernels, const ncnn::VulkanDevice* device,
+    const ncnn::VkMat& q, const ncnn::VkMat& k, const ncnn::VkMat& v, ncnn::VkMat& output,
+    int num_heads, ncnn::VkCompute& cmd, const ncnn::Option& opt, float scale)
+{
+    if (!device || num_heads <= 0 || q.elempack != 1 || k.elempack != 1 || v.elempack != 1
+        || q.c != num_heads || k.c != num_heads || v.c != num_heads)
+        return -1;
+    if (output.empty() || output.w != kDiTHeadWidth || output.h != q.h || output.c != num_heads || output.elempack != 1)
+    {
+        output.create(kDiTHeadWidth, q.h, num_heads, size_t(2), 1, opt.workspace_vkallocator);
+        if (output.empty())
+            return -100;
+    }
+
+    const int keys = k.h;
+    const bool use_sparse = kernels.sparse_window > 0 && kernels.sparse_frame_tokens > 0 && kernels.sparse_video_rows > 0;
+    const auto* pipeline = kernels.pipeline(false, 1, use_sparse);
+    if (!pipeline)
+        return -1;
+    const bool sparse_active = use_sparse && (pipeline->shader_info().push_constant_count == 18);
+    std::vector<ncnn::vk_constant_type> constants(sparse_active ? 18 : 13);
+    constants[0].f = scale;
+    constants[1].i = q.h;
+    constants[2].i = keys;
+    constants[3].i = num_heads;
+    constants[8].u32 = 0;
+    if (sparse_active)
+    {
+        constants[13].i = kernels.sparse_text_rows;
+        constants[14].i = kernels.sparse_video_rows;
+        constants[15].i = kernels.sparse_frame_tokens;
+        constants[16].i = kernels.sparse_window;
+        constants[17].i = 0;
+    }
+
+    const ncnn::VkMat* planes[4] = { &q, &k, &v, &output };
+    std::vector<AttentionPlane> geometry(4);
+    for (int i = 0; i < 4; i++)
+    {
+        if (!attention_plane(*planes[i], geometry[i]))
+            return -1;
+        constants[4 + i].i = int(planes[i]->cstep);
+    }
+
+    auto dispatch_limits = attention_dispatch_limits(kernels, device, 1);
+    std::array<AttentionBinding, 8> ranges;
+    std::vector<ncnn::VkMat> bindings(4);
+    for (int row = 0; row < q.h;)
+    {
+        const int rows = attention_window(geometry, keys, dispatch_limits, 0, num_heads, row, ranges);
+        if (!rows)
+            return -1;
+        for (int i = 0; i < 4; i++)
+        {
+            auto& view = bindings[i];
+            view = *planes[i];
+            view.offset = size_t(ranges[i].offset);
+            view.h = ranges[i].rows;
+            view.c = num_heads;
+            view.nstep = size_t(ranges[i].bytes) / view.elemsize;
+            constants[9 + i].u32 = ranges[i].base;
+        }
+        constants[1].i = rows;
+        if (sparse_active)
+            constants[17].i = row;
+        ncnn::VkMat dispatcher;
+        dispatcher.w = int((uint64_t(rows) + dispatch_limits.tile - 1) / dispatch_limits.tile * dispatch_limits.threads);
+        dispatcher.h = 1;
+        dispatcher.c = num_heads;
+        cmd.record_pipeline(pipeline, bindings, constants, dispatcher);
+        row += rows;
+        if (row < q.h && (cmd.submit_and_wait() || cmd.reset()))
+            return -1;
+    }
+    return 0;
+}
+
 bool register_attention_tiles(ncnn::Net& net, AttentionKernels* kernels)
 {
     return net.register_custom_layer("H3AttentionTiles", create_attention_tiles, nullptr, kernels) == 0;

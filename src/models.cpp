@@ -4,6 +4,7 @@
 #include "lora.h"
 #include "reference_kv.h"
 #include "attention_tiles.h"
+#include "headgroup_attention.h"
 #include "transformer_graph.h"
 #include "transformer_tiles.h"
 #include "snake.h"
@@ -229,8 +230,9 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
                 error = "cannot register transformer tiles";
                 return nullptr;
             }
+            const bool headgroup_qkv = !rough && !lora_ && attention && device_supports_headgroup_qkv(device());
             prepare_transformer_graph(error, graph, rough, plan.ffn_rows, plan.ffn_keep_weights, attention && attention->pipeline(true, attention->unpack_heads),
-                attention && attention->pack_keys_values());
+                attention && attention->pack_keys_values(), headgroup_qkv);
             if (!error.empty())
                 return nullptr;
         }

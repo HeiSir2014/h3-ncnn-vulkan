@@ -1438,6 +1438,7 @@ layout (push_constant) uniform parameter
     int M;
     int N;
     int K;
+    int n_offset;
 } p;
 
 shared uint A_tile[64 * 20];
@@ -1491,7 +1492,7 @@ void main()
             const int vcol = idx & 3;
             const int gn = block_n + row;
             const int dst = row * 20 + (vcol << 2);
-            const uvec4 v = (gn < p.N) ? qdata_data[gn * k_v4_stride + k_v4_base + vcol] : uvec4(0u);
+            const uvec4 v = (gn < p.N) ? qdata_data[(p.n_offset + gn) * k_v4_stride + k_v4_base + vcol] : uvec4(0u);
             B_tile[dst + 0] = v.x;
             B_tile[dst + 1] = v.y;
             B_tile[dst + 2] = v.z;
@@ -1548,7 +1549,7 @@ void main()
             if (gmb < M4 && gn < p.N) { \
                 const int c_off = sg_base + (rb << 6) + col; \
                 const int gm0 = gmb << 2; \
-                const float sw = w_scale_data[gn]; \
+                const float sw = w_scale_data[p.n_offset + gn]; \
                 const float v0 = float(C_scratch[c_off])      * act_scale_data[gm0 + 0] * sw; \
                 const float v1 = float(C_scratch[c_off + 16]) * act_scale_data[gm0 + 1] * sw; \
                 const float v2 = float(C_scratch[c_off + 32]) * act_scale_data[gm0 + 2] * sw; \
@@ -1566,7 +1567,7 @@ void main()
             const int gm = base_m + (MOFF) + (li >> 4); \
             const int gn = base_n + (NOFF) + (li & 15); \
             if (gm < p.M && gn < p.N) { \
-                const float val = float(C_scratch[sg_base + li]) * act_scale_data[gm] * w_scale_data[gn]; \
+                const float val = float(C_scratch[sg_base + li]) * act_scale_data[gm] * w_scale_data[p.n_offset + gn]; \
                 buffer_st1(top_blob_data, gm * p.N + gn, afp(val)); \
             } \
         } \
@@ -1608,6 +1609,7 @@ layout (push_constant) uniform parameter
     int M;
     int N;
     int K;
+    int n_offset;
 } p;
 
 shared uint A_tile[64 * 20];
@@ -1679,7 +1681,7 @@ void main()
             const int dst = row * 20 + (gloc << 3);
             if (gn < p.N)
             {
-                const int g_idx = gn * groups_per_row + g_base + gloc;
+                const int g_idx = (p.n_offset + gn) * groups_per_row + g_base + gloc;
                 const uvec4 qv = qdata_data[g_idx];
                 const int ss = int((sub_scales_data[g_idx >> 2] >> ((g_idx & 3) * 8)) & 0xFFu);
                 uint lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
@@ -1759,7 +1761,7 @@ void main()
             if (gmb < M4 && gn < p.N) { \
                 const int c_off = sg_base + (rb << 6) + col; \
                 const int gm0 = gmb << 2; \
-                const float sw = w_scale_data[gn]; \
+                const float sw = w_scale_data[p.n_offset + gn]; \
                 const float v0 = float(C_scratch[c_off])      * act_scale_data[gm0 + 0] * sw; \
                 const float v1 = float(C_scratch[c_off + 16]) * act_scale_data[gm0 + 1] * sw; \
                 const float v2 = float(C_scratch[c_off + 32]) * act_scale_data[gm0 + 2] * sw; \
@@ -1777,7 +1779,7 @@ void main()
             const int gm = base_m + (MOFF) + (li >> 4); \
             const int gn = base_n + (NOFF) + (li & 15); \
             if (gm < p.M && gn < p.N) { \
-                const float val = float(C_scratch[sg_base + li]) * act_scale_data[gm] * w_scale_data[gn]; \
+                const float val = float(C_scratch[sg_base + li]) * act_scale_data[gm] * w_scale_data[p.n_offset + gn]; \
                 buffer_st1(top_blob_data, gm * p.N + gn, afp(val)); \
             } \
         } \
@@ -3221,10 +3223,11 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
         if (use_w4a8_int8_)
             bindings[5] = sub_scales_vk_;
 
-        std::vector<ncnn::vk_constant_type> constants(3);
+        std::vector<ncnn::vk_constant_type> constants(4);
         constants[0].i = M;
         constants[1].i = N_;
         constants[2].i = K_;
+        constants[3].i = 0;
 
         ncnn::VkMat dispatcher;
         dispatcher.w = ((N_ + 127) / 128) * 128;
@@ -3312,6 +3315,90 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
         dispatcher.c = 1;
     }
 
+    cmd.record_pipeline(pipe, bindings, constants, dispatcher);
+    return 0;
+}
+
+int QuantGemm::quantize_activation(const ncnn::VkMat& bottom_blob, ncnn::VkMat& act_i8, ncnn::VkMat& act_scale,
+    ncnn::VkCompute& cmd, const ncnn::Option& opt) const
+{
+    if (!use_w8a8_int8_ && !use_w4a8_int8_)
+        return -1;
+    const int elempack = bottom_blob.elempack;
+    const int M = bottom_blob.h * elempack;
+    const ncnn::Pipeline* qpipe = (elempack == 4) ? pipeline_quant_act_pack4_ : pipeline_quant_act_;
+    if (!qpipe)
+        return -1;
+
+    if (act_i8.empty() || act_i8.w != M * (K_ / 4))
+    {
+        act_i8.create(M * (K_ / 4), 4u, 1, opt.workspace_vkallocator);
+        if (act_i8.empty())
+            return -100;
+    }
+    if (act_scale.empty() || act_scale.w != M)
+    {
+        act_scale.create(M, 4u, 1, opt.workspace_vkallocator);
+        if (act_scale.empty())
+            return -100;
+    }
+
+    std::vector<ncnn::VkMat> q_bindings(has_smooth_ ? 4 : 3);
+    q_bindings[0] = bottom_blob;
+    q_bindings[1] = act_i8;
+    q_bindings[2] = act_scale;
+    if (has_smooth_)
+        q_bindings[3] = smooth_inv_s_vk_;
+
+    std::vector<ncnn::vk_constant_type> q_constants(2);
+    q_constants[0].i = M;
+    q_constants[1].i = K_;
+
+    ncnn::VkMat q_dispatcher;
+    q_dispatcher.w = ((elempack == 4) ? (M / 4) : M) * 128;
+    q_dispatcher.h = 1;
+    q_dispatcher.c = 1;
+    cmd.record_pipeline(qpipe, q_bindings, q_constants, q_dispatcher);
+    return 0;
+}
+
+int QuantGemm::forward_slice_quantized(const ncnn::VkMat& act_i8, const ncnn::VkMat& act_scale, ncnn::VkMat& top_blob,
+    int M, int elempack, int n_offset, int n_count, ncnn::VkCompute& cmd, const ncnn::Option& opt) const
+{
+    if ((!use_w8a8_int8_ && !use_w4a8_int8_) || n_offset < 0 || n_count <= 0 || n_offset + n_count > N_)
+        return -1;
+    const ncnn::Pipeline* pipe = (elempack == 4) ? pipeline_pack4_ : pipeline_;
+    if (!pipe)
+        return -1;
+
+    const int h_packed = M / elempack;
+    const size_t elemsize = (opt.use_fp16_storage || opt.use_bf16_storage) ? (size_t)2 * elempack : (size_t)4 * elempack;
+    if (top_blob.empty() || top_blob.w != n_count || top_blob.h != h_packed || top_blob.elempack != elempack)
+    {
+        top_blob.create(n_count, h_packed, elemsize, elempack, opt.workspace_vkallocator);
+        if (top_blob.empty())
+            return -100;
+    }
+
+    std::vector<ncnn::VkMat> bindings(use_w4a8_int8_ ? 6 : 5);
+    bindings[0] = act_i8;
+    bindings[1] = act_scale;
+    bindings[2] = top_blob;
+    bindings[3] = qdata_vk_;
+    bindings[4] = scales_vk_;
+    if (use_w4a8_int8_)
+        bindings[5] = sub_scales_vk_;
+
+    std::vector<ncnn::vk_constant_type> constants(4);
+    constants[0].i = M;
+    constants[1].i = n_count;
+    constants[2].i = K_;
+    constants[3].i = n_offset;
+
+    ncnn::VkMat dispatcher;
+    dispatcher.w = ((n_count + 127) / 128) * 128;
+    dispatcher.h = (M + 63) / 64;
+    dispatcher.c = 1;
     cmd.record_pipeline(pipe, bindings, constants, dispatcher);
     return 0;
 }
