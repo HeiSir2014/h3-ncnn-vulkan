@@ -70,17 +70,26 @@ Transformer::Transformer(H3ModelSet& models, Component component, const Transfor
 
 bool Transformer::predict(std::string& error, const ncnn::Mat& video, const ncnn::Mat& audio, const ncnn::Mat& text,
     int step, float video_time, float audio_time, ncnn::Mat& video_velocity, ncnn::Mat& audio_velocity,
-    ncnn::Mat* final_hidden)
+    ncnn::Mat* final_hidden, int pin_video_rows, int pin_audio_frames, bool bank_has_pin)
 {
     const int count = (int)layout_.tags.size();
     const int audio_start = layout_.text_rows + layout_.video_rows;
+    const int clean_video_rows = layout_.condition_video_rows + std::max(0, pin_video_rows);
     std::vector<float> row_times(count, video_time);
     std::fill_n(
-        row_times.begin() + layout_.text_rows, layout_.condition_video_rows, std::max(video_time, kConditionTime));
+        row_times.begin() + layout_.text_rows, clean_video_rows, std::max(video_time, kConditionTime));
     std::fill(row_times.begin() + audio_start, row_times.end(), audio_time);
     std::fill_n(row_times.begin() + audio_start, layout_.condition_audio_rows, 1.f);
-    const auto times = modulation_times(
-        video_time, audio_time, layout_.condition_video_rows != 0, layout_.condition_audio_rows != 0);
+    if (pin_audio_frames > 0)
+    {
+        const int gen_audio_start = audio_start + layout_.condition_audio_rows;
+        const int gen_audio_per_ch = (count - gen_audio_start) / 2;
+        const int pin_a = std::min(pin_audio_frames, gen_audio_per_ch);
+        std::fill_n(row_times.begin() + gen_audio_start, pin_a, 1.f);
+        std::fill_n(row_times.begin() + gen_audio_start + gen_audio_per_ch, pin_a, 1.f);
+    }
+    const auto times = modulation_times(video_time, audio_time, clean_video_rows != 0 || bank_has_pin,
+        layout_.condition_audio_rows != 0 || pin_audio_frames > 0 || bank_has_pin);
     const int time_count = (int)times.size();
     ncnn::Mat selector(time_count, count), adaln(time_count * 3, count);
     if (selector.empty() || adaln.empty() || cos_.empty() || sin_.empty())

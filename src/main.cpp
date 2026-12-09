@@ -50,6 +50,7 @@ void print_usage()
         "  --sparse-attn N                   Radial block-sparse attention temporal window in latent frames (0=off)\n"
         "  --md-window N                     Flat-VRAM MultiDiffusion sliding window in video frames (0=off, e.g. 73)\n"
         "  --md-overlap N                    MultiDiffusion overlap in video frames (default: 22)\n"
+        "  --md-blend MODE                   Window blend: pin (default, clean-history), warmup, average\n"
         "  --serve                           persistent worker mode reading RUN <argc> jobs from stdin\n"
         "  --kv-cache-mib N                  Vulkan K/V cache ceiling (default: 6144)\n"
         "  --ram-budget MiB                  process RAM budget (0=auto, default)\n"
@@ -206,6 +207,12 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
             request.md_window = number<int>(error, value, option);
         else if (option == "--md-overlap")
             request.md_overlap = number<int>(error, value, option);
+        else if (option == "--md-blend")
+        {
+            if (value != "pin" && value != "warmup" && value != "average")
+                return fail("--md-blend expects pin, warmup, or average");
+            request.md_blend = std::string(value);
+        }
         else if (option == "--kv-cache-mib")
             config.kv_cache_mib = number<int>(error, value, option);
         else if (option == "--seed" || option == "-r")

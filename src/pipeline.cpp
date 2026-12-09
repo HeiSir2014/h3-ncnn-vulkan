@@ -40,11 +40,14 @@ struct Clip
     std::vector<Condition> conditions;
     std::vector<VisionResult> vision;
     ncnn::Mat grids, text, video, audio, dwd_hidden;
+    std::vector<PromptInput> md_prompts;
+    std::vector<ncnn::Mat> md_texts;
     std::array<ncnn::Mat, 2> waveform;
     int bank = 0;
     int audio_start = 0;
     int md_window_frames = 0;
     int md_overlap_frames = 22;
+    std::string md_blend = "pin";
     float dwd_time = 0.f;
     int dwd_lw = 0, dwd_lh = 0, dwd_lt = 0;
 };
@@ -205,6 +208,24 @@ bool encode_text(std::string& error, H3ModelSet& models, std::vector<Clip>& clip
         clip.text = encoder.encode(error, input, clip.vision, clip.grids);
         if (clip.text.empty())
             return false;
+        clip.md_texts.clear();
+        clip.md_texts.reserve(clip.md_prompts.size());
+        for (auto& bp : clip.md_prompts)
+        {
+            ncnn::Mat b_in((int)bp.ids.size());
+            if (b_in.empty())
+            {
+                error = "cannot allocate beat prompt tokens";
+                return false;
+            }
+            for (int i = 0; i < b_in.w; i++)
+                b_in[i] = (float)bp.ids[i];
+            ncnn::Mat b_out = encoder.encode(error, b_in, {}, {});
+            if (b_out.empty())
+                return false;
+            clip.md_texts.push_back(std::move(b_out));
+            bp.ids = {};
+        }
         clip.vision = {};
         clip.grids.release();
         clip.prompt.ids = {};
@@ -578,49 +599,60 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                 (int)std::lround((double)win_starts[w] * (audio_frames - win_audio) / std::max(1, latent_frames - win_lat)));
         }
 
-        std::fprintf(stderr, "Flat-VRAM MultiDiffusion: %d windows x %d frames (%d latents, stride %d latents) for %d total frames\n",
-            num_win, clip.md_window_frames, win_lat, stride_lat, workload.frames);
+        std::fprintf(stderr, "Flat-VRAM MultiDiffusion (%s): %d windows x %d frames (%d latents, stride %d latents) for %d total frames\n",
+            clip.md_blend.c_str(), num_win, clip.md_window_frames, win_lat, stride_lat, workload.frames);
 
-        std::vector<int> text_tags(layout.tags.begin(), layout.tags.begin() + layout.text_rows);
+        std::vector<int> base_tags(layout.tags.begin(), layout.tags.begin() + layout.text_rows);
         layout = {};
-        TransformerLayout win_layout = make_transformer_layout(
-            std::move(text_tags), conditions, latent_w, latent_h, win_lat, win_audio, reference);
-        Transformer transformer(models, component, win_layout, bank, sparse_attn);
+
+        // Per-window beat prompts (split by "||") or single shared prompt.
+        const int num_beats = (int)clip.md_texts.size();
+        const int beat_count = std::max(1, num_beats);
+        std::vector<TransformerLayout> beat_layouts;
+        std::vector<std::unique_ptr<Transformer>> beat_transformers;
+        beat_layouts.reserve(beat_count);
+        beat_transformers.reserve(beat_count);
+        for (int b = 0; b < beat_count; b++)
+        {
+            const auto& tags_b = num_beats > 0 ? clip.md_prompts[b].tags : base_tags;
+            beat_layouts.push_back(make_transformer_layout(
+                tags_b, conditions, latent_w, latent_h, win_lat, win_audio, reference));
+            beat_transformers.push_back(
+                std::make_unique<Transformer>(models, component, beat_layouts.back(), bank, sparse_attn));
+        }
+        auto beat_for_win = [&](int w) -> int {
+            return num_beats > 0 ? std::min(num_beats - 1, w * num_beats / num_win) : 0;
+        };
+        auto text_for_beat = [&](int b) -> const ncnn::Mat& {
+            return num_beats > 0 ? clip.md_texts[b] : clip.text;
+        };
 
         const int gen_video_rows = latent_frames * hw_tok;
         const int gen_audio_rows = 2 * audio_frames;
-        ncnn::Mat v_vel_sum(video.w, gen_video_rows);
-        ncnn::Mat a_vel_sum(audio.w, gen_audio_rows);
-        std::vector<float> v_wsum(latent_frames), a_wsum(audio_frames);
-        ncnn::Mat dwd_best;
-        std::vector<float> dwd_best_dist;
         const bool want_dwd = models.lora() && models.lora()->has_dwd();
-        if (want_dwd)
-        {
-            dwd_best.create(kDiTWidth, gen_video_rows);
-            dwd_best_dist.assign(latent_frames, 1e9f);
-        }
-
         ncnn::Mat win_video(video.w, win_lat * hw_tok);
         ncnn::Mat win_audio_mat(audio.w, 2 * win_audio);
 
-        for (int i = start_step; i < total_steps; i++)
+        if (clip.md_blend == "pin" || clip.md_blend == "warmup")
         {
-            const auto step = Clock::now();
-            const float video_time = 1.f - video_sigmas[i], audio_time = 1.f - audio_sigmas[i];
-            const bool capture_dwd = (i + 1 == total_steps) && want_dwd;
+            const bool is_warmup = (clip.md_blend == "warmup") && (total_steps - start_step >= 2);
+            const int seq_end = is_warmup ? (total_steps - 1) : total_steps;
+            if (want_dwd)
+                clip.dwd_hidden.create(kDiTWidth, gen_video_rows);
 
-            v_vel_sum.fill(0.f);
-            a_vel_sum.fill(0.f);
-            std::fill(v_wsum.begin(), v_wsum.end(), 0.f);
-            std::fill(a_wsum.begin(), a_wsum.end(), 0.f);
-            if (capture_dwd)
-                std::fill(dwd_best_dist.begin(), dwd_best_dist.end(), 1e9f);
-
+            // Sequential clean-history pass (pin): Window w freezes overlap from Window w-1 at t=0.999/1.0
+            // so Step 0 immediately sees the exact subject identity, outfit, lighting, and motion.
             for (int w = 0; w < num_win; w++)
             {
+                const auto win_start_t = Clock::now();
                 const int t0 = win_starts[w];
                 const int a0 = audio_starts[w];
+                const int ov_l = (w == 0) ? 0 : (win_starts[w - 1] + win_lat - t0);
+                const int a_ov_l = (w == 0) ? 0 : std::max(0, audio_starts[w - 1] + win_audio - a0);
+                const int b_idx = beat_for_win(w);
+                auto& transformer = *beat_transformers[b_idx];
+                const ncnn::Mat& beat_text = text_for_beat(b_idx);
+
                 std::memcpy(win_video.data, video.row(video_start + t0 * hw_tok),
                     size_t(win_lat) * hw_tok * video.w * sizeof(float));
                 std::memcpy(win_audio_mat.row(0), audio.row(audio_start + a0),
@@ -628,93 +660,294 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                 std::memcpy(win_audio_mat.row(win_audio), audio.row(audio_start + audio_frames + a0),
                     size_t(win_audio) * audio.w * sizeof(float));
 
-                ncnn::Mat v_vel_w, a_vel_w, hidden_w;
-                if (!transformer.predict(error, win_video, win_audio_mat, clip.text, i, video_time, audio_time,
-                        v_vel_w, a_vel_w, capture_dwd ? &hidden_w : nullptr))
-                    return false;
-
-                const int ov_l = (w == 0) ? 0 : (win_starts[w - 1] + win_lat - t0);
-                const int ov_r = (w + 1 == num_win) ? 0 : (t0 + win_lat - win_starts[w + 1]);
-                for (int f = 0; f < win_lat; f++)
+                for (int i = start_step; i < seq_end; i++)
                 {
-                    float wt = 1.f;
-                    if (ov_l > 0 && f < ov_l)
-                        wt *= float(f + 1) / float(ov_l + 1);
-                    if (ov_r > 0 && f >= win_lat - ov_r)
-                        wt *= float(win_lat - f) / float(ov_r + 1);
-                    v_wsum[t0 + f] += wt;
-                    const float* src = v_vel_w.row(f * hw_tok);
-                    float* dst = v_vel_sum.row((t0 + f) * hw_tok);
-                    const size_t n = size_t(hw_tok) * video.w;
-                    for (size_t k = 0; k < n; k++)
-                        dst[k] += wt * src[k];
+                    const float video_time = 1.f - video_sigmas[i], audio_time = 1.f - audio_sigmas[i];
+                    const bool capture_dwd = (!is_warmup) && (i + 1 == total_steps) && want_dwd;
+                    ncnn::Mat v_vel_w, a_vel_w, hidden_w;
+                    if (!transformer.predict(error, win_video, win_audio_mat, beat_text, i, video_time, audio_time,
+                            v_vel_w, a_vel_w, capture_dwd ? &hidden_w : nullptr, ov_l * hw_tok, a_ov_l, true))
+                        return false;
+
+                    // Update only non-pinned new frames; keep pinned clean history [0..ov_l) untouched.
+                    const int new_v_rows = (win_lat - ov_l) * hw_tok;
+                    euler_step(win_video.row(ov_l * hw_tok), v_vel_w.row(ov_l * hw_tok),
+                        size_t(new_v_rows) * video.w, video_sigmas[i], video_sigmas[i + 1]);
+                    const int new_a_rows = win_audio - a_ov_l;
+                    for (int ch = 0; ch < 2; ch++)
+                    {
+                        euler_step(win_audio_mat.row(ch * win_audio + a_ov_l), a_vel_w.row(ch * win_audio + a_ov_l),
+                            size_t(new_a_rows) * audio.w, audio_sigmas[i], audio_sigmas[i + 1]);
+                    }
                     if (capture_dwd)
                     {
-                        // Nearest-window-center selection for DWD hidden_50 avoids double-exposure ghosting in overlaps.
-                        const float dist = std::abs(float(f) - 0.5f * float(win_lat - 1));
-                        if (dist < dwd_best_dist[t0 + f])
+                        std::memcpy(clip.dwd_hidden.row((t0 + ov_l) * hw_tok), hidden_w.row(ov_l * hw_tok),
+                            size_t(new_v_rows) * kDiTWidth * sizeof(float));
+                        clip.dwd_time = video_time;
+                        clip.dwd_lw = latent_w;
+                        clip.dwd_lh = latent_h;
+                        clip.dwd_lt = latent_frames;
+                    }
+                }
+
+                // Commit newly denoised video/audio frames into the global buffer.
+                std::memcpy(video.row(video_start + (t0 + ov_l) * hw_tok), win_video.row(ov_l * hw_tok),
+                    size_t(win_lat - ov_l) * hw_tok * video.w * sizeof(float));
+                for (int ch = 0; ch < 2; ch++)
+                {
+                    const int dst_base = audio_start + ch * audio_frames + a0 + a_ov_l;
+                    std::memcpy(audio.row(dst_base), win_audio_mat.row(ch * win_audio + a_ov_l),
+                        size_t(win_audio - a_ov_l) * audio.w * sizeof(float));
+                    // 75ms (3 audio latents) linear seam crossfade to prevent clicks.
+                    if (a_ov_l >= 3 && win_audio - a_ov_l >= 3)
+                    {
+                        for (int f = 0; f < 3; f++)
                         {
-                            dwd_best_dist[t0 + f] = dist;
-                            std::memcpy(dwd_best.row((t0 + f) * hw_tok), hidden_w.row(f * hw_tok),
-                                size_t(hw_tok) * kDiTWidth * sizeof(float));
+                            const float alpha = float(f + 1) / 4.f;
+                            float* dst = audio.row(dst_base + f);
+                            const float* prev = audio.row(dst_base - 1);
+                            for (int k = 0; k < audio.w; k++)
+                                dst[k] = prev[k] * (1.f - alpha) + dst[k] * alpha;
+                        }
+                    }
+                }
+                std::fprintf(stderr, "DiT[MD %s win %d/%d, beat %d/%d] %.2f s\n",
+                    clip.md_blend.c_str(), w + 1, num_win, b_idx + 1, beat_count, elapsed_seconds(win_start_t));
+            }
+
+            // Optional final joint MultiDiffusion polish step for warmup mode.
+            if (is_warmup)
+            {
+                const int i = total_steps - 1;
+                const auto step = Clock::now();
+                const float video_time = 1.f - video_sigmas[i], audio_time = 1.f - audio_sigmas[i];
+                ncnn::Mat v_vel_sum(video.w, gen_video_rows);
+                ncnn::Mat a_vel_sum(audio.w, gen_audio_rows);
+                v_vel_sum.fill(0.f);
+                a_vel_sum.fill(0.f);
+                std::vector<float> v_wsum(latent_frames, 0.f), a_wsum(audio_frames, 0.f);
+                std::vector<float> dwd_best_dist(latent_frames, 1e9f);
+
+                for (int w = 0; w < num_win; w++)
+                {
+                    const int t0 = win_starts[w];
+                    const int a0 = audio_starts[w];
+                    const int b_idx = beat_for_win(w);
+                    std::memcpy(win_video.data, video.row(video_start + t0 * hw_tok),
+                        size_t(win_lat) * hw_tok * video.w * sizeof(float));
+                    std::memcpy(win_audio_mat.row(0), audio.row(audio_start + a0),
+                        size_t(win_audio) * audio.w * sizeof(float));
+                    std::memcpy(win_audio_mat.row(win_audio), audio.row(audio_start + audio_frames + a0),
+                        size_t(win_audio) * audio.w * sizeof(float));
+
+                    ncnn::Mat v_vel_w, a_vel_w, hidden_w;
+                    if (!beat_transformers[b_idx]->predict(error, win_video, win_audio_mat, text_for_beat(b_idx), i,
+                            video_time, audio_time, v_vel_w, a_vel_w, want_dwd ? &hidden_w : nullptr, 0, 0, true))
+                        return false;
+
+                    const int ov_l = (w == 0) ? 0 : (win_starts[w - 1] + win_lat - t0);
+                    const int ov_r = (w + 1 == num_win) ? 0 : (t0 + win_lat - win_starts[w + 1]);
+                    for (int f = 0; f < win_lat; f++)
+                    {
+                        float wt = 1.f;
+                        if (ov_l > 0 && f < ov_l)
+                            wt *= float(f + 1) / float(ov_l + 1);
+                        if (ov_r > 0 && f >= win_lat - ov_r)
+                            wt *= float(win_lat - f) / float(ov_r + 1);
+                        v_wsum[t0 + f] += wt;
+                        const float* src = v_vel_w.row(f * hw_tok);
+                        float* dst = v_vel_sum.row((t0 + f) * hw_tok);
+                        const size_t n = size_t(hw_tok) * video.w;
+                        for (size_t k = 0; k < n; k++)
+                            dst[k] += wt * src[k];
+                        if (want_dwd)
+                        {
+                            const float dist = std::abs(float(f) - 0.5f * float(win_lat - 1));
+                            if (dist < dwd_best_dist[t0 + f])
+                            {
+                                dwd_best_dist[t0 + f] = dist;
+                                std::memcpy(clip.dwd_hidden.row((t0 + f) * hw_tok), hidden_w.row(f * hw_tok),
+                                    size_t(hw_tok) * kDiTWidth * sizeof(float));
+                            }
+                        }
+                    }
+                    const int a_ov_l = (w == 0) ? 0 : std::max(0, audio_starts[w - 1] + win_audio - a0);
+                    const int a_ov_r = (w + 1 == num_win) ? 0 : std::max(0, a0 + win_audio - audio_starts[w + 1]);
+                    for (int af = 0; af < win_audio; af++)
+                    {
+                        float wt = 1.f;
+                        if (a_ov_l > 0 && af < a_ov_l)
+                            wt *= float(af + 1) / float(a_ov_l + 1);
+                        if (a_ov_r > 0 && af >= win_audio - a_ov_r)
+                            wt *= float(win_audio - af) / float(a_ov_r + 1);
+                        a_wsum[a0 + af] += wt;
+                        for (int ch = 0; ch < 2; ch++)
+                        {
+                            const float* src = a_vel_w.row(ch * win_audio + af);
+                            float* dst = a_vel_sum.row(ch * audio_frames + a0 + af);
+                            for (int k = 0; k < audio.w; k++)
+                                dst[k] += wt * src[k];
+                        }
+                    }
+                }
+                for (int f = 0; f < latent_frames; f++)
+                {
+                    const float inv_w = 1.f / std::max(1e-6f, v_wsum[f]);
+                    float* dst = v_vel_sum.row(f * hw_tok);
+                    const size_t n = size_t(hw_tok) * video.w;
+                    for (size_t k = 0; k < n; k++)
+                        dst[k] *= inv_w;
+                }
+                for (int af = 0; af < audio_frames; af++)
+                {
+                    const float inv_w = 1.f / std::max(1e-6f, a_wsum[af]);
+                    for (int ch = 0; ch < 2; ch++)
+                    {
+                        float* dst = a_vel_sum.row(ch * audio_frames + af);
+                        for (int k = 0; k < audio.w; k++)
+                            dst[k] *= inv_w;
+                    }
+                }
+                if (want_dwd)
+                {
+                    clip.dwd_time = video_time;
+                    clip.dwd_lw = latent_w;
+                    clip.dwd_lh = latent_h;
+                    clip.dwd_lt = latent_frames;
+                }
+                euler_step(video.row(video_start), v_vel_sum.row(0), size_t(gen_video_rows) * video.w,
+                    video_sigmas[i], video_sigmas[i + 1]);
+                euler_step(audio.row(audio_start), a_vel_sum.row(0), size_t(gen_audio_rows) * audio.w,
+                    audio_sigmas[i], audio_sigmas[i + 1]);
+                std::fprintf(stderr, "DiT[MD warmup polish %d/%d] %.2f s\n", i + 1, total_steps, elapsed_seconds(step));
+            }
+        }
+        else
+        {
+            ncnn::Mat v_vel_sum(video.w, gen_video_rows);
+            ncnn::Mat a_vel_sum(audio.w, gen_audio_rows);
+            std::vector<float> v_wsum(latent_frames), a_wsum(audio_frames);
+            ncnn::Mat dwd_best;
+            std::vector<float> dwd_best_dist;
+            if (want_dwd)
+            {
+                dwd_best.create(kDiTWidth, gen_video_rows);
+                dwd_best_dist.assign(latent_frames, 1e9f);
+            }
+
+            for (int i = start_step; i < total_steps; i++)
+            {
+                const auto step = Clock::now();
+                const float video_time = 1.f - video_sigmas[i], audio_time = 1.f - audio_sigmas[i];
+                const bool capture_dwd = (i + 1 == total_steps) && want_dwd;
+
+                v_vel_sum.fill(0.f);
+                a_vel_sum.fill(0.f);
+                std::fill(v_wsum.begin(), v_wsum.end(), 0.f);
+                std::fill(a_wsum.begin(), a_wsum.end(), 0.f);
+                if (capture_dwd)
+                    std::fill(dwd_best_dist.begin(), dwd_best_dist.end(), 1e9f);
+
+                for (int w = 0; w < num_win; w++)
+                {
+                    const int t0 = win_starts[w];
+                    const int a0 = audio_starts[w];
+                    const int b_idx = beat_for_win(w);
+                    std::memcpy(win_video.data, video.row(video_start + t0 * hw_tok),
+                        size_t(win_lat) * hw_tok * video.w * sizeof(float));
+                    std::memcpy(win_audio_mat.row(0), audio.row(audio_start + a0),
+                        size_t(win_audio) * audio.w * sizeof(float));
+                    std::memcpy(win_audio_mat.row(win_audio), audio.row(audio_start + audio_frames + a0),
+                        size_t(win_audio) * audio.w * sizeof(float));
+
+                    ncnn::Mat v_vel_w, a_vel_w, hidden_w;
+                    if (!beat_transformers[b_idx]->predict(error, win_video, win_audio_mat, text_for_beat(b_idx), i,
+                            video_time, audio_time, v_vel_w, a_vel_w, capture_dwd ? &hidden_w : nullptr))
+                        return false;
+
+                    const int ov_l = (w == 0) ? 0 : (win_starts[w - 1] + win_lat - t0);
+                    const int ov_r = (w + 1 == num_win) ? 0 : (t0 + win_lat - win_starts[w + 1]);
+                    for (int f = 0; f < win_lat; f++)
+                    {
+                        float wt = 1.f;
+                        if (ov_l > 0 && f < ov_l)
+                            wt *= float(f + 1) / float(ov_l + 1);
+                        if (ov_r > 0 && f >= win_lat - ov_r)
+                            wt *= float(win_lat - f) / float(ov_r + 1);
+                        v_wsum[t0 + f] += wt;
+                        const float* src = v_vel_w.row(f * hw_tok);
+                        float* dst = v_vel_sum.row((t0 + f) * hw_tok);
+                        const size_t n = size_t(hw_tok) * video.w;
+                        for (size_t k = 0; k < n; k++)
+                            dst[k] += wt * src[k];
+                        if (capture_dwd)
+                        {
+                            const float dist = std::abs(float(f) - 0.5f * float(win_lat - 1));
+                            if (dist < dwd_best_dist[t0 + f])
+                            {
+                                dwd_best_dist[t0 + f] = dist;
+                                std::memcpy(dwd_best.row((t0 + f) * hw_tok), hidden_w.row(f * hw_tok),
+                                    size_t(hw_tok) * kDiTWidth * sizeof(float));
+                            }
+                        }
+                    }
+
+                    const int a_ov_l = (w == 0) ? 0 : std::max(0, audio_starts[w - 1] + win_audio - a0);
+                    const int a_ov_r = (w + 1 == num_win) ? 0 : std::max(0, a0 + win_audio - audio_starts[w + 1]);
+                    for (int af = 0; af < win_audio; af++)
+                    {
+                        float wt = 1.f;
+                        if (a_ov_l > 0 && af < a_ov_l)
+                            wt *= float(af + 1) / float(a_ov_l + 1);
+                        if (a_ov_r > 0 && af >= win_audio - a_ov_r)
+                            wt *= float(win_audio - af) / float(a_ov_r + 1);
+                        a_wsum[a0 + af] += wt;
+                        for (int ch = 0; ch < 2; ch++)
+                        {
+                            const float* src = a_vel_w.row(ch * win_audio + af);
+                            float* dst = a_vel_sum.row(ch * audio_frames + a0 + af);
+                            for (int k = 0; k < audio.w; k++)
+                                dst[k] += wt * src[k];
                         }
                     }
                 }
 
-                const int a_ov_l = (w == 0) ? 0 : std::max(0, audio_starts[w - 1] + win_audio - a0);
-                const int a_ov_r = (w + 1 == num_win) ? 0 : std::max(0, a0 + win_audio - audio_starts[w + 1]);
-                for (int af = 0; af < win_audio; af++)
+                for (int f = 0; f < latent_frames; f++)
                 {
-                    float wt = 1.f;
-                    if (a_ov_l > 0 && af < a_ov_l)
-                        wt *= float(af + 1) / float(a_ov_l + 1);
-                    if (a_ov_r > 0 && af >= win_audio - a_ov_r)
-                        wt *= float(win_audio - af) / float(a_ov_r + 1);
-                    a_wsum[a0 + af] += wt;
-                    for (int ch = 0; ch < 2; ch++)
-                    {
-                        const float* src = a_vel_w.row(ch * win_audio + af);
-                        float* dst = a_vel_sum.row(ch * audio_frames + a0 + af);
-                        for (int k = 0; k < audio.w; k++)
-                            dst[k] += wt * src[k];
-                    }
-                }
-            }
-
-            for (int f = 0; f < latent_frames; f++)
-            {
-                const float inv_w = 1.f / std::max(1e-6f, v_wsum[f]);
-                float* dst = v_vel_sum.row(f * hw_tok);
-                const size_t n = size_t(hw_tok) * video.w;
-                for (size_t k = 0; k < n; k++)
-                    dst[k] *= inv_w;
-            }
-            for (int af = 0; af < audio_frames; af++)
-            {
-                const float inv_w = 1.f / std::max(1e-6f, a_wsum[af]);
-                for (int ch = 0; ch < 2; ch++)
-                {
-                    float* dst = a_vel_sum.row(ch * audio_frames + af);
-                    for (int k = 0; k < audio.w; k++)
+                    const float inv_w = 1.f / std::max(1e-6f, v_wsum[f]);
+                    float* dst = v_vel_sum.row(f * hw_tok);
+                    const size_t n = size_t(hw_tok) * video.w;
+                    for (size_t k = 0; k < n; k++)
                         dst[k] *= inv_w;
                 }
-            }
+                for (int af = 0; af < audio_frames; af++)
+                {
+                    const float inv_w = 1.f / std::max(1e-6f, a_wsum[af]);
+                    for (int ch = 0; ch < 2; ch++)
+                    {
+                        float* dst = a_vel_sum.row(ch * audio_frames + af);
+                        for (int k = 0; k < audio.w; k++)
+                            dst[k] *= inv_w;
+                    }
+                }
 
-            if (capture_dwd)
-            {
-                clip.dwd_hidden = dwd_best;
-                clip.dwd_time = video_time;
-                clip.dwd_lw = latent_w;
-                clip.dwd_lh = latent_h;
-                clip.dwd_lt = latent_frames;
-            }
+                if (capture_dwd)
+                {
+                    clip.dwd_hidden = dwd_best;
+                    clip.dwd_time = video_time;
+                    clip.dwd_lw = latent_w;
+                    clip.dwd_lh = latent_h;
+                    clip.dwd_lt = latent_frames;
+                }
 
-            euler_step(video.row(video_start), v_vel_sum.row(0), size_t(gen_video_rows) * video.w,
-                video_sigmas[i], video_sigmas[i + 1]);
-            euler_step(audio.row(audio_start), a_vel_sum.row(0), size_t(gen_audio_rows) * audio.w,
-                audio_sigmas[i], audio_sigmas[i + 1]);
-            std::fprintf(stderr, "DiT[MD %d wins] %d/%d %.2f s\n", num_win, i + 1, total_steps, elapsed_seconds(step));
+                euler_step(video.row(video_start), v_vel_sum.row(0), size_t(gen_video_rows) * video.w,
+                    video_sigmas[i], video_sigmas[i + 1]);
+                euler_step(audio.row(audio_start), a_vel_sum.row(0), size_t(gen_audio_rows) * audio.w,
+                    audio_sigmas[i], audio_sigmas[i + 1]);
+                std::fprintf(stderr, "DiT[MD average %d wins] %d/%d %.2f s\n", num_win, i + 1, total_steps, elapsed_seconds(step));
+            }
         }
+        clip.md_texts.clear();
     }
     else
     {
@@ -898,6 +1131,7 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
                     return false;
                 clips[item.clip_offset + i].md_window_frames = md_win;
                 clips[item.clip_offset + i].md_overlap_frames = request.md_overlap;
+                clips[item.clip_offset + i].md_blend = request.md_blend;
             }
             item.total_frames += frames - 1;
             if (item.total_frames > std::numeric_limits<int>::max())
@@ -1024,6 +1258,38 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
                 if (!error.empty())
                     return false;
                 workload.text_rows = (int)prompt.ids.size();
+                if (clip.md_window_frames > 0 && frames > clip.md_window_frames && conditions.empty())
+                {
+                    if (clip.md_blend != "average")
+                    {
+                        has_video = true;
+                        has_audio = true;
+                    }
+                    if (clip_request.prompt.find("||") != std::string::npos)
+                    {
+                        size_t pos = 0;
+                        while (pos <= clip_request.prompt.size())
+                        {
+                            const size_t sep = clip_request.prompt.find("||", pos);
+                            std::string part = (sep == std::string::npos)
+                                ? clip_request.prompt.substr(pos)
+                                : clip_request.prompt.substr(pos, sep - pos);
+                            const size_t b0 = part.find_first_not_of(" \t\r\n");
+                            const size_t b1 = part.find_last_not_of(" \t\r\n");
+                            if (b0 != std::string::npos && b1 >= b0)
+                            {
+                                auto bp = prepare_prompt(error, config.model, part.substr(b0, b1 - b0 + 1), conditions);
+                                if (!error.empty())
+                                    return false;
+                                workload.text_rows = std::max(workload.text_rows, (int)bp.ids.size());
+                                clip.md_prompts.push_back(std::move(bp));
+                            }
+                            if (sep == std::string::npos)
+                                break;
+                            pos = sep + 2;
+                        }
+                    }
+                }
                 for (const auto& block : prompt.blocks)
                 {
                     const int patches = block.width / 16 * (block.height / 16);

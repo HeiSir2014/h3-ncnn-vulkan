@@ -64,6 +64,7 @@ struct GenerateRequest
     int sparse_attn = 0;
     int md_window = 0;
     int md_overlap = 22;
+    std::string md_blend = "pin"; // pin (default, autoregressive clean-history), warmup, or average
     uint64_t seed = 42;
     bool persistent_cache = false;
 };

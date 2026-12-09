@@ -36,7 +36,8 @@ public:
         int sparse_window = 0);
     bool predict(std::string& error, const ncnn::Mat& video, const ncnn::Mat& audio, const ncnn::Mat& text, int step,
         float video_time, float audio_time, ncnn::Mat& video_velocity, ncnn::Mat& audio_velocity,
-        ncnn::Mat* final_hidden = nullptr);
+        ncnn::Mat* final_hidden = nullptr, int pin_video_rows = 0, int pin_audio_frames = 0,
+        bool bank_has_pin = false);
 
 private:
     H3ModelSet& models_;
