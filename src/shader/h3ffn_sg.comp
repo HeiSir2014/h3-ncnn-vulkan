@@ -4,6 +4,9 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
+layout(constant_id = 0) const uint subgroup_size = 32;
+layout(constant_id = 1) const uint full_subgroup = 0;
+
 layout(binding = 0) readonly buffer Input { sfpvec4 x[]; };
 layout(binding = 1) readonly buffer Weight { sfpvec4 weight[]; };
 layout(binding = 2) writeonly buffer Output { sfpvec4 y[]; };
@@ -176,13 +179,9 @@ afpvec4 shuffle_value(lfpvec4 value, int lane)
 
 void main()
 {
-#if H3FFN_FULL_SUBGROUP
-    const int lane = int(gl_SubgroupInvocationID);
-#else
-    const bool full = gl_NumSubgroups == 1u && gl_SubgroupSize == uint(H3FFN_SUBGROUP_SIZE);
+    const bool full = full_subgroup != 0 || (gl_NumSubgroups == 1u && gl_SubgroupSize == subgroup_size);
     const int lane = int(full ? gl_SubgroupInvocationID : gl_LocalInvocationIndex);
-#endif
-    const int groups_n = H3FFN_SUBGROUP_SIZE / 8;
+    const int groups_n = int(subgroup_size / 8);
     int row_group = lane / groups_n;
     int col_group = lane % groups_n;
     int row = (int(gl_WorkGroupID.y) * 8 + row_group) * 4;
@@ -190,7 +189,6 @@ void main()
 
     afpmat4 up = afpmat4(0.f);
     afpmat4 gate = afpmat4(0.f);
-#if !H3FFN_FULL_SUBGROUP
     if (!full)
     {
         // Older SPIR-V can launch a workgroup in partial subgroups.
@@ -199,7 +197,6 @@ void main()
         finish_tile(row, col, up, gate);
         return;
     }
-#endif
     for (int kb = 0; kb < p.k; kb += groups_n * 4)
     {
         int k = kb + col_group * 4;

@@ -40,7 +40,8 @@ public:
     float video_shift(float base, bool reference) const;
     uint64_t loading_workspace(Component component) const;
     bool live(Component component) const;
-    void add_live_graph(std::string& error, Component component, MemoryGraph& graph) const;
+    void add_live_graph(std::string& error, Component component, MemoryGraph& graph, bool inspect_gemm = false) const;
+    bool patch_weight(Component component, uint64_t offset, void* data) const;
     const std::string& modulation_key() const;
 
     bool load_model(std::string& error, ncnn::Net& net, Component component, const std::string& path) const;

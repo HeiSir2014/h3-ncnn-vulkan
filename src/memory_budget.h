@@ -54,6 +54,8 @@ struct StageMemory
     uint64_t forward_host_visible = 0;
     uint64_t shared_ram = 0;
     uint64_t forward_shared_ram = 0;
+    uint64_t uploaded_bytes = 0;
+    uint64_t ffn_tiles = 0;
     int ffn_rows = 1024;
     int ffn_keep_weights = 3;
     bool paged = false;
@@ -67,6 +69,7 @@ struct MemoryPlan
         StageMemory resident;
         StageMemory selected;
         std::shared_ptr<StageMemoryInput> input;
+        uint64_t full_ffn_tiles = 0;
     };
 
     std::array<Stage, static_cast<size_t>(Component::Count)> stages;
@@ -75,7 +78,9 @@ struct MemoryPlan
     uint64_t vram_budget = 0;
     uint64_t kv_bytes = 0;
     bool native_attention = false;
+    bool scaled_fp16 = true;
     int attention_unpack_heads = 0;
+    int attention_scaled_heads = 0;
     bool feasible = true;
     bool disk_shortfall = false;
     std::string failure;
@@ -125,7 +130,7 @@ struct FlashAttentionTile
     uint32_t output_limit = 0;
 };
 FlashAttentionTile flash_attention_tile(const ncnn::VulkanDevice* device, bool bf16);
-AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool bf16);
+AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool bf16, bool scaled_fp16 = true);
 MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn::VulkanDevice* device,
     const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate,
     const AttentionKernels* attention = nullptr);

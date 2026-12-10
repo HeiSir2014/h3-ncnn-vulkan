@@ -5,8 +5,25 @@ namespace h3
 {
 namespace
 {
-const char ffn_shader[] = R"h3glsl(@h3ffn@)h3glsl";
-const char ffn_sg_shader[] = R"h3glsl(@h3ffn_sg@)h3glsl";
-const char ffn_cm_shader[] = R"h3glsl(@h3ffn_cm@)h3glsl";
+const char* const ffn_shaders[2][2] = {
+    {R"h3glsl(@h3ffn@)h3glsl", R"h3glsl(@h3ffn_lora@)h3glsl"},
+    {R"h3glsl(@h3ffn_gate@)h3glsl", R"h3glsl(@h3ffn_gate_lora@)h3glsl"},
+};
+const char* const ffn_sg_shaders[2][2] = {
+    {R"h3glsl(@h3ffn_sg@)h3glsl", R"h3glsl(@h3ffn_sg_lora@)h3glsl"},
+    {R"h3glsl(@h3ffn_sg_gate@)h3glsl", R"h3glsl(@h3ffn_sg_gate_lora@)h3glsl"},
+};
+const char* const ffn_cm_shaders[2][2] = {
+    {R"h3glsl(@h3ffn_cm@)h3glsl", R"h3glsl(@h3ffn_cm_lora@)h3glsl"},
+    {R"h3glsl(@h3ffn_cm_gate@)h3glsl", R"h3glsl(@h3ffn_cm_gate_lora@)h3glsl"},
+};
+const char* const ffn_cm_packed_a_shaders[2] = {
+    R"h3glsl(@h3ffn_cm_packed_a@)h3glsl", R"h3glsl(@h3ffn_cm_packed_a_gate@)h3glsl",
+};
+const char* const ffn_bf16s_cm_shaders[2] = {
+    R"h3glsl(@h3ffn_bf16s_cm@)h3glsl", R"h3glsl(@h3ffn_bf16s_cm_single@)h3glsl",
+};
+const char ffn_convert_fp16_shader[] = R"h3glsl(@h3ffn_convert_fp16@)h3glsl";
+const char ffn_pack_bf16_shader[] = R"h3glsl(@h3ffn_pack_bf16@)h3glsl";
 }
 }

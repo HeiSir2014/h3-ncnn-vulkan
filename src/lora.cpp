@@ -286,7 +286,8 @@ private:
         return read_adapter(patch, *patch.up, size_t(source) * rank, size_t(count) * rank, values);
     }
 
-    bool merge(const std::vector<Patch>& patches, void* data) const
+public:
+    static bool merge(const std::vector<Patch>& patches, void* data)
     {
         const auto& shape = patches.front();
         const Patch* replacement = nullptr;
@@ -510,6 +511,7 @@ private:
         return valid;
     }
 
+private:
     mutable std::ifstream base_;
     const Patches& patches_;
     mutable Patches::const_iterator patch_;
@@ -1007,7 +1009,7 @@ bool Lora::live(Component component) const
     return impl_->live.count(component) != 0;
 }
 
-void Lora::add_live_graph(std::string& error, Component component, MemoryGraph& graph) const
+void Lora::add_live_graph(std::string& error, Component component, MemoryGraph& graph, bool inspect_gemm) const
 {
     const auto it = impl_->live.find(component);
     if (it == impl_->live.end())
@@ -1075,6 +1077,22 @@ void Lora::add_live_graph(std::string& error, Component component, MemoryGraph& 
         };
         projection(prefix + "_down", prefix + "_low_input", prefix + "_rank", rank, patch.cols);
         projection(prefix + "_up", prefix + "_rank", delta, patch.rows, rank);
+        if (inspect_gemm)
+        {
+            std::vector<uint16_t> weights(size_t(rank) * std::max(patch.cols, patch.rows));
+            if (!patch.file->read_bf16(*patch.down, 0, size_t(rank) * patch.cols, weights.data()))
+            {
+                error = "cannot inspect runtime LoRA weight: " + node.name;
+                return;
+            }
+            graph.gemm_unscaled_rows[prefix + "_down"][1] = count_unscaled_gemm_rows(weights.data(), kBf16Tag, rank, patch.cols, false);
+            if (!patch.file->read_bf16(*patch.up, size_t(patch.source_row) * rank, size_t(patch.rows) * rank, weights.data()))
+            {
+                error = "cannot inspect runtime LoRA weight: " + node.name;
+                return;
+            }
+            graph.gemm_unscaled_rows[prefix + "_up"][1] = count_unscaled_gemm_rows(weights.data(), kBf16Tag, patch.rows, rank, false);
+        }
         std::string update = delta;
         if (patch.scale != 1.f)
         {
@@ -1097,6 +1115,15 @@ void Lora::add_live_graph(std::string& error, Component component, MemoryGraph& 
     for (size_t i = 0; i < graph.nodes.size(); i++)
         for (const auto& output : graph.nodes[i].outputs)
             graph.producers.emplace(output, i);
+}
+
+bool Lora::patch_weight(Component component, uint64_t offset, void* data) const
+{
+    const auto merged = impl_->patches.find(component);
+    if (merged == impl_->patches.end())
+        return true;
+    const auto patch = merged->second.find(offset);
+    return patch == merged->second.end() || WeightReader::merge(patch->second, data);
 }
 
 bool Lora::load_model(std::string& error, ncnn::Net& net, Component component, const std::string& path) const

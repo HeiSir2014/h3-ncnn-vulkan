@@ -3,22 +3,23 @@
 
 #version 450
 
-#extension GL_EXT_control_flow_attributes : require
-#extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_memory_scope_semantics : require
-#if ncnn_VK_KHR_cooperative_matrix && NCNN_bf16_storage
-#extension GL_KHR_cooperative_matrix : require
+#if ncnn_vendorID == 0x10de
+#if NCNN_shader_local_memory
+#define H3FFN_SHARED_B 1
 #endif
-
-#if ncnn_vendorID == 0x5143 || ncnn_vendorID == 0x13b5
+#elif ncnn_vendorID == 0x5143 || ncnn_vendorID == 0x13b5
 // adreno and mali count the packed input stride in 32-bit words
 #define coopMatLoad(m, buf, element, stride, layout) coopMatLoad(m, buf, element, (stride) * 2, layout)
 #endif
 
-// NVIDIA subgroups share the padded B panel and prefetch the next one.
-#if ncnn_vendorID == 0x10de && !defined(H3FFN_DIRECT_B)
-#define H3FFN_PREFETCH_B 1
+#ifndef H3FFN_GATE
+#define H3FFN_GATE 0
 #endif
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
 
 layout(constant_id = 0) const uint M = 16;
 layout(constant_id = 1) const uint N = 16;
@@ -61,7 +62,7 @@ const uint BLOCK_Nd4 = Nd4 * UNROLL_SG_N * UNROLL_WG_N;
 const uint BLOCK_K = K * UNROLL_SG_K;
 
 shared uvec2 tmp_a[UNROLL_WG_M][UNROLL_SG_M * UNROLL_SG_K * M * Kd4];
-#ifdef H3FFN_PREFETCH_B
+#if H3FFN_SHARED_B
 shared uvec2 tmp_b[BLOCK_K * BLOCK_Nd4 * (1 + H3FFN_GATE)];
 #define B_tile tmp_b
 #else
@@ -97,7 +98,7 @@ afp h3ffn_lora(afp base, int row, int col)
 
 void main()
 {
-    // Visit four M tiles for each N tile before moving to the next weight panel.
+    // visit four M tiles for each N tile before moving to the next weight panel
     const uint wgi = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     const uint first = wgi / (gl_NumWorkGroups.x * 4u) * 4u;
     const uint height = min(4u, gl_NumWorkGroups.y - first);
@@ -152,11 +153,11 @@ void main()
         }
     }
 
-    // B is packed in full workgroup panels, including the last N tile.
+    // B is packed in full workgroup panels, including the last N tile
     const uint B_kstep = BLOCK_Nd4 * (1 + H3FFN_GATE);
     const uint B_panel = wgni * uint(p.GK) * B_kstep;
     const uint B_subgroup = sgni * UNROLL_SG_N * (K * Nd4);
-#ifdef H3FFN_PREFETCH_B
+#if H3FFN_SHARED_B
     const uint B_vectors = BLOCK_K * B_kstep;
     const uint local_size = subgroup_size * UNROLL_WG_M * UNROLL_WG_N;
     const uint B_loads = (B_vectors + local_size - 1) / local_size;
@@ -165,7 +166,9 @@ void main()
     {
         const uint i = q * local_size + gl_LocalInvocationID.x;
         if (B_vectors % local_size == 0 || i < B_vectors)
+        {
             prefetch_tmp_b[q] = B_blob_data[B_panel + i];
+        }
     }
 #endif
     for (uint kk = 0; kk < uint(p.GK); kk += BLOCK_K)
@@ -193,17 +196,19 @@ void main()
             }
         }
 
-#ifdef H3FFN_PREFETCH_B
+#if H3FFN_SHARED_B
         [[unroll]] for (uint q = 0; q < B_loads; q++)
         {
             const uint i = q * local_size + gl_LocalInvocationID.x;
             if (B_vectors % local_size == 0 || i < B_vectors)
+            {
                 tmp_b[i] = prefetch_tmp_b[q];
+            }
         }
 #endif
         barrier();
 
-        // prefetch A for the next K tile
+        // prefetch the next K tile
         if (kk + BLOCK_K < uint(p.GK))
         {
             [[unroll]] for (uint q = 0; q < Kd4_M_USGM_USGK_d_subgroupsize; q++)
@@ -227,7 +232,7 @@ void main()
                     }
                 }
             }
-#ifdef H3FFN_PREFETCH_B
+#if H3FFN_SHARED_B
             [[unroll]] for (uint q = 0; q < B_loads; q++)
             {
                 const uint i = q * local_size + gl_LocalInvocationID.x;
@@ -242,14 +247,14 @@ void main()
             coopmat<sfp, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a_frag[UNROLL_SG_M];
             [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
             {
-                const uint index = zm * UNROLL_SG_K + zk;
+                const uint index = (zm * UNROLL_SG_K + zk) * (M * Kd4);
                 if (p.A_elempack == 1)
-                    coopMatLoad(a_frag[zm], tmp_a[sgmi], index * (M * Kd4), Kd4, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(a_frag[zm], tmp_a[sgmi], index, Kd4, gl_CooperativeMatrixLayoutRowMajor);
                 else
-                    coopMatLoad(a_frag[zm], tmp_a[sgmi], index * (M * Kd4), Md4, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(a_frag[zm], tmp_a[sgmi], index, Md4, gl_CooperativeMatrixLayoutColumnMajor);
             }
 
-#ifdef H3FFN_PREFETCH_B
+#if H3FFN_SHARED_B
             const uint B_offset = B_subgroup + zk * K * B_kstep;
 #else
             const uint B_offset = B_panel + B_subgroup + (kk + zk * K) * B_kstep;
@@ -295,6 +300,7 @@ void main()
                 coopMatStore(sum_gate[zn][zm], tmp_g[sgi], 0, Md4, gl_CooperativeMatrixLayoutColumnMajor);
 #endif
             }
+            subgroupMemoryBarrierShared();
             subgroupBarrier();
 
             for (uint i = si; i < M * Nd4; i += subgroup_size)
@@ -325,6 +331,7 @@ void main()
 #endif
                 buffer_st4(top_blob_data, index, u);
             }
+            subgroupMemoryBarrierShared();
             subgroupBarrier();
         }
     }

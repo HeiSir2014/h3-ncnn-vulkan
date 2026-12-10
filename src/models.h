@@ -43,6 +43,9 @@ public:
     bool strict_vram() const { return strict_vram_; }
 
 private:
+    std::unique_ptr<ncnn::Net> load(std::string& error, Component component, const StageMemory& plan,
+        const std::string& disk_directory);
+
     std::string directory_;
     int gpu_;
     const Lora* lora_ = nullptr;

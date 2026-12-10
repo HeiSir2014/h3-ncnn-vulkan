@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "attention_tiles.h"
+#include "h3ffn.h"
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -35,6 +36,8 @@ struct MemoryGraph
     std::vector<MemoryNode> nodes;
     std::map<std::string, size_t> producers;
     std::map<std::string, uint64_t> loading_source_mapping;
+    // Number of rows that cannot be stored as scaled FP16 in constant A/B.
+    std::map<std::string, std::array<uint64_t, 2>> gemm_unscaled_rows;
     // A fused FFN keeps the up layer name. LoRA targets both original projections.
     std::map<std::string, std::string> ffn_down_layers;
 };
@@ -50,6 +53,18 @@ struct WeightSpan
 using WeightSpans = std::map<std::string, std::vector<WeightSpan>>;
 void inspect_weight_storage(std::string& error, const std::string& path, MemoryGraph& graph, WeightSpans* spans = nullptr);
 using WeightPlacements = std::map<std::string, std::vector<int>>;
+struct GemmTile
+{
+    uint64_t m = 1, n = 1, k = 1;
+    bool scaled_fp16 = false;
+};
+
+enum class BufferKind
+{
+    Storage,
+    Transfer
+};
+
 struct AllocationLayout
 {
     bool gpu = false;
@@ -70,16 +85,22 @@ struct AllocationLayout
     uint64_t max_memory_allocation = 0;
     uint64_t buffer_alignment = 16;
     uint64_t memory_map_alignment = 16;
+    uint64_t weight_buffer_alignment = 16;
     uint64_t memory_requirement_alignment = 16;
     bool winograd23 = true;
     bool winograd43 = true;
-    std::function<std::array<uint64_t, 3>(std::string&, uint64_t, uint64_t, uint64_t)> gemm_weight_shape;
-    std::function<int(int, int, int, bool)> ffn_weight_columns;
+    std::function<GemmTile(uint64_t, uint64_t, uint64_t)> gemm_tile;
+    bool gemm_scaled_fp16 = false;
+    std::function<FfnWeightLayout(int, int, int, bool, bool)> ffn_weight_layout;
     // Queries VkMemoryRequirements without allocating/binding device memory.
-    // The bool distinguishes transfer-only staging from storage buffers.
-    std::function<uint64_t(std::string&, uint64_t, bool)> memory_requirement;
-    uint64_t allocation_bytes(std::string& error, uint64_t size, bool staging = false) const;
+    std::function<uint64_t(std::string&, uint64_t, BufferKind)> memory_requirement;
+    uint64_t buffer_memory_bytes(std::string& error, uint64_t size, BufferKind kind) const;
+    uint64_t allocation_bytes(std::string& error, uint64_t size, BufferKind kind = BufferKind::Storage) const;
 };
+uint64_t count_unscaled_gemm_rows(const void* weights, uint32_t tag, uint64_t rows, uint64_t k, bool transposed);
+void inspect_gemm_weights(std::string& error, const std::string& path, MemoryGraph& graph,
+    const WeightSpans& spans, const AllocationLayout& layout,
+    const std::function<bool(uint64_t, void*)>& patch = {});
 struct BufferRange
 {
     uint64_t offset, bytes;

@@ -262,6 +262,7 @@ MemoryGraph make_rough_graph(std::string& error, const MemoryGraph& core, bool s
     }
     MemoryGraph result;
     result.loading_source_mapping = core.loading_source_mapping;
+    result.gemm_unscaled_rows = core.gemm_unscaled_rows;
     if (segmented)
         segment_reference_kv(nodes);
     if (!add_fanout(error, result, nodes))
@@ -443,7 +444,8 @@ bool match_headgroup_attention(const std::vector<MemoryNode>& nodes, size_t i,
 }
 }
 
-void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool rough, int ffn_rows, int keep_weights, bool segmented, bool pack_kv, bool headgroup_qkv)
+void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool rough, int ffn_rows, int keep_weights,
+    bool segmented, bool pack_kv, bool scaled_fp16, bool headgroup_qkv)
 {
     if (rough)
     {
@@ -520,9 +522,12 @@ void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool roug
         {
             const auto& down = source[i + 4];
             graph.ffn_down_layers.emplace(node.name, down.name);
-            append_node(graph, { "H3FFN", node.name, node.inputs, down.outputs,
+            MemoryNode ffn { "H3FFN", node.name, node.inputs, down.outputs,
                 { { 0, std::to_string(kDiTWidth) }, { 1, std::to_string(kDiTFfnWidth) },
-                    { 2, std::to_string(ffn_rows) }, { 7, std::to_string(keep_weights) } }, {} });
+                    { 2, std::to_string(ffn_rows) }, { 7, std::to_string(keep_weights) } }, {} };
+            if (!scaled_fp16)
+                ffn.parameters[8] = "0";
+            append_node(graph, std::move(ffn));
             i += n;
             continue;
         }

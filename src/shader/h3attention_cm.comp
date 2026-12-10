@@ -838,6 +838,9 @@ void main()
                 pm[zm][zp] = coopmat<bfloat16_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA>(a);
 #else
                 coopmat<bfloat16_t, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> b = coopmat<bfloat16_t, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(a);
+#if !coopmat_reductions
+                subgroupBarrier();
+#endif
                 coopMatStore(b, tmp_s, ((sgi * UNROLL_SG_M + zm) * UNROLL_P_N + zp) * M * N, N * coopmat_16bit_stride_scale, gl_CooperativeMatrixLayoutRowMajor);
 #endif
             }
@@ -1164,6 +1167,9 @@ void main()
             pm[zm] = coopmat<bfloat16_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA>(a);
 #else
             coopmat<bfloat16_t, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> b = coopmat<bfloat16_t, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(a);
+#if !coopmat_reductions
+            subgroupBarrier();
+#endif
             coopMatStore(b, tmp_s, (sgi * UNROLL_SG_M + zm) * M * N, N * coopmat_16bit_stride_scale, gl_CooperativeMatrixLayoutRowMajor);
 #endif
         }

@@ -28,6 +28,14 @@ layout(binding = 6) readonly buffer RK_blob { uvec4 RK_blob_data[]; };
 layout(binding = 7) readonly buffer RV_blob { uvec4 RV_blob_data[]; };
 #endif
 
+#if H3_ATTENTION_RANGE_FALLBACK
+#if H3_SEGMENTED
+layout(binding = 8) readonly buffer range_blob { uint range_flags[]; };
+#else
+layout(binding = 4) readonly buffer range_blob { uint range_flags[]; };
+#endif
+#endif
+
 layout(push_constant) uniform parameter
 {
     float scale;
@@ -198,6 +206,11 @@ void main()
 
     if (gz >= p.num_heads)
         return;
+
+#if H3_ATTENTION_RANGE_FALLBACK
+    if (range_flags[gz] == 0)
+        return;
+#endif
 
     // neither gl_SubgroupSize nor gl_WorkGroupSize.x is a constant
     const uint local_size = subgroup_size * UNROLL_WG_M;

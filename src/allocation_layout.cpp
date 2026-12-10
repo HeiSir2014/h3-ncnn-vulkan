@@ -56,7 +56,7 @@ FlashAttentionTile flash_attention_tile(const ncnn::VulkanDevice* device, bool b
     return tile;
 }
 
-AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool bf16)
+AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool bf16, bool scaled_fp16)
 {
     AllocationLayout result;
     result.gpu = true;
@@ -79,49 +79,70 @@ AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool 
             = std::lcm(result.buffer_alignment, static_cast<uint64_t>(info.non_coherent_atom_size()));
     }
     if (info.support_VK_KHR_robustness2() || info.support_VK_EXT_robustness2())
-        result.buffer_alignment = std::lcm(result.buffer_alignment,
-            static_cast<uint64_t>(info.queryRobustness2Properties().robustStorageBufferAccessSizeAlignment));
+    {
+        const uint64_t alignment = info.queryRobustness2Properties().robustStorageBufferAccessSizeAlignment;
+        result.buffer_alignment = std::lcm(result.buffer_alignment, alignment);
+    }
+    result.weight_buffer_alignment = std::lcm(std::lcm(result.buffer_alignment, uint64_t(4)),
+        uint64_t(info.non_coherent_atom_size()));
     result.memory_map_alignment = std::max<uint64_t>(info.memory_map_alignment(), info.non_coherent_atom_size());
     const uint32_t reduction = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
     result.subgroup_reductions = info.subgroup_size() >= 4 && info.subgroup_size() <= 128
         && (info.support_subgroup_ops() & reduction) == reduction;
-    const bool cooperative = bf16 && info.support_bf16_cooperative_matrix() && info.vendor_id() != 0x5143;
-    if (cooperative && info.support_bf16_storage() && info.support_cooperative_matrix())
+    const bool native_bf16 = bf16 && supports_native_bf16_cooperative_matrix(info);
+    const bool cooperative = native_bf16 && info.vendor_id() != 0x5143;
+    const bool ffn_emulation = scaled_fp16 && bf16 && !native_bf16
+        && info.support_fp16_arithmetic() && info.support_cooperative_matrix();
+    if (cooperative || ffn_emulation)
     {
         ncnn::Option opt;
         opt.use_vulkan_compute = true;
         opt.use_bf16_packed = info.support_bf16_packed();
-        opt.use_bf16_storage = true;
+        opt.use_bf16_storage = info.support_bf16_storage();
         opt.use_fp16_packed = false;
         opt.use_fp16_storage = false;
         opt.use_fp16_arithmetic = false;
-        result.ffn_weight_columns = [device, opt](int rows, int k, int n, bool gate)
+        result.ffn_weight_layout = [device, opt, ffn_emulation](int rows, int k, int n, bool gate, bool live)
         {
-            return ffn_weight_columns(device, opt, rows, k, n, gate);
+            return ffn_weight_layout(device, opt, rows, k, n, gate, live, ffn_emulation);
         };
     }
     result.flash_output_limit = flash_attention_tile(device, bf16).output_limit;
-    result.gemm_weight_shape
-        = [device, cooperative](std::string& resource_error, uint64_t raw_m, uint64_t raw_n, uint64_t raw_k)
+    result.gemm_scaled_fp16 = bf16 && !cooperative && info.vendor_id() != 0x5143
+        && (info.support_bf16_packed() || info.support_bf16_storage())
+        && info.support_cooperative_matrix() && info.support_fp16_arithmetic()
+        && (info.support_subgroup_ops() & VK_SUBGROUP_FEATURE_BASIC_BIT)
+        && properties.limits.maxPerStageDescriptorStorageBuffers >= 9 && properties.limits.maxDescriptorSetStorageBuffers >= 9;
+    result.gemm_tile = [device, cooperative, emulate = result.gemm_scaled_fp16](uint64_t raw_m, uint64_t raw_n, uint64_t raw_k) -> GemmTile
     {
-        if (!cooperative)
-            return std::array<uint64_t, 3> { raw_m, raw_n, raw_k };
+        if (!cooperative && !emulate)
+            return {};
         const auto& kernel_info = device->info;
         const int m0 = static_cast<int>(raw_m ? raw_m : 1024), n0 = static_cast<int>(raw_n ? raw_n : 1024),
                   k0 = static_cast<int>(raw_k ? raw_k : 1024);
         int m = 0, n = 0, k = 0, subgroup = 0;
         VkComponentTypeKHR accumulator;
-        kernel_info.get_optimal_cooperative_matrix_mnk(m0, n0, k0, VK_COMPONENT_TYPE_BFLOAT16_KHR,
+        kernel_info.get_optimal_cooperative_matrix_mnk(m0, n0, k0, emulate ? VK_COMPONENT_TYPE_FLOAT16_KHR : VK_COMPONENT_TYPE_BFLOAT16_KHR,
             VK_COMPONENT_TYPE_FLOAT32_KHR, VK_SCOPE_SUBGROUP_KHR, m, n, k, subgroup, accumulator);
-        if (!m || (kernel_info.support_VK_KHR_cooperative_matrix() && ((m != 4 && m % 8) || n % 8 || k % 8)))
-            return std::array<uint64_t, 3> { raw_m, raw_n, raw_k };
+        if (!m || (kernel_info.support_VK_KHR_cooperative_matrix() && ((m != 4 && m % 8) || n % 8 || k % 8))
+            || (emulate && (m % 4 || n % 4 || k % 4)))
+            return {};
         int sm = std::min((m0 + m - 1) / m, 2), sn = std::min((n0 + n - 1) / n, 2),
             sk = std::min((k0 + k - 1) / k, 2);
         int wm = std::min((m0 + m * sm - 1) / (m * sm), 2), wn = std::min((n0 + n * sn - 1) / (n * sn), 2);
+        const uint64_t a = 8ull * std::max(m * (k / 4), k * (m / 4));
+        const uint64_t b = 8ull * std::max(k * (n / 4), n * (k / 4));
+        const uint64_t c = (emulate ? 4ull : 2ull) * m * n;
+        const auto subgroup_ops = kernel_info.support_subgroup_ops();
         for (;;)
         {
-            const uint64_t a = 16ull * m * (k / 8), b = 16ull * n * (k / 8), c = 16ull * m * (n / 8);
-            const uint64_t shared = a * wm * sm * sk + b * wn * sn * sk + c * wm * wn * sm * sn;
+            uint64_t shared = a * wm * sm * sk + b * wn * sn * sk + c * wm * wn * sm * sn;
+            if (emulate)
+            {
+                shared += 4ull * (m * sm * wm + n * sn * wn + 1);
+                if (subgroup_ops & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)
+                    shared += 16ull * wm * wn;
+            }
             const uint32_t invocations = static_cast<uint32_t>(subgroup * wm * wn);
             if (shared <= kernel_info.max_shared_memory_size()
                 && invocations <= kernel_info.max_workgroup_invocations()
@@ -139,19 +160,14 @@ AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool 
             else if (sm > 1)
                 sm = 1;
             else
-                return std::array<uint64_t, 3> { raw_m, raw_n, raw_k };
+                return {};
         }
-        return std::array<uint64_t, 3> {
-            raw_m ? aligned_memory_bytes(resource_error, raw_m, static_cast<uint64_t>(m * sm * wm)) : 0,
-            raw_n ? aligned_memory_bytes(resource_error, raw_n, static_cast<uint64_t>(n * sn * wn)) : 0,
-            raw_k ? aligned_memory_bytes(resource_error, raw_k, static_cast<uint64_t>(k)) : 0
-        };
+        return {static_cast<uint64_t>(m * sm * wm), static_cast<uint64_t>(n * sn * wn), static_cast<uint64_t>(k), emulate};
     };
-    auto cache = std::make_shared<std::map<std::pair<uint64_t, bool>, uint64_t>>();
-    result.memory_requirement
-        = [device, cache](std::string& resource_error, uint64_t bytes, bool staging) -> uint64_t
+    auto cache = std::make_shared<std::map<std::pair<uint64_t, BufferKind>, uint64_t>>();
+    result.memory_requirement = [device, cache](std::string& resource_error, uint64_t bytes, BufferKind kind) -> uint64_t
     {
-        const auto key = std::make_pair(bytes, staging);
+        const auto key = std::make_pair(bytes, kind);
         auto known = cache->find(key);
         if (known != cache->end())
             return known->second;
@@ -159,7 +175,7 @@ AllocationLayout query_allocation_layout(const ncnn::VulkanDevice* device, bool 
         buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         buffer_info.size = bytes;
         buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        if (!staging)
+        if (kind != BufferKind::Transfer)
             buffer_info.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         VkBuffer buffer = VK_NULL_HANDLE;

@@ -1,0 +1,420 @@
+// Cooperative matrix tiling adapted from ncnn gemm_cm.comp, Copyright 2025 Tencent.
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+
+#version 450
+
+#if ncnn_vendorID == 0x5143 || ncnn_vendorID == 0x13b5
+#if ncnn_VK_KHR_cooperative_matrix
+// adreno and mali count the packed input stride in 32-bit words
+#define coopMatLoad(m, buf, element, stride, layout) coopMatLoad(m, buf, element, (stride) * 2, layout)
+#endif
+#endif
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+#if ncnn_VK_KHR_cooperative_matrix
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#elif ncnn_VK_NV_cooperative_matrix
+#extension GL_NV_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#endif
+
+layout(constant_id = 0) const uint M = 16;
+layout(constant_id = 1) const uint N = 16;
+layout(constant_id = 2) const uint K = 16;
+layout(constant_id = 3) const uint subgroup_size = 32;
+layout(constant_id = 4) const uint UNROLL_SG_M = 2;
+layout(constant_id = 5) const uint UNROLL_SG_N = 2;
+layout(constant_id = 6) const uint UNROLL_SG_K = 2;
+layout(constant_id = 7) const uint UNROLL_WG_M = 2;
+layout(constant_id = 8) const uint UNROLL_WG_N = 2;
+
+layout(binding = 0) readonly buffer A_blob { uvec2 A_blob_data[]; };
+layout(binding = 1) readonly buffer B_blob { uvec2 B_blob_data[]; };
+layout(binding = 2) writeonly buffer top_blob { sfpvec4 top_blob_data[]; };
+layout(binding = 3) readonly buffer A_scales { int A_scales_data[]; };
+layout(binding = 4) readonly buffer B_scales { int B_scales_data[]; };
+layout(binding = 5) readonly buffer A_bf16_blob { uvec2 A_bf16_blob_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    int GK;
+    int GN;
+    int GM;
+    int first_in;
+    int first_out;
+    int A_elempack;
+    int out_elempack;
+} p;
+
+const uint Md4 = M / 4;
+const uint Nd4 = N / 4;
+const uint Kd4 = K / 4;
+
+const uint BLOCK_Nd4 = Nd4 * UNROLL_SG_N * UNROLL_WG_N;
+const uint BLOCK_K = K * UNROLL_SG_K;
+
+shared uvec2 tmp_b[BLOCK_K * BLOCK_Nd4 * 2];
+#if ncnn_VK_KHR_cooperative_matrix
+shared afpvec4 tmp_o[UNROLL_WG_M * UNROLL_WG_N][M * Nd4];
+shared afpvec4 tmp_g[UNROLL_WG_M * UNROLL_WG_N][M * Nd4];
+#elif ncnn_VK_NV_cooperative_matrix
+shared afp tmp_o[UNROLL_WG_M * UNROLL_WG_N * M * N];
+shared afp tmp_g[UNROLL_WG_M * UNROLL_WG_N * M * N];
+#endif
+
+const uint BM = M * UNROLL_SG_M * UNROLL_WG_M;
+const uint BN = N * UNROLL_SG_N * UNROLL_WG_N;
+const int unscaled = 256;
+shared int tmp_sa[BM];
+shared int tmp_sb[BN * 2];
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+shared ivec4 tmp_scale_range[UNROLL_WG_M * UNROLL_WG_N];
+#endif
+shared int tmp_use_fp32;
+
+uint load_bf16(uvec2 v, uint lane)
+{
+    return (v[lane / 2] >> (lane % 2 * 16)) & 65535u;
+}
+
+// read original A and restore safe B columns directly from the packed tile
+float dot_product(uint row, uint col, uint panel, uint bank, int sb)
+{
+    const bool pack4 = p.A_elempack == 4;
+    const uint A_offset = pack4 ? row / 4 * uint(p.GK) : row * (uint(p.GK) / 4);
+    const uint B_offset = panel + (bank * BLOCK_Nd4 + col / N * Nd4) * K + col % N / 4;
+    const uint B_step = BLOCK_Nd4 * 2;
+    float acc = 0.f;
+    for (uint kb = 0; kb < uint(p.GK); kb += K)
+    {
+        for (uint k = 0; k < K; k += 4)
+        {
+            const uvec2 a4 = pack4 ? uvec2(0u) : A_bf16_blob_data[A_offset + (kb + k) / 4];
+            [[unroll]] for (uint i = 0; i < 4; i++)
+            {
+                const uint a = pack4 ? load_bf16(A_bf16_blob_data[A_offset + kb + k + i], row % 4) : load_bf16(a4, i);
+                uint b = load_bf16(B_blob_data[B_offset + kb * B_step + (k + i) * Nd4], col % 4);
+                if (sb != unscaled && (b & 32767u) != 0)
+                {
+                    const int exponent = int((b >> 10) & 31u) - 15 + sb + 127;
+                    b = (b & 32768u) | (uint(exponent) << 7) | ((b & 1023u) >> 3);
+                }
+                acc += uintBitsToFloat(a << 16) * uintBitsToFloat(b << 16);
+            }
+        }
+    }
+    return acc;
+}
+
+void main()
+{
+    // visit four M tiles for each N tile before moving to the next weight panel
+    const uint wgi = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint first = wgi / (gl_NumWorkGroups.x * 4u) * 4u;
+    const uint height = min(4u, gl_NumWorkGroups.y - first);
+    const uint within = wgi - first * gl_NumWorkGroups.x;
+    const uint wgmi = first + within % height;
+    const uint wgni = within / height;
+    const uint sgi = gl_SubgroupID;
+    const uint sgmi = sgi / UNROLL_WG_N;
+    const uint sgni = sgi % UNROLL_WG_N;
+    const uint si = gl_SubgroupInvocationID;
+    const uint mi = (wgmi * UNROLL_WG_M + sgmi) * UNROLL_SG_M * M;
+    const uint ni = (wgni * UNROLL_WG_N + sgni) * UNROLL_SG_N * N;
+
+#if ncnn_VK_KHR_cooperative_matrix
+    coopmat<afp, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> sum_up[UNROLL_SG_N][UNROLL_SG_M];
+    coopmat<afp, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> sum_gate[UNROLL_SG_N][UNROLL_SG_M];
+#elif ncnn_VK_NV_cooperative_matrix
+    fcoopmatNV<32, gl_ScopeSubgroup, M, N> sum_up[UNROLL_SG_N][UNROLL_SG_M];
+    fcoopmatNV<32, gl_ScopeSubgroup, M, N> sum_gate[UNROLL_SG_N][UNROLL_SG_M];
+#endif
+    [[unroll]] for (uint zn = 0; zn < UNROLL_SG_N; zn++)
+    {
+        [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
+        {
+#if ncnn_VK_KHR_cooperative_matrix
+            sum_up[zn][zm] = coopmat<afp, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(0.f);
+            sum_gate[zn][zm] = coopmat<afp, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(0.f);
+#elif ncnn_VK_NV_cooperative_matrix
+            sum_up[zn][zm] = fcoopmatNV<32, gl_ScopeSubgroup, M, N>(0.f);
+            sum_gate[zn][zm] = fcoopmatNV<32, gl_ScopeSubgroup, M, N>(0.f);
+#endif
+        }
+    }
+
+    const uint Kd4_M_USGM_USGK = Kd4 * M * UNROLL_SG_M * UNROLL_SG_K;
+    const uint A_tile = (wgmi * UNROLL_WG_M + sgmi) * Kd4 * M * UNROLL_SG_M * (uint(p.GK) / K);
+    const uint gm0 = wgmi * BM;
+    const uint gn0 = wgni * BN;
+    const uint li = gl_LocalInvocationID.x;
+    const uint threads = subgroup_size * UNROLL_WG_M * UNROLL_WG_N;
+    const uint rows = min(BM, uint(p.GM) - gm0);
+    const uint cols = min(BN, uint(p.GN) - gn0);
+    const uint padded_n = (uint(p.GN) + BN - 1) / BN * BN;
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+    ivec2 min_scale = ivec2(256);
+    ivec2 max_scale = ivec2(-256);
+#endif
+    for (uint i = li; i < rows; i += threads)
+    {
+        const int sa = A_scales_data[gm0 + i];
+        tmp_sa[i] = sa;
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+        if (sa != unscaled)
+        {
+            min_scale.x = min(min_scale.x, sa);
+            max_scale.x = max(max_scale.x, sa);
+        }
+#endif
+    }
+    for (uint i = li; i < BN * 2; i += threads)
+    {
+        const int sb = B_scales_data[i / BN * padded_n + gn0 + i % BN];
+        tmp_sb[i] = sb;
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+        if (i % BN < cols && sb != unscaled)
+        {
+            min_scale.y = min(min_scale.y, sb);
+            max_scale.y = max(max_scale.y, sb);
+        }
+#endif
+    }
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+    min_scale = subgroupMin(min_scale);
+    max_scale = subgroupMax(max_scale);
+    if (subgroupElect())
+        tmp_scale_range[sgi] = ivec4(min_scale, max_scale);
+#endif
+    barrier();
+
+    if (li == 0)
+    {
+        ivec2 min_s = ivec2(256);
+        ivec2 max_s = ivec2(-256);
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+        [[unroll]] for (uint i = 0; i < UNROLL_WG_M * UNROLL_WG_N; i++)
+        {
+            const ivec4 s = tmp_scale_range[i];
+            min_s = min(min_s, s.xy);
+            max_s = max(max_s, s.zw);
+        }
+#else
+        for (uint i = 0; i < rows; i++)
+        {
+            const int sa = tmp_sa[i];
+            if (sa == unscaled)
+                continue;
+            min_s.x = min(min_s.x, sa);
+            max_s.x = max(max_s.x, sa);
+        }
+        for (uint bank = 0; bank < 2; bank++)
+        {
+            for (uint i = 0; i < cols; i++)
+            {
+                const int sb = tmp_sb[bank * BN + i];
+                if (sb == unscaled)
+                    continue;
+                min_s.y = min(min_s.y, sb);
+                max_s.y = max(max_s.y, sb);
+            }
+        }
+#endif
+        // scaled operands are below 2^16 and are multiples of 2^-21
+        const int log2_k = findMSB(uint(p.GK - 1)) + 1;
+        tmp_use_fp32 = int(max_s.x + max_s.y + 32 + log2_k > 126 || min_s.x + min_s.y - 42 < -126);
+    }
+    barrier();
+
+    // B is packed in full workgroup panels, including the last N tile
+    const uint B_kstep = BLOCK_Nd4 * 2;
+    const uint B_panel = wgni * uint(p.GK) * B_kstep;
+    const uint B_subgroup = sgni * UNROLL_SG_N * (K * Nd4);
+    const uint B_vectors = BLOCK_K * B_kstep;
+    const uint local_size = subgroup_size * UNROLL_WG_M * UNROLL_WG_N;
+    const uint B_loads = (B_vectors + local_size - 1) / local_size;
+    uvec2 prefetch_tmp_b[B_loads];
+    uvec2 mask_b[B_loads];
+    [[unroll]] for (uint q = 0; q < B_loads; q++)
+    {
+        const uint i = q * local_size + gl_LocalInvocationID.x;
+        if (B_vectors % local_size == 0 || i < B_vectors)
+        {
+            prefetch_tmp_b[q] = B_blob_data[B_panel + i];
+            const uint bank = (i % (K * B_kstep)) / (K * BLOCK_Nd4);
+            const uint j = i % (K * BLOCK_Nd4);
+            const uint c = j / (K * Nd4) * N + j % Nd4 * 4 + bank * BN;
+            const uvec4 mask = mix(uvec4(65535u), uvec4(0u),
+                equal(ivec4(tmp_sb[c], tmp_sb[c + 1], tmp_sb[c + 2], tmp_sb[c + 3]), ivec4(unscaled)));
+            mask_b[q] = uvec2(mask.x | (mask.y << 16), mask.z | (mask.w << 16));
+        }
+    }
+    for (uint kk = 0; kk < uint(p.GK); kk += BLOCK_K)
+    {
+        [[unroll]] for (uint q = 0; q < B_loads; q++)
+        {
+            const uint i = q * local_size + gl_LocalInvocationID.x;
+            if (B_vectors % local_size == 0 || i < B_vectors)
+            {
+                tmp_b[i] = prefetch_tmp_b[q] & mask_b[q];
+            }
+        }
+        barrier();
+
+        // prefetch the next K tile
+        if (kk + BLOCK_K < uint(p.GK))
+        {
+            [[unroll]] for (uint q = 0; q < B_loads; q++)
+            {
+                const uint i = q * local_size + gl_LocalInvocationID.x;
+                if (B_vectors % local_size == 0 || i < B_vectors)
+                    prefetch_tmp_b[q] = B_blob_data[B_panel + (kk + BLOCK_K) * B_kstep + i];
+            }
+        }
+
+        [[unroll]] for (uint zk = 0; zk < UNROLL_SG_K; zk++)
+        {
+#if ncnn_VK_KHR_cooperative_matrix
+            coopmat<float16_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a_frag[UNROLL_SG_M];
+#elif ncnn_VK_NV_cooperative_matrix
+            fcoopmatNV<16, gl_ScopeSubgroup, M, K> a_frag[UNROLL_SG_M];
+#endif
+            [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
+            {
+                const uint index = (zm * UNROLL_SG_K + zk) * (M * Kd4);
+                const uint offset = A_tile + kk / BLOCK_K * Kd4_M_USGM_USGK + index;
+#if ncnn_VK_KHR_cooperative_matrix
+                coopMatLoad(a_frag[zm], A_blob_data, offset, Md4, gl_CooperativeMatrixLayoutColumnMajor);
+#elif ncnn_VK_NV_cooperative_matrix
+                coopMatLoadNV(a_frag[zm], A_blob_data, offset, Md4, true);
+#endif
+            }
+
+            const uint B_offset = B_subgroup + zk * K * B_kstep;
+            [[unroll]] for (uint zn = 0; zn < UNROLL_SG_N; zn++)
+            {
+                const uint index = B_offset + zn * (K * Nd4);
+#if ncnn_VK_KHR_cooperative_matrix
+                coopmat<float16_t, gl_ScopeSubgroup, K, N, gl_MatrixUseB> b_frag;
+                coopMatLoad(b_frag, tmp_b, index, Nd4, gl_CooperativeMatrixLayoutRowMajor);
+#elif ncnn_VK_NV_cooperative_matrix
+                fcoopmatNV<16, gl_ScopeSubgroup, K, N> b_frag;
+                coopMatLoadNV(b_frag, tmp_b, index, Nd4, false);
+#endif
+                [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
+                {
+#if ncnn_VK_KHR_cooperative_matrix
+                    sum_up[zn][zm] = coopMatMulAdd(a_frag[zm], b_frag, sum_up[zn][zm]);
+#elif ncnn_VK_NV_cooperative_matrix
+                    sum_up[zn][zm] = coopMatMulAddNV(a_frag[zm], b_frag, sum_up[zn][zm]);
+#endif
+                }
+#if ncnn_VK_KHR_cooperative_matrix
+                coopMatLoad(b_frag, tmp_b, index + BLOCK_Nd4 * K, Nd4, gl_CooperativeMatrixLayoutRowMajor);
+#elif ncnn_VK_NV_cooperative_matrix
+                coopMatLoadNV(b_frag, tmp_b, index + BLOCK_Nd4 * K, Nd4, false);
+#endif
+                [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
+                {
+#if ncnn_VK_KHR_cooperative_matrix
+                    sum_gate[zn][zm] = coopMatMulAdd(a_frag[zm], b_frag, sum_gate[zn][zm]);
+#elif ncnn_VK_NV_cooperative_matrix
+                    sum_gate[zn][zm] = coopMatMulAddNV(a_frag[zm], b_frag, sum_gate[zn][zm]);
+#endif
+                }
+            }
+        }
+        barrier();
+    }
+
+    // store the accumulator in pack1 or pack4 order
+    const uint stride = uint(p.GN);
+    [[unroll]] for (uint zn = 0; zn < UNROLL_SG_N; zn++)
+    {
+        [[unroll]] for (uint zm = 0; zm < UNROLL_SG_M; zm++)
+        {
+            if (p.out_elempack == 1)
+            {
+#if ncnn_VK_KHR_cooperative_matrix
+                coopMatStore(sum_up[zn][zm], tmp_o[sgi], 0, Nd4, gl_CooperativeMatrixLayoutRowMajor);
+#elif ncnn_VK_NV_cooperative_matrix
+                coopMatStoreNV(sum_up[zn][zm], tmp_o, sgi * M * N, N, false);
+#endif
+#if ncnn_VK_KHR_cooperative_matrix
+                coopMatStore(sum_gate[zn][zm], tmp_g[sgi], 0, Nd4, gl_CooperativeMatrixLayoutRowMajor);
+#elif ncnn_VK_NV_cooperative_matrix
+                coopMatStoreNV(sum_gate[zn][zm], tmp_g, sgi * M * N, N, false);
+#endif
+            }
+            else
+            {
+#if ncnn_VK_KHR_cooperative_matrix
+                coopMatStore(sum_up[zn][zm], tmp_o[sgi], 0, Md4, gl_CooperativeMatrixLayoutColumnMajor);
+#elif ncnn_VK_NV_cooperative_matrix
+                coopMatStoreNV(sum_up[zn][zm], tmp_o, sgi * M * N, M, true);
+#endif
+#if ncnn_VK_KHR_cooperative_matrix
+                coopMatStore(sum_gate[zn][zm], tmp_g[sgi], 0, Md4, gl_CooperativeMatrixLayoutColumnMajor);
+#elif ncnn_VK_NV_cooperative_matrix
+                coopMatStoreNV(sum_gate[zn][zm], tmp_g, sgi * M * N, M, true);
+#endif
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+
+#if H3FFN_SINGLE_SUBGROUP
+            [[unroll]] for (uint q = 0; q < (M * Nd4 + subgroup_size - 1) / subgroup_size; q++)
+            {
+                const uint i = q * subgroup_size + si;
+                if (M * Nd4 % subgroup_size != 0 && i >= M * Nd4)
+                    continue;
+#else
+            for (uint i = si; i < M * Nd4; i += subgroup_size)
+            {
+#endif
+                const uint row = mi + zm * M + (p.out_elempack == 1 ? i / Nd4 : i % Md4 * 4);
+                const uint col = ni + zn * N + (p.out_elempack == 1 ? i % Nd4 * 4 : i / Md4);
+                if (row >= uint(p.GM) || col >= uint(p.GN))
+                    continue;
+                const uint index = p.out_elempack == 1 ? ((uint(p.first_out) + row) * stride + col) / 4
+                                                       : ((uint(p.first_out) + row) / 4) * stride + col;
+#if ncnn_VK_KHR_cooperative_matrix
+                afpvec4 u = tmp_o[sgi][i];
+                afpvec4 g = tmp_g[sgi][i];
+#elif ncnn_VK_NV_cooperative_matrix
+                const uint base = sgi * M * N + i * 4;
+                afpvec4 u = afpvec4(tmp_o[base], tmp_o[base + 1], tmp_o[base + 2], tmp_o[base + 3]);
+                afpvec4 g = afpvec4(tmp_g[base], tmp_g[base + 1], tmp_g[base + 2], tmp_g[base + 3]);
+#endif
+                const uint r0 = row - gm0;
+                const uint c0 = col - gn0;
+                [[unroll]] for (uint j = 0; j < 4; j++)
+                {
+                    const uint r = r0 + (p.out_elempack == 4 ? j : 0);
+                    const uint c = c0 + (p.out_elempack == 1 ? j : 0);
+                    const int sa = tmp_sa[r];
+                    const int sb = tmp_sb[c];
+                    if (tmp_use_fp32 != 0 || sa == unscaled || sb == unscaled)
+                        u[j] = dot_product(gm0 + r, c, B_panel, 0, sb);
+                    else
+                        u[j] *= uintBitsToFloat(uint(127 + sa + sb) << 23);
+                    const int sb_gate = tmp_sb[BN + c];
+                    if (tmp_use_fp32 != 0 || sa == unscaled || sb_gate == unscaled)
+                        g[j] = dot_product(gm0 + r, c, B_panel, 1, sb_gate);
+                    else
+                        g[j] *= uintBitsToFloat(uint(127 + sa + sb_gate) << 23);
+                }
+                u *= g / (afpvec4(1.f) + exp(-g));
+                buffer_st4(top_blob_data, index, u);
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+    }
+}

@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+layout(constant_id = 0) const uint M = 16;
+layout(constant_id = 1) const uint K = 16;
+layout(constant_id = 2) const uint UNROLL_SG_M = 2;
+layout(constant_id = 3) const uint UNROLL_SG_K = 2;
+layout(constant_id = 4) const uint UNROLL_WG_M = 2;
+layout(constant_id = 5) const uint local_size = 128;
+
+layout(binding = 0) readonly buffer A_blob { uvec2 A_blob_data[]; };
+layout(binding = 1) writeonly buffer packed_blob { uvec2 packed_blob_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    int GK;
+    int GM;
+    int A_elempack;
+} p;
+
+const uint Md4 = M / 4;
+const uint BM = M * UNROLL_SG_M;
+const uint BK = K * UNROLL_SG_K;
+
+void main()
+{
+    const uint wgi = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint row4 = wgi * local_size + gl_LocalInvocationID.x;
+    const uint padded_m = (uint(p.GM) + BM * UNROLL_WG_M - 1) / (BM * UNROLL_WG_M) * BM * UNROLL_WG_M;
+    const uint k = row4 % uint(p.GK);
+    const uint row = row4 / uint(p.GK) * 4;
+    if (row >= padded_m)
+        return;
+
+    const uint zm = row % BM / M;
+    const uint zk = k % BK / K;
+    const uint offset = row / BM * (BM / 4) * uint(p.GK)
+        + (k / BK * UNROLL_SG_M * UNROLL_SG_K + zm * UNROLL_SG_K + zk) * K * Md4
+        + k % K * Md4 + row % M / 4;
+
+    uvec2 a = uvec2(0u);
+    if (row < uint(p.GM))
+    {
+        if (p.A_elempack == 4)
+            a = A_blob_data[row4];
+        else
+        {
+            const uint word = k / 2 % 2;
+            const uint shift = (k % 2) * 16;
+            const uint base = row * (uint(p.GK) / 4) + k / 4;
+            const uint stride = uint(p.GK) / 4;
+            const uint a0 = (A_blob_data[base][word] >> shift) & 65535u;
+            const uint a1 = row + 1 < uint(p.GM) ? (A_blob_data[base + stride][word] >> shift) & 65535u : 0u;
+            const uint a2 = row + 2 < uint(p.GM) ? (A_blob_data[base + 2 * stride][word] >> shift) & 65535u : 0u;
+            const uint a3 = row + 3 < uint(p.GM) ? (A_blob_data[base + 3 * stride][word] >> shift) & 65535u : 0u;
+            a = uvec2(a0 | (a1 << 16), a2 | (a3 << 16));
+        }
+    }
+    packed_blob_data[offset] = a;
+}

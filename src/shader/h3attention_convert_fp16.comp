@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+layout(binding = 0) readonly buffer input_blob { uvec4 input_data[]; };
+layout(binding = 1) writeonly buffer converted_blob { uvec4 converted_data[]; };
+layout(binding = 2) buffer range_blob { uint range_flags[]; };
+
+layout(push_constant) uniform parameter
+{
+    int blocks;
+    int input_stride;
+    int output_stride;
+    int pack;
+} p;
+
+layout(constant_id = 0) const float operand_scale = 1.f;
+
+uvec4 convert_bf16(uvec4 v, uint head)
+{
+    // keep zero and require normal fp16 for all other operands
+    const uint lowest = floatBitsToUint(0.00006103515625f / operand_scale) >> 16;
+    const uint highest = floatBitsToUint(65504.f / operand_scale) >> 16;
+    const uvec4 lo = v & 0x7fffu;
+    const uvec4 hi = (v >> 16) & 0x7fffu;
+    // unsigned subtraction also detects nonzero magnitudes smaller than lowest
+    if (any(greaterThan(mix(lo - lowest, uvec4(0), equal(lo, uvec4(0))), uvec4(highest - lowest)))
+        || any(greaterThan(mix(hi - lowest, uvec4(0), equal(hi, uvec4(0))), uvec4(highest - lowest))))
+        atomicOr(range_flags[head], 1u);
+    return uvec4(packHalf2x16(unpackBFloat2x16(v.x) * operand_scale), packHalf2x16(unpackBFloat2x16(v.y) * operand_scale),
+                 packHalf2x16(unpackBFloat2x16(v.z) * operand_scale), packHalf2x16(unpackBFloat2x16(v.w) * operand_scale));
+}
+
+void main()
+{
+    const uint block = gl_GlobalInvocationID.x;
+    const uint group = gl_GlobalInvocationID.y;
+    if (block >= p.blocks)
+        return;
+    if (p.pack == 0)
+    {
+        range_flags[block] = 0;
+        return;
+    }
+    if (p.pack == 1)
+    {
+        const uvec4 v = input_data[group * p.input_stride + block];
+        converted_data[group * p.output_stride + block] = convert_bf16(v, group);
+        return;
+    }
+
+    const uint start = group * p.input_stride + block * 4;
+    const uvec4 a = input_data[start];
+    const uvec4 b = input_data[start + 1];
+    const uvec4 c = input_data[start + 2];
+    const uvec4 d = input_data[start + 3];
+    [[unroll]] for (uint h = 0; h < 4; h++)
+    {
+        const uint lane = h >> 1;
+        const uint shift = (h & 1u) * 16;
+        const uvec4 lo = (uvec4(a[lane], b[lane], c[lane], d[lane]) >> shift) & 65535u;
+        const uvec4 hi = (uvec4(a[lane + 2], b[lane + 2], c[lane + 2], d[lane + 2]) >> shift) & 65535u;
+        converted_data[(group * 4 + h) * p.output_stride + block] = convert_bf16(lo | (hi << 16), group * 4 + h);
+    }
+}
