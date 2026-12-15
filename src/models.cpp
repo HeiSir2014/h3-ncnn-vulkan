@@ -403,8 +403,9 @@ std::unique_ptr<ncnn::Net> H3ModelSet::load(std::string& error, Component compon
                 error = "cannot register transformer tiles";
                 return nullptr;
             }
+            const bool segmented = attention && attention->supports_segmented(attention->unpack_heads, memory_plan_.scaled_fp16);
             const bool headgroup_qkv = !rough && !lora_ && attention && device_supports_headgroup_qkv(device());
-            prepare_transformer_graph(error, graph, rough, plan.ffn_rows, plan.ffn_keep_weights, attention && attention->pipeline(true, attention->unpack_heads),
+            prepare_transformer_graph(error, graph, rough, plan.ffn_rows, plan.ffn_keep_weights, segmented,
                 attention && attention->pack_keys_values(), memory_plan_.scaled_fp16, headgroup_qkv);
             if (!error.empty())
                 return nullptr;

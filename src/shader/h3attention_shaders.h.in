@@ -25,13 +25,17 @@ const char* const attention_cm_shaders[2] = {
     R"h3glsl(@h3attention_cm@)h3glsl",
     R"h3glsl(@h3attention_cm_segmented@)h3glsl",
 };
-const char* const attention_cm_pack1_shaders[2] = {
-    R"h3glsl(@h3attention_cm_pack1@)h3glsl",
-    R"h3glsl(@h3attention_cm_pack1_segmented@)h3glsl",
+const char* const attention_cm_convert_p_shaders[2] = {
+    R"h3glsl(@h3attention_cm_convert_p@)h3glsl",
+    R"h3glsl(@h3attention_cm_convert_p_segmented@)h3glsl",
 };
-const char* const attention_bf16s_cm_pack1_shaders[2] = {
-    R"h3glsl(@h3attention_bf16s_cm_pack1@)h3glsl",
-    R"h3glsl(@h3attention_bf16s_cm_pack1_segmented@)h3glsl",
+const char* const attention_bf16s_cm_shaders[2] = {
+    R"h3glsl(@h3attention_bf16s_cm@)h3glsl",
+    R"h3glsl(@h3attention_bf16s_cm_segmented@)h3glsl",
+};
+const char* const attention_bf16s_cm_convert_p_shaders[2] = {
+    R"h3glsl(@h3attention_bf16s_cm_convert_p@)h3glsl",
+    R"h3glsl(@h3attention_bf16s_cm_convert_p_segmented@)h3glsl",
 };
 const char attention_convert_fp16_shader[] = R"h3glsl(@h3attention_convert_fp16@)h3glsl";
 const char attention_sage_kmean_shader[] = R"h3glsl(@h3attention_sage_kmean@)h3glsl";

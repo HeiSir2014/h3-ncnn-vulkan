@@ -65,7 +65,7 @@ struct AttentionKernels
     std::unique_ptr<ncnn::Pipeline> sage_quant;
     std::unique_ptr<ncnn::Pipeline> sage_v_fp16;
     std::unique_ptr<ncnn::Pipeline> sage_i8;
-    bool prefer_unpacked = false;
+    bool prefer_native = false;
     bool use_scaled_fp16 = true;
     int unpack_heads = 0;
     int scaled_heads = 0;
@@ -78,6 +78,10 @@ struct AttentionKernels
     const ncnn::Pipeline* pipeline(bool split, int unpack, bool sparse = false) const
     {
         return (unpack ? unpacked : direct).pipeline(split, sparse);
+    }
+    bool supports_segmented(int unpack, bool scaled) const
+    {
+        return pipeline(true, unpack) && (!scaled || !convert_fp16 || (scaled_fp16.segmented && range_fallback.segmented));
     }
     bool pack_keys_values() const { return permute && concat; }
 };

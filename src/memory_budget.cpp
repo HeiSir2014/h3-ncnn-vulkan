@@ -456,10 +456,12 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
     const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate,
     const AttentionKernels* attention, int heads, const MemorySnapshot& available, bool scaled_fp16, ModelInventory& models)
 {
-    const int scaled_heads = scaled_fp16 ? heads : 0;
-    const int unpack_heads = scaled_fp16 ? 0 : heads;
+    const bool scaled_attention = scaled_fp16 && attention && attention->convert_fp16;
+    const int scaled_heads = scaled_attention ? heads : 0;
+    const int unpack_heads = scaled_attention ? 0 : heads;
     if (attention && !attention->pipeline(false, unpack_heads))
         attention = nullptr;
+    const bool segmented = attention && attention->supports_segmented(unpack_heads, scaled_fp16);
     MemoryPlan result;
     result.attention_unpack_heads = unpack_heads;
     result.attention_scaled_heads = scaled_heads;
@@ -475,9 +477,9 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
     };
     if (attention)
     {
-        if (attention->direct.pipeline(attention->cache != nullptr))
+        if (attention->direct.pipeline(segmented))
             layouts[1].compact_attention = attention_dispatch_limits(*attention, device);
-        layouts[1].direct_attention = scaled_fp16 && attention->convert_fp16
+        layouts[1].direct_attention = scaled_attention
             ? scaled_attention_dispatch_limits(*attention, device, scaled_heads)
             : attention_dispatch_limits(*attention, device, unpack_heads);
     }
@@ -667,11 +669,9 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
             }
             dit.inputs.emplace("final_raw", MemoryShape { {kDiTWidth * 2, times}, 2 });
 
+            dit.kv_cached_audio = audio_prefix;
             if (rough && !reuse)
-            {
                 dit.kv_prefix_rows = prefix;
-                dit.kv_cached_audio = audio_prefix;
-            }
             if (reuse)
             {
                 const uint64_t active_video = video - (w.rough_mode >= 2 ? reference_video : 0);
@@ -760,7 +760,7 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
             if (transformer)
             {
                 const bool headgroup_qkv = !requests[i].front().rough && !lora && attention && device_supports_headgroup_qkv(device);
-                prepare_transformer_graph(error, inventory, requests[i].front().rough, 1024, 3, attention && attention->pipeline(true, unpack_heads),
+                prepare_transformer_graph(error, inventory, requests[i].front().rough, 1024, 3, segmented,
                     attention && attention->pack_keys_values(), scaled_fp16, headgroup_qkv);
             }
             if (error.empty() && inspect && layout.gemm_scaled_fp16)
@@ -820,24 +820,37 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
     return result;
 }
 
+static auto paging_cost(const MemoryPlan& plan)
+{
+    uint64_t uploads = 0, tiles = 0, full_tiles = 0;
+    for (auto component : {Component::TransformerCore, Component::ReferenceTransformerCore})
+    {
+        const auto& stage = plan.stages[static_cast<size_t>(component)];
+        uploads += stage.selected.uploaded_bytes;
+        tiles += stage.selected.ffn_tiles;
+        full_tiles += stage.full_ffn_tiles;
+    }
+    return std::make_pair(uploads, tiles - std::min(tiles, full_tiles));
+}
+
 static MemoryPlan plan_precision_memory(std::string& error, const std::string& model, const ncnn::VulkanDevice* device,
     const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate,
     const AttentionKernels* attention, const MemorySnapshot& available, bool scaled_fp16, ModelInventory& models)
 {
-    const bool scaled_grouped = scaled_fp16 && attention && attention->convert_fp16 && attention->scaled_fp16.segmented
+    const bool scaled_attention = scaled_fp16 && attention && attention->convert_fp16;
+    const bool large_groups = scaled_attention && attention->supports_segmented(0, true)
         && std::any_of(workloads.begin(), workloads.end(), [](const MemoryWorkload& workload)
         {
             return workload.rough_mode >= 2 && workload.steps > 2;
         });
-    const bool unpacked = !scaled_fp16 && attention && attention->unpacked.pipeline(attention->cache != nullptr) != nullptr;
-    const bool grouped = scaled_grouped || unpacked;
-    const bool prefer_native = !scaled_fp16 && !unpacked && attention && attention->prefer_unpacked;
+    const bool unpacked = !scaled_attention && attention && attention->unpacked.contiguous;
+    const bool grouped = scaled_attention || unpacked;
+    const bool prefer_native = !scaled_attention && attention && attention->prefer_native;
     if (!grouped && !prefer_native)
         return plan_attention_memory(error, model, device, workloads, ram_budget, vram_budget, estimate, attention, 0, available, scaled_fp16, models);
 
     MemoryPlan preferred;
     preferred.feasible = false;
-    std::optional<MemoryPlan> limited;
     MemoryPlan minimums;
     std::string planning_error;
     const auto merge_minimum = [](MemoryPlan& plan, const MemoryPlan& trial)
@@ -852,7 +865,7 @@ static MemoryPlan plan_precision_memory(std::string& error, const std::string& m
     };
     for (int heads : { 16, 8, 4 })
     {
-        if (heads == 16 && !scaled_grouped)
+        if (heads == 16 && !large_groups)
             continue;
         std::string trial_error;
         auto trial = plan_attention_memory(trial_error, model, device, workloads, ram_budget, vram_budget, estimate,
@@ -864,47 +877,34 @@ static MemoryPlan plan_precision_memory(std::string& error, const std::string& m
                 break;
             continue;
         }
-        if (scaled_grouped && estimate)
+        if (scaled_attention && estimate)
             merge_minimum(minimums, trial);
         if (!trial.feasible)
         {
-            if (scaled_grouped && (!limited || !limited->feasible))
-                limited = std::move(trial);
+            if (scaled_attention && !preferred.feasible)
+                preferred = std::move(trial);
             if (!grouped)
                 break;
             continue;
         }
 
-        // Larger groups suit resident weights. Use smaller groups when paging.
-        const auto core = static_cast<size_t>(Component::TransformerCore);
-        const auto ref = static_cast<size_t>(Component::ReferenceTransformerCore);
-        if (heads == 16 && (trial.stages[core].selected.paged || trial.stages[ref].selected.paged))
-        {
-            limited = std::move(trial);
-            continue;
-        }
         trial.native_attention = prefer_native;
-        if (!estimate)
-            return trial;
-
-        if (!preferred.feasible)
+        if (!preferred.feasible || paging_cost(trial) < paging_cost(preferred))
             preferred = std::move(trial);
-        if (!scaled_grouped)
+
+        // keep larger groups unless smaller conversions can avoid paging or FFN tiling
+        const auto cost = paging_cost(preferred);
+        if (!estimate && (!scaled_attention || (!cost.first && !cost.second)))
+            return preferred;
+        if (!scaled_attention)
             break;
     }
-    if (scaled_grouped)
+    if (scaled_attention)
     {
-        if (preferred.feasible)
-        {
+        if (!preferred.feasible && preferred.failure.empty())
+            error = std::move(planning_error);
+        if (estimate)
             merge_minimum(preferred, minimums);
-            return preferred;
-        }
-        if (limited)
-        {
-            merge_minimum(*limited, minimums);
-            return std::move(*limited);
-        }
-        error = std::move(planning_error);
         return preferred;
     }
     auto compact = plan_attention_memory(error, model, device, workloads, ram_budget, vram_budget, estimate, attention, 0, available, scaled_fp16, models);
@@ -931,26 +931,14 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, const ncnn:
             (unsigned long long)(available.vram_available / kMiB));
 
     const auto& info = device->info;
-    const bool scaled_fp16 = !supports_native_bf16_cooperative_matrix(info)
-        && info.support_fp16_arithmetic() && info.support_cooperative_matrix();
+    const bool scaled_fp16 = (attention && attention->convert_fp16)
+        || (!supports_native_bf16_cooperative_matrix(info) && info.support_fp16_arithmetic() && info.support_cooperative_matrix());
     ModelInventory models;
     auto preferred = plan_precision_memory(error, model, device, workloads, ram_budget, vram_budget, estimate,
         attention, available, scaled_fp16, models);
     if (!scaled_fp16)
         return preferred;
 
-    const auto paging_cost = [](const MemoryPlan& plan)
-    {
-        uint64_t uploads = 0, tiles = 0, full_tiles = 0;
-        for (auto component : {Component::TransformerCore, Component::ReferenceTransformerCore})
-        {
-            const auto& stage = plan.stages[static_cast<size_t>(component)];
-            uploads += stage.selected.uploaded_bytes;
-            tiles += stage.selected.ffn_tiles;
-            full_tiles += stage.full_ffn_tiles;
-        }
-        return std::make_pair(uploads, tiles - std::min(tiles, full_tiles));
-    };
     const auto preferred_cost = paging_cost(preferred);
     if (preferred.feasible && error.empty() && !estimate && !preferred_cost.first && !preferred_cost.second)
         return preferred;

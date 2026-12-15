@@ -52,7 +52,7 @@ add_executable(h3-ncnn-vulkan
     pipeline.cpp)
 # Embed the GLSL sources so installed binaries can compile for the selected device.
 foreach(shader h3ffn h3ffn_sg h3ffn_cm h3ffn_cm_packed_a h3ffn_bf16s_cm h3ffn_convert_fp16 h3ffn_pack_bf16
-        h3attention h3attention_sg h3attention_cm h3attention_cm_pack1 h3attention_bf16s_cm_pack1
+        h3attention h3attention_sg h3attention_cm h3attention_bf16s_cm
         h3attention_layout h3attention_convert_fp16
         h3attention_sage_kmean h3attention_sage_quant h3attention_sage_v_fp16 h3attention_sage_i8_pack1)
     set(source "${CMAKE_CURRENT_SOURCE_DIR}/shader/${shader}.comp")
@@ -78,8 +78,12 @@ endforeach()
 h3_shader_variant(h3ffn_cm_packed_a_gate h3ffn_cm_packed_a H3FFN_GATE)
 h3_shader_variant(h3ffn_bf16s_cm_single h3ffn_bf16s_cm H3FFN_SINGLE_SUBGROUP)
 
-foreach(shader h3attention h3attention_sg h3attention_cm h3attention_cm_pack1 h3attention_bf16s_cm_pack1)
+foreach(shader h3attention h3attention_sg h3attention_cm h3attention_bf16s_cm)
     h3_shader_variant(${shader}_segmented ${shader} H3_SEGMENTED)
+endforeach()
+foreach(shader h3attention_cm h3attention_bf16s_cm)
+    h3_shader_variant(${shader}_convert_p ${shader} H3_ATTENTION_CONVERT_P)
+    h3_shader_variant(${shader}_convert_p_segmented ${shader} H3_ATTENTION_CONVERT_P H3_SEGMENTED)
 endforeach()
 foreach(shader h3attention h3attention_sg)
     h3_shader_variant(${shader}_fallback ${shader} H3_ATTENTION_RANGE_FALLBACK)
