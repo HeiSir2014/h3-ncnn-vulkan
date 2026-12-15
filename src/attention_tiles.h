@@ -60,6 +60,11 @@ struct AttentionKernels
     std::unique_ptr<ncnn::Pipeline> convert_fp16;
     std::unique_ptr<ncnn::Pipeline> permute;
     std::unique_ptr<ncnn::Pipeline> concat;
+    // Vulkan SageAttention (INT8 16x16x32 QK + FP16 16x16x16 PV)
+    std::unique_ptr<ncnn::Pipeline> sage_kmean;
+    std::unique_ptr<ncnn::Pipeline> sage_quant;
+    std::unique_ptr<ncnn::Pipeline> sage_v_fp16;
+    std::unique_ptr<ncnn::Pipeline> sage_i8;
     bool prefer_unpacked = false;
     bool use_scaled_fp16 = true;
     int unpack_heads = 0;

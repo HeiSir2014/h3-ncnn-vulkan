@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+// Convert V from BF16 pack1 [128, T, num_heads] to FP16 pack1 [128, T, num_heads].
+// Each uvec4 holds 8 bf16/fp16 values. Local size: (128, 1, 1).
+layout(binding = 0) readonly buffer src_blob { uvec4 src_data[]; };
+layout(binding = 1) writeonly buffer dst_blob { uvec4 dst_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    int blocks_v4;    // seqlen * 16 (uvec4s per head)
+    int num_heads;
+    int src_cstep_v4; // src.cstep / 8
+    uint src_base_v4;
+    int dst_cstep_v4; // dst.cstep / 8
+} p;
+
+void main()
+{
+    const uint idx = gl_GlobalInvocationID.x;
+    const uint head = gl_GlobalInvocationID.y;
+    if (idx >= uint(p.blocks_v4) || head >= uint(p.num_heads))
+        return;
+
+    const uvec4 v = src_data[p.src_base_v4 + head * uint(p.src_cstep_v4) + idx];
+    const vec2 p0 = clamp(unpackBFloat2x16(v.x), vec2(-65000.0), vec2(65000.0));
+    const vec2 p1 = clamp(unpackBFloat2x16(v.y), vec2(-65000.0), vec2(65000.0));
+    const vec2 p2 = clamp(unpackBFloat2x16(v.z), vec2(-65000.0), vec2(65000.0));
+    const vec2 p3 = clamp(unpackBFloat2x16(v.w), vec2(-65000.0), vec2(65000.0));
+
+    dst_data[head * uint(p.dst_cstep_v4) + idx] = uvec4(
+        packHalf2x16(p0),
+        packHalf2x16(p1),
+        packHalf2x16(p2),
+        packHalf2x16(p3)
+    );
+}

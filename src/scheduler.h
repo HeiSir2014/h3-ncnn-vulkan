@@ -21,9 +21,19 @@ private:
     std::mt19937 generator_;
 };
 
+enum class Sampler
+{
+    Euler,
+    ResMultistep,
+    Lcm
+};
+
 std::vector<float> modulation_times(float video, float audio, bool reference_video, bool reference_audio);
 std::vector<float> sigma_schedule(int steps, float shift);
 std::vector<float> simple_sigma_schedule(int steps, float shift);
 std::vector<float> pi_sigma_schedule(int steps, float shift, int adapter_steps, bool v15 = false);
 void euler_step(float* samples, const float* velocity, size_t count, float sigma, float sigma_next);
+void res_multistep_step(float* samples, const float* velocity, size_t count, float sigma, float sigma_next,
+    float sigma_prev, std::vector<float>& old_denoised);
+void lcm_step(float* samples, const float* velocity, size_t count, float sigma, float sigma_next, GaussianNoise& noise);
 }

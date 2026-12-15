@@ -199,6 +199,93 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
     };
     create_scaled_attention();
 
+    const auto create_sage_attention = [&]()
+    {
+        if (const char* no_sage = std::getenv("H3_NO_SAGE_ATTN"); no_sage && no_sage[0] == '1')
+            return;
+        if (!khr || !spirv_16 || !compute_subgroups || (ops & shuffle) != shuffle
+            || !info.support_int8_cooperative_matrix() || !info.support_int8_storage() || !info.support_int8_arithmetic()
+            || !info.support_fp16_arithmetic() || !supports_subgroup_size(32)
+            || info.max_compute_workgroup_subgroups() < 4
+            || limits.maxComputeWorkGroupInvocations < 512 || limits.maxComputeWorkGroupSize[0] < 128
+            || limits.maxComputeWorkGroupSize[1] < 4
+            || limits.maxComputeSharedMemorySize < 36 * 1024
+            || limits.maxPerStageDescriptorStorageBuffers < 6)
+            return;
+
+        int i8_m = 0, i8_n = 0, i8_k = 0, i8_sg = 0;
+        VkComponentTypeKHR i8_acc = VK_COMPONENT_TYPE_SINT32_KHR;
+        info.get_optimal_cooperative_matrix_mnk(64, 64, 128, VK_COMPONENT_TYPE_SINT8_KHR,
+            VK_COMPONENT_TYPE_SINT32_KHR, VK_SCOPE_SUBGROUP_KHR, i8_m, i8_n, i8_k, i8_sg, i8_acc);
+        if (i8_m != 16 || i8_n != 16 || i8_k != 32 || i8_acc != VK_COMPONENT_TYPE_SINT32_KHR)
+            return;
+
+        int f16_m = 0, f16_n = 0, f16_k = 0, f16_sg = 0;
+        VkComponentTypeKHR f16_acc = VK_COMPONENT_TYPE_FLOAT16_KHR;
+        info.get_optimal_cooperative_matrix_mnk(64, 64, 64, VK_COMPONENT_TYPE_FLOAT16_KHR,
+            VK_COMPONENT_TYPE_FLOAT16_KHR, VK_SCOPE_SUBGROUP_KHR, f16_m, f16_n, f16_k, f16_sg, f16_acc);
+        bool pv_fp16_acc = (f16_m == 16 && f16_n == 16 && f16_k == 16 && f16_acc == VK_COMPONENT_TYPE_FLOAT16_KHR);
+        if (const char* force_fp32 = std::getenv("H3_SAGE_PV_FP32"); force_fp32 && force_fp32[0] == '1')
+            pv_fp16_acc = false;
+
+        if (!pv_fp16_acc)
+        {
+            f16_m = f16_n = f16_k = f16_sg = 0;
+            f16_acc = VK_COMPONENT_TYPE_FLOAT32_KHR;
+            info.get_optimal_cooperative_matrix_mnk(64, 64, 64, VK_COMPONENT_TYPE_FLOAT16_KHR,
+                VK_COMPONENT_TYPE_FLOAT32_KHR, VK_SCOPE_SUBGROUP_KHR, f16_m, f16_n, f16_k, f16_sg, f16_acc);
+            if (f16_m != 16 || f16_n != 16 || f16_k != 16 || f16_acc != VK_COMPONENT_TYPE_FLOAT32_KHR)
+                return;
+        }
+
+        auto compile_one = [&](const char* src, int lx, int ly, int sg, std::unique_ptr<ncnn::Pipeline>& out)
+        {
+            std::vector<uint32_t> spirv;
+            if (ncnn::compile_spirv_module(src, opt, spirv) || spirv.empty())
+                return false;
+            auto p = std::make_unique<ncnn::Pipeline>(device);
+            if (sg)
+                p->set_subgroup_size(sg);
+            p->set_local_size_xyz(lx, ly, 1);
+            if (p->create(spirv.data(), spirv.size() * sizeof(uint32_t), {}) != 0)
+                return false;
+            out = std::move(p);
+            return true;
+        };
+
+        std::string sage_src(attention_sage_i8_pack1_shader);
+        if (!pv_fp16_acc)
+        {
+            const auto pos = sage_src.find("#version 450\n");
+            if (pos != std::string::npos)
+                sage_src.insert(pos + sizeof("#version 450\n") - 1, "#define SAGE_PV_FP16_ACC 0\n");
+        }
+
+        std::unique_ptr<ncnn::Pipeline> p_kmean, p_quant, p_v, p_attn;
+        if (compile_one(attention_sage_kmean_shader, 128, 4, 0, p_kmean)
+            && compile_one(attention_sage_quant_shader, 128, 1, 32, p_quant)
+            && compile_one(attention_sage_v_fp16_shader, 128, 1, 0, p_v)
+            && compile_one(sage_src.c_str(), 128, 1, 32, p_attn))
+        {
+            kernels.sage_kmean = std::move(p_kmean);
+            kernels.sage_quant = std::move(p_quant);
+            kernels.sage_v_fp16 = std::move(p_v);
+            kernels.sage_i8 = std::move(p_attn);
+            static bool logged = false;
+            if (!logged)
+            {
+                logged = true;
+                std::fprintf(stderr, "[SageAttention] Vulkan INT8 16x16x32 QK + FP16 16x16x16 PV (%s-acc) ACTIVE\n",
+                    pv_fp16_acc ? "FP16" : "FP32");
+            }
+        }
+        else
+        {
+            std::fprintf(stderr, "[SageAttention] shader compile failed, falling back to BF16 FlashAttention\n");
+        }
+    };
+    create_sage_attention();
+
     if (native_bf16 && opt.use_bf16_storage && khr && spirv_16
         && compute_subgroups)
     {
@@ -771,6 +858,7 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
 
     auto temporary = opt;
     temporary.blob_vkallocator = opt.workspace_vkallocator;
+    const bool use_sage = !segmented && !sparse_active && !emulate && kernels.sage_i8 != nullptr;
     int head = 0;
     for (int count : head_counts)
     {
@@ -780,7 +868,7 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
             if (!geometry[i].rows)
                 continue;
             auto view = attention_view(*planes[i], head, count, 0, planes[i]->h);
-            if (!dispatch_limits.unpack_heads || view.elempack == 1)
+            if ((!dispatch_limits.unpack_heads && !use_sage) || view.elempack == 1)
                 group[i] = view;
             else
             {
@@ -797,6 +885,11 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
             if (ret)
                 return ret;
             if (dispatch(scaled, scaled_limits, converted, flags, count) || dispatch(fallback, dispatch_limits, group, flags, count))
+                return -1;
+        }
+        else if (use_sage)
+        {
+            if (run_direct_attention_group(kernels, device, group[0], group[1], group[2], group[3], count, cmd, temporary, scale) != 0)
                 return -1;
         }
         else if (dispatch(pipeline, dispatch_limits, group, {}, count))
@@ -1000,6 +1093,127 @@ int run_direct_attention_group(const AttentionKernels& kernels, const ncnn::Vulk
     if (!pipeline)
         return -1;
     const bool sparse_active = use_sparse && (pipeline->shader_info().push_constant_count == 18);
+
+    // Fast path: Vulkan SageAttention (INT8 16x16x32 QK + FP16 16x16x16 PV)
+    if (!sparse_active && kernels.sage_i8 && kernels.sage_kmean && kernels.sage_quant && kernels.sage_v_fp16
+        && q.w == kDiTHeadWidth && k.w == kDiTHeadWidth && v.w == kDiTHeadWidth && output.w == kDiTHeadWidth
+        && q.elemsize == 2 && k.elemsize == 2 && v.elemsize == 2 && output.elemsize == 2)
+    {
+        const uint64_t align = std::max<uint64_t>(16, device->info.physicalDeviceProperties().limits.minStorageBufferOffsetAlignment);
+        auto make_aligned_view = [&](const ncnn::VkMat& src, uint32_t& base_v4) -> ncnn::VkMat
+        {
+            ncnn::VkMat view = src;
+            const uint64_t rem = uint64_t(src.offset) % align;
+            view.offset = src.offset - size_t(rem);
+            base_v4 = uint32_t(rem / 16);
+            return view;
+        };
+
+        uint32_t q_base_v4 = 0, k_base_v4 = 0, v_base_v4 = 0, out_base_v4 = 0;
+        const ncnn::VkMat q_view = make_aligned_view(q, q_base_v4);
+        const ncnn::VkMat k_view = make_aligned_view(k, k_base_v4);
+        const ncnn::VkMat v_view = make_aligned_view(v, v_base_v4);
+        const ncnn::VkMat out_view = make_aligned_view(output, out_base_v4);
+
+        const int T_q = q.h;
+        const int T_k = k.h;
+        const int num_q_blocks = (T_q + 15) / 16;
+        const int num_k_blocks = (T_k + 15) / 16;
+        const int T_q_pad = num_q_blocks * 16;
+        const int T_k_pad = num_k_blocks * 16;
+
+        ncnn::VkMat k_mean, q_i8, k_i8, v_f16, sq, sk;
+        k_mean.create(kDiTHeadWidth, num_heads, size_t(4), 1, opt.workspace_vkallocator);
+        q_i8.create(8, T_q_pad, num_heads, size_t(16), 1, opt.workspace_vkallocator);
+        k_i8.create(8, T_k_pad, num_heads, size_t(16), 1, opt.workspace_vkallocator);
+        v_f16.create(16, T_k, num_heads, size_t(16), 1, opt.workspace_vkallocator);
+        sq.create(num_q_blocks, num_heads, size_t(4), 1, opt.workspace_vkallocator);
+        sk.create(num_k_blocks, num_heads, size_t(4), 1, opt.workspace_vkallocator);
+        if (!k_mean.empty() && !q_i8.empty() && !k_i8.empty() && !v_f16.empty() && !sq.empty() && !sk.empty())
+        {
+            // 1. K per-head per-channel mean (for Smooth K)
+            {
+                std::vector<ncnn::vk_constant_type> c(4);
+                c[0].i = T_k;
+                c[1].i = num_heads;
+                c[2].i = int(k.cstep);
+                c[3].u32 = k_base_v4;
+                ncnn::VkMat disp;
+                disp.w = 128;
+                disp.h = num_heads * 4;
+                disp.c = 1;
+                cmd.record_pipeline(kernels.sage_kmean.get(), { k_view, k_mean }, c, disp);
+            }
+            // 2. Quantize Q -> INT8 per-16-row block
+            {
+                std::vector<ncnn::vk_constant_type> c(7);
+                c[0].i = T_q;
+                c[1].i = num_heads;
+                c[2].i = num_q_blocks;
+                c[3].i = int(q.cstep / 8);
+                c[4].u32 = q_base_v4;
+                c[5].i = int(q_i8.cstep);
+                c[6].i = 0; // subtract_mean = false
+                ncnn::VkMat disp;
+                disp.w = num_q_blocks * 128;
+                disp.h = num_heads;
+                disp.c = 1;
+                cmd.record_pipeline(kernels.sage_quant.get(), { q_view, k_mean, q_i8, sq }, c, disp);
+            }
+            // 3. Smooth & Quantize K -> INT8 per-16-row block
+            {
+                std::vector<ncnn::vk_constant_type> c(7);
+                c[0].i = T_k;
+                c[1].i = num_heads;
+                c[2].i = num_k_blocks;
+                c[3].i = int(k.cstep / 8);
+                c[4].u32 = k_base_v4;
+                c[5].i = int(k_i8.cstep);
+                c[6].i = 1; // subtract_mean = true
+                ncnn::VkMat disp;
+                disp.w = num_k_blocks * 128;
+                disp.h = num_heads;
+                disp.c = 1;
+                cmd.record_pipeline(kernels.sage_quant.get(), { k_view, k_mean, k_i8, sk }, c, disp);
+            }
+            // 4. Convert V BF16 -> FP16
+            {
+                std::vector<ncnn::vk_constant_type> c(5);
+                c[0].i = T_k * 16;
+                c[1].i = num_heads;
+                c[2].i = int(v.cstep / 8);
+                c[3].u32 = v_base_v4;
+                c[4].i = int(v_f16.cstep);
+                ncnn::VkMat disp;
+                disp.w = T_k * 16;
+                disp.h = num_heads;
+                disp.c = 1;
+                cmd.record_pipeline(kernels.sage_v_fp16.get(), { v_view, v_f16 }, c, disp);
+            }
+            // 5. SageAttention INT8 QK + FP16 PV
+            {
+                std::vector<ncnn::vk_constant_type> c(12);
+                c[0].f = scale;
+                c[1].i = T_q;
+                c[2].i = T_k;
+                c[3].i = num_heads;
+                c[4].i = int(q_i8.cstep);
+                c[5].i = int(k_i8.cstep);
+                c[6].i = int(v_f16.cstep);
+                c[7].i = int(output.cstep / 8);
+                c[8].i = num_q_blocks;
+                c[9].i = num_k_blocks;
+                c[10].u32 = out_base_v4;
+                c[11].i = 0;
+                ncnn::VkMat disp;
+                disp.w = ((T_q + 63) / 64) * 128;
+                disp.h = 1;
+                disp.c = num_heads;
+                cmd.record_pipeline(kernels.sage_i8.get(), { q_i8, k_i8, v_f16, out_view, sq, sk }, c, disp);
+            }
+            return 0;
+        }
+    }
     std::vector<ncnn::vk_constant_type> constants(sparse_active ? 18 : 13);
     constants[0].f = scale;
     constants[1].i = q.h;

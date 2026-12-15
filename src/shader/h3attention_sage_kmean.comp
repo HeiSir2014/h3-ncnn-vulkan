@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+// Compute per-head, per-channel mean of K: [128, T, num_heads] BF16 pack1 -> [128, num_heads] FP32.
+// Local size: (128, 4, 1) -> 512 threads, 4 rows processed per step, 100% coalesced.
+layout(binding = 0) readonly buffer K_blob { uint K_data[]; };
+layout(binding = 1) writeonly buffer mean_blob { float mean_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    int seqlen;
+    int num_heads;
+    int K_cstep; // in bf16 elements
+    uint K_base; // in uvec4 (8 bf16) units
+} p;
+
+shared float s_sum[4][128];
+
+void main()
+{
+    const uint d = gl_LocalInvocationID.x;
+    const uint ly = gl_LocalInvocationID.y;
+    const uint head = gl_WorkGroupID.y;
+    if (head >= uint(p.num_heads))
+        return;
+
+    // Each uint holds 2 bf16s. K_base is in uvec4 (4 uints). K_cstep is in bf16 (divide by 2 for uint).
+    const uint base_u32 = p.K_base * 4u + head * (uint(p.K_cstep) >> 1);
+    const uint d_word = d >> 1;
+    const uint d_hi = d & 1u;
+
+    float acc = 0.0;
+    for (uint t = ly; t < uint(p.seqlen); t += 4u)
+    {
+        const uint packed = K_data[base_u32 + t * 64u + d_word];
+        const vec2 pair = unpackBFloat2x16(packed);
+        acc += (d_hi == 0u) ? pair.x : pair.y;
+    }
+
+    s_sum[ly][d] = acc;
+    barrier();
+
+    if (ly == 0u)
+    {
+        const float total = s_sum[0][d] + s_sum[1][d] + s_sum[2][d] + s_sum[3][d];
+        mean_data[head * 128u + d] = (p.seqlen > 0) ? (total / float(p.seqlen)) : 0.0;
+    }
+}

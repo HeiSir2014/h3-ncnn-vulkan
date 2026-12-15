@@ -7,17 +7,31 @@
 #include "headgroup_attention.h"
 #include "transformer_graph.h"
 #include "transformer_tiles.h"
+#include "vae_fused.h"
 #include "snake.h"
 #include "quant_gemm.h"
 
 #include <command.h>
+#include <datareader.h>
 #include <gpu.h>
 #include <layer.h>
 #include <net.h>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <thread>
 
 namespace h3
@@ -56,7 +70,7 @@ const char* model_path(Component component)
 
 bool model_bf16(Component component)
 {
-    return component == Component::Text || component == Component::VideoDecoder
+    return component == Component::Text
         || component == Component::TransformerCore || component == Component::ReferenceTransformerCore
         || component == Component::Modulations || component == Component::ReferenceModulations;
 }
@@ -114,9 +128,110 @@ H3ModelSet::H3ModelSet(std::string& error, const std::string& directory, int gpu
     create_attention_kernels(*attention_, device());
 }
 
+struct H3ModelSet::MappedWeights
+{
+#ifdef _WIN32
+    HANDLE file = INVALID_HANDLE_VALUE;
+    HANDLE mapping = nullptr;
+    const unsigned char* data = nullptr;
+    size_t size = 0;
+    std::atomic<bool> stop_prefetch { false };
+    std::thread prefetch_thread;
+
+    struct Win32MemRangeEntry
+    {
+        PVOID VirtualAddress;
+        SIZE_T NumberOfBytes;
+    };
+    using PrefetchFn = BOOL (WINAPI*)(HANDLE, ULONG_PTR, Win32MemRangeEntry*, ULONG);
+
+    bool open(const std::string& path)
+    {
+        const std::wstring wpath = std::filesystem::u8path(path).wstring();
+        file = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (file == INVALID_HANDLE_VALUE)
+            return false;
+        LARGE_INTEGER li {};
+        if (!GetFileSizeEx(file, &li) || li.QuadPart <= 0)
+        {
+            close();
+            return false;
+        }
+        size = static_cast<size_t>(li.QuadPart);
+        mapping = CreateFileMappingA(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!mapping)
+        {
+            close();
+            return false;
+        }
+        void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+        if (!view)
+        {
+            close();
+            return false;
+        }
+        data = static_cast<const unsigned char*>(view);
+
+        // Asynchronously prefetch the mapped file in 256 MiB chunks at full NVMe queue depth.
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        auto prefetch_fn = k32 ? reinterpret_cast<PrefetchFn>(GetProcAddress(k32, "PrefetchVirtualMemory")) : nullptr;
+        if (prefetch_fn && size >= 16 * 1024 * 1024)
+        {
+            stop_prefetch.store(false, std::memory_order_relaxed);
+            const unsigned char* base = data;
+            const size_t total = size;
+            prefetch_thread = std::thread([this, prefetch_fn, base, total]()
+            {
+                constexpr size_t kChunk = 256ull * 1024 * 1024;
+                HANDLE proc = GetCurrentProcess();
+                for (size_t off = 0; off < total && !stop_prefetch.load(std::memory_order_relaxed); off += kChunk)
+                {
+                    Win32MemRangeEntry entry { const_cast<unsigned char*>(base + off), std::min(kChunk, total - off) };
+                    prefetch_fn(proc, 1, &entry, 0);
+                }
+            });
+        }
+        return true;
+    }
+
+    void close()
+    {
+        stop_prefetch.store(true, std::memory_order_relaxed);
+        if (prefetch_thread.joinable())
+            prefetch_thread.join();
+        if (data)
+        {
+            UnmapViewOfFile(data);
+            data = nullptr;
+        }
+        if (mapping)
+        {
+            CloseHandle(mapping);
+            mapping = nullptr;
+        }
+        if (file != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(file);
+            file = INVALID_HANDLE_VALUE;
+        }
+        size = 0;
+    }
+
+    ~MappedWeights() { close(); }
+#else
+    const unsigned char* data = nullptr;
+    size_t size = 0;
+    bool open(const std::string&) { return false; }
+    void close() {}
+#endif
+};
+
 H3ModelSet::~H3ModelSet()
 {
     release();
+    qwenimage::clear_quant_gemm_pipeline_cache();
+    clear_headgroup_pipeline_cache();
     attention_.reset();
     cache_.reset();
     if (gpu_ >= 0)
@@ -202,6 +317,7 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
         const uint64_t forward = plan.vram_weights + plan.vram_workspace;
         const uint64_t vram = forward - std::min(forward, deficit);
         net.reset();
+        mapped_weights_.reset();
         error.clear();
         available = query_memory(error, device());
         if (!error.empty())
@@ -240,14 +356,18 @@ std::unique_ptr<ncnn::Net> H3ModelSet::load(std::string& error, Component compon
         error = "cannot register the audio VAE activations";
         return nullptr;
     }
+    const bool vae_fp16 = (component == Component::VideoDecoder)
+        && device()->info.support_fp16_storage()
+        && device()->info.support_fp16_packed()
+        && device()->info.support_fp16_arithmetic();
     net->opt.use_vulkan_compute = true;
     net->opt.use_subgroup_ops = net->opt.use_subgroup_ops && model_subgroup_ops(component, device());
-    net->opt.use_fp16_packed = false;
-    net->opt.use_fp16_storage = false;
-    net->opt.use_fp16_arithmetic = false;
+    net->opt.use_fp16_packed = vae_fp16;
+    net->opt.use_fp16_storage = vae_fp16;
+    net->opt.use_fp16_arithmetic = vae_fp16;
     net->opt.use_bf16_packed = bf16;
     net->opt.use_bf16_storage = bf16;
-    net->opt.use_cooperative_matrix = bf16;
+    net->opt.use_cooperative_matrix = bf16 || vae_fp16;
     net->opt.use_winograd_convolution = false;
     net->opt.use_local_pool_allocator = false;
     if (plan.paged)
@@ -262,6 +382,11 @@ std::unique_ptr<ncnn::Net> H3ModelSet::load(std::string& error, Component compon
     const bool rough = cache_ && transformer;
     const std::string param = path + ".ncnn.param";
     int load_result;
+    if (component == Component::VideoDecoder && !register_vae_fused_layers(*net))
+    {
+        error = "cannot register fused video VAE layers";
+        return nullptr;
+    }
     if (transformer || (lora_ && lora_->live(component)))
     {
         const auto core = read_memory_graph(error, param);
@@ -295,6 +420,15 @@ std::unique_ptr<ncnn::Net> H3ModelSet::load(std::string& error, Component compon
         }
         load_result = net->load_param_mem(graph_param(graph).c_str());
     }
+    else if (component == Component::VideoDecoder)
+    {
+        const auto core = read_memory_graph(error, param);
+        if (!core)
+            return nullptr;
+        auto graph = *core;
+        fuse_video_decoder_graph(graph);
+        load_result = net->load_param_mem(graph_param(graph).c_str());
+    }
     else
         load_result = net->load_param(param.c_str());
     if (load_result != 0)
@@ -310,12 +444,46 @@ std::unique_ptr<ncnn::Net> H3ModelSet::load(std::string& error, Component compon
             return nullptr;
         }
     }
-    if (lora_ ? !lora_->load_model(error, *net, component, path + ".ncnn.bin")
-              : net->load_model((path + ".ncnn.bin").c_str()) != 0)
+    if (lora_)
     {
-        if (error.empty())
-            error = "cannot load " + path + ".ncnn.bin";
-        return nullptr;
+        if (!lora_->load_model(error, *net, component, path + ".ncnn.bin"))
+        {
+            if (error.empty())
+                error = "cannot load " + path + ".ncnn.bin";
+            return nullptr;
+        }
+    }
+    else
+    {
+        const std::string bin_path = path + ".ncnn.bin";
+        auto mapped = std::make_unique<MappedWeights>();
+        int mret = -1;
+        if (mapped->open(bin_path))
+        {
+            const unsigned char* cursor = mapped->data;
+            ncnn::DataReaderFromMemory dr(cursor, mapped->size);
+            mret = net->load_model(dr);
+            if (mret == 0)
+                mapped_weights_ = std::move(mapped);
+        }
+        else
+        {
+            FILE* fp = std::fopen(bin_path.c_str(), "rb");
+            if (!fp)
+            {
+                error = "cannot load " + bin_path;
+                return nullptr;
+            }
+            std::vector<char> io_buf(16 * 1024 * 1024);
+            std::setvbuf(fp, io_buf.data(), _IOFBF, io_buf.size());
+            mret = net->load_model(fp);
+            std::fclose(fp);
+        }
+        if (mret != 0)
+        {
+            error = "cannot load " + bin_path;
+            return nullptr;
+        }
     }
 
     return net;
@@ -327,6 +495,7 @@ void H3ModelSet::release()
         return;
 
     net_.reset();
+    mapped_weights_.reset();
     released_ = true;
     if (cache_ && (loaded_ == Component::TransformerCore || loaded_ == Component::ReferenceTransformerCore))
         cache_->clear();

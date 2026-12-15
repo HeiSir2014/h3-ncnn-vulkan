@@ -34,5 +34,9 @@ const char* const attention_bf16s_cm_pack1_shaders[2] = {
     R"h3glsl(@h3attention_bf16s_cm_pack1_segmented@)h3glsl",
 };
 const char attention_convert_fp16_shader[] = R"h3glsl(@h3attention_convert_fp16@)h3glsl";
+const char attention_sage_kmean_shader[] = R"h3glsl(@h3attention_sage_kmean@)h3glsl";
+const char attention_sage_quant_shader[] = R"h3glsl(@h3attention_sage_quant@)h3glsl";
+const char attention_sage_v_fp16_shader[] = R"h3glsl(@h3attention_sage_v_fp16@)h3glsl";
+const char attention_sage_i8_pack1_shader[] = R"h3glsl(@h3attention_sage_i8_pack1@)h3glsl";
 }
 }

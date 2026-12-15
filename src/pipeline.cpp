@@ -8,6 +8,7 @@
 #include "lora.h"
 #include "reference_input.h"
 #include "reference_kv.h"
+#include "relay_vsr.h"
 #include "runtime.h"
 #include "scheduler.h"
 #include "text_encoder.h"
@@ -98,6 +99,67 @@ struct TextConditionCache
         index[key] = lru.begin();
     }
 };
+
+std::string text_cache_disk_path(const std::string& model_dir, const std::string& key)
+{
+    uint64_t h1 = 14695981039346656037ULL;
+    uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+    for (unsigned char c : key)
+    {
+        h1 = (h1 ^ c) * 1099511628211ULL;
+        h2 = (h2 ^ c) * 0xbf58476d1ce4e5b9ULL;
+    }
+    char hex[36];
+    std::snprintf(hex, sizeof(hex), "%016llx%016llx.bin",
+        (unsigned long long)h1, (unsigned long long)h2);
+    return model_dir + "/text_encoder/cache/" + hex;
+}
+
+bool load_text_cache_disk(const std::string& path, ncnn::Mat& out)
+{
+    std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
+    if (!f)
+        return false;
+    uint32_t hdr[6] = {};
+    f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (!f || hdr[0] != 0x48335443u || hdr[1] != 2u || hdr[5] != 4u || hdr[2] == 0 || hdr[3] == 0 || hdr[2] > 65536 || hdr[3] > 65536)
+        return false;
+    ncnn::Mat mat((int)hdr[2], (int)hdr[3]);
+    if (mat.empty())
+        return false;
+    const size_t bytes = (size_t)hdr[2] * hdr[3] * sizeof(float);
+    f.read(reinterpret_cast<char*>(mat.data), (std::streamsize)bytes);
+    if (!f || (size_t)f.gcount() != bytes)
+        return false;
+    out = std::move(mat);
+    return true;
+}
+
+void save_text_cache_disk(const std::string& path, const ncnn::Mat& mat)
+{
+    if (mat.empty() || mat.dims != 2 || mat.elemsize != 4u)
+        return;
+    std::error_code ec;
+    const auto p = std::filesystem::u8path(path);
+    std::filesystem::create_directories(p.parent_path(), ec);
+    const auto tmp = std::filesystem::u8path(path + ".tmp");
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f)
+            return;
+        const uint32_t hdr[6] = { 0x48335443u, (uint32_t)mat.dims, (uint32_t)mat.w, (uint32_t)mat.h, (uint32_t)mat.c, (uint32_t)mat.elemsize };
+        f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        f.write(reinterpret_cast<const char*>(mat.data), (std::streamsize)((size_t)mat.w * mat.h * sizeof(float)));
+        if (!f)
+        {
+            std::filesystem::remove(tmp, ec);
+            return;
+        }
+    }
+    std::filesystem::rename(tmp, p, ec);
+    if (ec)
+        std::filesystem::remove(tmp, ec);
+}
 
 TextConditionCache& text_condition_cache()
 {
@@ -478,7 +540,8 @@ void write_latent_preview(const std::string& dir, int step_idx, int total_steps,
 bool sample_clip(std::string& error, H3ModelSet& models, Component component, ModulationBank& bank,
     const std::vector<float>& video_sigmas, const std::vector<float>& audio_sigmas,
     uint64_t seed, bool shared_keyframes, float draft_scale, int draft_steps_req,
-    const std::string& latent_upscaler, int sparse_attn, const std::string& preview_dir, Clip& clip)
+    const std::string& latent_upscaler, int sparse_attn, const std::string& preview_dir,
+    Sampler sampler, Clip& clip)
 {
     const auto& workload = clip.workload;
     const int width = workload.width, height = workload.height;
@@ -1126,6 +1189,8 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
     else
     {
         Transformer transformer(models, component, layout, bank, sparse_attn);
+        std::vector<float> old_video_denoised, old_audio_denoised;
+        GaussianNoise lcm_noise(seed ^ 0x9e3779b97f4a7c15ull);
         for (int i = start_step; i < total_steps; i++)
         {
             const auto step = Clock::now();
@@ -1157,10 +1222,26 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
 
             const size_t count = (size_t)(video.h - video_start) * video.w;
             const int generated_audio = audio.h - audio_start;
-            euler_step(video.row(video_start), video_velocity.row(video_velocity.h - (video.h - video_start)), count,
-                video_sigmas[i], video_sigmas[i + 1]);
-            euler_step(audio.row(audio_start), audio_velocity.row(audio_velocity.h - generated_audio),
-                (size_t)audio.w * generated_audio, audio_sigmas[i], audio_sigmas[i + 1]);
+            const float* v_vel = video_velocity.row(video_velocity.h - (video.h - video_start));
+            const float* a_vel = audio_velocity.row(audio_velocity.h - generated_audio);
+            const size_t a_count = (size_t)audio.w * generated_audio;
+            if (sampler == Sampler::ResMultistep)
+            {
+                const float v_prev = i > start_step ? video_sigmas[i - 1] : 0.f;
+                const float a_prev = i > start_step ? audio_sigmas[i - 1] : 0.f;
+                res_multistep_step(video.row(video_start), v_vel, count, video_sigmas[i], video_sigmas[i + 1], v_prev, old_video_denoised);
+                res_multistep_step(audio.row(audio_start), a_vel, a_count, audio_sigmas[i], audio_sigmas[i + 1], a_prev, old_audio_denoised);
+            }
+            else if (sampler == Sampler::Lcm)
+            {
+                lcm_step(video.row(video_start), v_vel, count, video_sigmas[i], video_sigmas[i + 1], lcm_noise);
+                lcm_step(audio.row(audio_start), a_vel, a_count, audio_sigmas[i], audio_sigmas[i + 1], lcm_noise);
+            }
+            else
+            {
+                euler_step(video.row(video_start), v_vel, count, video_sigmas[i], video_sigmas[i + 1]);
+                euler_step(audio.row(audio_start), a_vel, a_count, audio_sigmas[i], audio_sigmas[i + 1]);
+            }
             std::fprintf(stderr, "DiT %d/%d %.2f s\n", i + 1, total_steps, elapsed_seconds(step));
         }
     }
@@ -1293,6 +1374,8 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
 
         const auto schedule_for = [&](float shift)
         {
+            if (!request.manual_sigmas.empty())
+                return request.manual_sigmas;
             if (item.pi_steps)
                 return pi_sigma_schedule(item.steps, shift, item.pi_steps, lora && lora->pi_v15());
             if (lora && lora->simple_schedule())
@@ -1571,14 +1654,26 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
     {
         const bool use_cache = std::any_of(items.begin(), items.end(),
             [](const BatchItem& it) { return it.request->persistent_cache; });
+        const char* no_tc = std::getenv("H3_NO_TEXT_CACHE");
+        const bool disk_cache_ok = (!no_tc || no_tc[0] != '1') && !clips.empty()
+            && std::all_of(clips.begin(), clips.end(), [](const Clip& c) { return c.md_prompts.empty(); });
         std::vector<std::string> cache_keys(clips.size());
-        bool all_text_cached = use_cache && !clips.empty();
-        if (use_cache)
+        std::vector<std::string> disk_paths(clips.size());
+        bool all_text_cached = (use_cache || disk_cache_ok) && !clips.empty();
+        if (use_cache || disk_cache_ok)
         {
             for (size_t i = 0; i < clips.size(); i++)
             {
                 cache_keys[i] = clip_text_cache_key(config.model, clips[i].prompt);
-                if (!text_condition_cache().get(cache_keys[i], clips[i].text))
+                bool hit = use_cache && text_condition_cache().get(cache_keys[i], clips[i].text);
+                if (!hit && disk_cache_ok)
+                {
+                    disk_paths[i] = text_cache_disk_path(config.model, cache_keys[i]);
+                    hit = load_text_cache_disk(disk_paths[i], clips[i].text);
+                    if (hit && use_cache)
+                        text_condition_cache().put(cache_keys[i], clips[i].text);
+                }
+                if (!hit)
                     all_text_cached = false;
             }
         }
@@ -1597,10 +1692,15 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
             if (!encode_vision(error, models, clips) || !encode_text(error, models, clips)
                 || !encode_references(error, models, clips))
                 return false;
-            if (use_cache)
+            if (use_cache || disk_cache_ok)
             {
                 for (size_t i = 0; i < clips.size(); i++)
-                    text_condition_cache().put(cache_keys[i], clips[i].text);
+                {
+                    if (use_cache)
+                        text_condition_cache().put(cache_keys[i], clips[i].text);
+                    if (disk_cache_ok && !disk_paths[i].empty())
+                        save_text_cache_disk(disk_paths[i], clips[i].text);
+                }
             }
         }
         models.release();
@@ -1639,9 +1739,12 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
                 std::fprintf(stderr, ">>> [Batch DiT %zu/%zu] %s\n", j + 1, items.size(), request.output.c_str());
             else if (item.joined)
                 std::fprintf(stderr, "FL2VA segment %zu/%zu\n", i + 1, item.clip_count);
+            const Sampler sampler = request.sampler == "res_multistep" ? Sampler::ResMultistep
+                : request.sampler == "lcm"                             ? Sampler::Lcm
+                                                                       : Sampler::Euler;
             if (!sample_clip(error, models, component, item.banks[clip.bank].data, item.video_sigmas, item.audio_sigmas,
                     request.seed, item.joined, request.draft_scale, request.draft_steps, request.latent_upscaler,
-                    request.sparse_attn, request.preview_dir, clip))
+                    request.sparse_attn, request.preview_dir, sampler, clip))
                 return false;
         }
     }
@@ -1698,11 +1801,22 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
     {
         auto& item = items[j];
         const auto& request = *item.request;
+        const bool use_vsr = !request.vsr_wan_path.empty() || !request.vsr_vae_path.empty();
+        if (use_vsr && (request.vsr_wan_path.empty() || request.vsr_vae_path.empty()))
+        {
+            error = "--vsr-2x and --vsr-vae must both be specified";
+            return false;
+        }
         if (items.size() > 1)
             std::fprintf(stderr, ">>> [Batch Decode %zu/%zu] -> %s\n", j + 1, items.size(), request.output.c_str());
         MediaWriter muxer;
-        if (!video_ok(muxer.open(request.output, out_widths[j], out_heights[j], (int)item.total_frames), error))
+        const int mux_w = use_vsr ? out_widths[j] * 2 : out_widths[j];
+        const int mux_h = use_vsr ? out_heights[j] * 2 : out_heights[j];
+        if (!video_ok(muxer.open(request.output, mux_w, mux_h, (int)item.total_frames), error))
             return false;
+        std::vector<ncnn::Mat> lq_frames;
+        if (use_vsr)
+            lq_frames.reserve(item.total_frames);
         for (size_t i = 0; i < item.clip_count; i++)
         {
             auto& clip = clips[item.clip_offset + i];
@@ -1715,6 +1829,11 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
                 if (skip_first)
                 {
                     skip_first = false;
+                    return true;
+                }
+                if (use_vsr)
+                {
+                    lq_frames.push_back(frame.clone());
                     return true;
                 }
                 return video_ok(muxer.write_video(frame), frame_error);
@@ -1733,6 +1852,23 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
                     return false;
                 clip.video.release();
             }
+        }
+        if (use_vsr)
+        {
+            // Free VideoDecoder VRAM so RelayVSR 2x has full GPU memory.
+            models.release();
+            RelayVSRConfig vsr_cfg;
+            vsr_cfg.wan_path = request.vsr_wan_path;
+            vsr_cfg.vae_path = request.vsr_vae_path;
+            vsr_cfg.detail = request.vsr_detail;
+            vsr_cfg.seed = request.seed;
+            const auto write_hr = [&](std::string& frame_error, const ncnn::Mat& hr_frame)
+            {
+                return video_ok(muxer.write_video(hr_frame), frame_error);
+            };
+            if (!run_relay_vsr_2x(error, models.device(), vsr_cfg, lq_frames, write_hr))
+                return false;
+            lq_frames.clear();
         }
         if (!video_ok(muxer.finish(), error))
             return false;

@@ -16,7 +16,9 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace h3
@@ -194,9 +196,29 @@ struct HeadGroupContext
     AttentionKernels* kernels = nullptr;
 };
 
+static std::mutex g_hg_pipe_mu;
+static std::unordered_map<std::string, ncnn::Pipeline*> g_hg_pipe_cache;
+
 static int compile_hg_pipeline(const ncnn::VulkanDevice* vkdev, const ncnn::Option& opt, const char* glsl,
     const std::string& defs, int local_x, ncnn::Pipeline*& out_pipe)
 {
+    char key_buf[160];
+    std::snprintf(key_buf, sizeof(key_buf), "%p|%p|%d|%d|%d|%d|%d|%s",
+        (const void*)vkdev, (const void*)glsl,
+        int(opt.use_bf16_storage), int(opt.use_bf16_packed),
+        int(opt.use_fp16_storage), int(opt.use_fp16_packed), local_x, defs.c_str());
+    const std::string cache_key(key_buf);
+
+    {
+        std::lock_guard<std::mutex> lock(g_hg_pipe_mu);
+        auto it = g_hg_pipe_cache.find(cache_key);
+        if (it != g_hg_pipe_cache.end())
+        {
+            out_pipe = it->second;
+            return 0;
+        }
+    }
+
     std::string full_src(glsl);
     if (!defs.empty())
     {
@@ -216,6 +238,15 @@ static int compile_hg_pipeline(const ncnn::VulkanDevice* vkdev, const ncnn::Opti
     {
         delete pipe;
         return -1;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_hg_pipe_mu);
+        auto [it, inserted] = g_hg_pipe_cache.emplace(cache_key, pipe);
+        if (!inserted)
+        {
+            delete pipe;
+            pipe = it->second;
+        }
     }
     out_pipe = pipe;
     return 0;
@@ -300,12 +331,13 @@ public:
 
     int destroy_pipeline(const ncnn::Option&) override
     {
-        delete pipe_qk_p1_; pipe_qk_p1_ = nullptr;
-        delete pipe_qk_p4_; pipe_qk_p4_ = nullptr;
-        delete pipe_v_p1_; pipe_v_p1_ = nullptr;
-        delete pipe_v_p4_; pipe_v_p4_ = nullptr;
-        delete pipe_out_p1_; pipe_out_p1_ = nullptr;
-        delete pipe_out_p4_; pipe_out_p4_ = nullptr;
+        // Pipelines are owned by g_hg_pipe_cache and freed in clear_headgroup_pipeline_cache().
+        pipe_qk_p1_ = nullptr;
+        pipe_qk_p4_ = nullptr;
+        pipe_v_p1_ = nullptr;
+        pipe_v_p4_ = nullptr;
+        pipe_out_p1_ = nullptr;
+        pipe_out_p4_ = nullptr;
         gamma_q_vk_.release();
         gamma_k_vk_.release();
         return 0;
@@ -351,7 +383,7 @@ public:
             return -100;
 
         // Pre-quantize x once per Q/K/V when T <= 18000 (3 quant_act calls total, zero overhead);
-        // for ultra-long sequences (T > 18000), reuse a single act_i8 buffer to save ~200-700 MiB VRAM.
+        // for ultra-long sequences (T > 18000), reuse a single act_i8 buffer to avoid WDDM VRAM spillover.
         const bool cache_all_act = (T <= 18000);
         ncnn::VkMat act_q, scale_q, act_k, scale_k, act_v, scale_v;
         if (cache_all_act)
@@ -492,5 +524,13 @@ bool register_headgroup_attention(ncnn::Net& net, AttentionKernels* kernels)
     static std::vector<std::unique_ptr<HeadGroupContext>> contexts;
     contexts.push_back(std::make_unique<HeadGroupContext>(HeadGroupContext { &net, kernels }));
     return net.register_custom_layer("H3HeadGroupAttention", create_headgroup_attention, nullptr, contexts.back().get()) == 0;
+}
+
+void clear_headgroup_pipeline_cache()
+{
+    std::lock_guard<std::mutex> lock(g_hg_pipe_mu);
+    for (auto& kv : g_hg_pipe_cache)
+        delete kv.second;
+    g_hg_pipe_cache.clear();
 }
 } // namespace h3

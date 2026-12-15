@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+// Per-16-row-block symmetric INT8 quantization for Q or K_smooth.
+// Input:  src_blob [128, T, num_heads] BF16 pack1 (viewed as uvec4: 16 uvec4 per row).
+//         mean_blob [128, num_heads] FP32 (used when p.subtract_mean != 0).
+// Output: dst_i8_blob [128, T_pad, num_heads] INT8 (viewed as uvec4: 8 uvec4 per row, T_pad = ceil(T/16)*16).
+//         scale_blob [num_blocks, num_heads] FP32 (1 float per 16-row block).
+// Local size: (128, 1, 1) -> 16 rows x 8 chunks (each chunk = 16 elements = 2 bf16 uvec4 = 1 int8 uvec4).
+
+layout(binding = 0) readonly buffer src_blob { uvec4 src_data[]; };
+layout(binding = 1) readonly buffer mean_blob { float mean_data[]; };
+layout(binding = 2) writeonly buffer dst_i8_blob { uvec4 dst_i8_data[]; };
+layout(binding = 3) writeonly buffer scale_blob { float scale_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    int seqlen;
+    int num_heads;
+    int num_blocks;    // (seqlen + 15) / 16
+    int src_cstep_v4;  // src.cstep / 8 (in uvec4 units)
+    uint src_base_v4;  // in uvec4 units
+    int dst_cstep_v4;  // in int8 uvec4 units (num_blocks * 16 * 8)
+    int subtract_mean;
+} p;
+
+shared float s_mean[128];
+shared float s_sg_max[4];
+
+void main()
+{
+    const uint li = gl_LocalInvocationID.x; // 0..127
+    const uint blk = gl_WorkGroupID.x;      // 0..num_blocks-1
+    const uint head = gl_WorkGroupID.y;     // 0..num_heads-1
+    if (blk >= uint(p.num_blocks) || head >= uint(p.num_heads))
+        return;
+
+    if (p.subtract_mean != 0)
+    {
+        s_mean[li] = mean_data[head * 128u + li];
+        barrier();
+    }
+
+    const uint local_row = li >> 3;         // 0..15
+    const uint chunk = li & 7u;             // 0..7 (each chunk = 16 dims)
+    const uint gm = blk * 16u + local_row;
+    const uint d0 = chunk * 16u;
+
+    vec4 v0 = vec4(0.0);
+    vec4 v1 = vec4(0.0);
+    vec4 v2 = vec4(0.0);
+    vec4 v3 = vec4(0.0);
+    float local_max = 0.0;
+
+    if (gm < uint(p.seqlen))
+    {
+        const uint src_idx = p.src_base_v4 + head * uint(p.src_cstep_v4) + gm * 16u + chunk * 2u;
+        const uvec4 raw0 = src_data[src_idx];
+        const uvec4 raw1 = src_data[src_idx + 1u];
+
+        v0 = vec4(unpackBFloat2x16(raw0.x), unpackBFloat2x16(raw0.y));
+        v1 = vec4(unpackBFloat2x16(raw0.z), unpackBFloat2x16(raw0.w));
+        v2 = vec4(unpackBFloat2x16(raw1.x), unpackBFloat2x16(raw1.y));
+        v3 = vec4(unpackBFloat2x16(raw1.z), unpackBFloat2x16(raw1.w));
+
+        if (p.subtract_mean != 0)
+        {
+            v0 -= vec4(s_mean[d0 + 0u],  s_mean[d0 + 1u],  s_mean[d0 + 2u],  s_mean[d0 + 3u]);
+            v1 -= vec4(s_mean[d0 + 4u],  s_mean[d0 + 5u],  s_mean[d0 + 6u],  s_mean[d0 + 7u]);
+            v2 -= vec4(s_mean[d0 + 8u],  s_mean[d0 + 9u],  s_mean[d0 + 10u], s_mean[d0 + 11u]);
+            v3 -= vec4(s_mean[d0 + 12u], s_mean[d0 + 13u], s_mean[d0 + 14u], s_mean[d0 + 15u]);
+        }
+
+        const vec4 m01 = max(abs(v0), abs(v1));
+        const vec4 m23 = max(abs(v2), abs(v3));
+        const vec4 m = max(m01, m23);
+        local_max = max(max(m.x, m.y), max(m.z, m.w));
+    }
+
+    const float sg_m = subgroupMax(local_max);
+    if (gl_SubgroupInvocationID == 0u)
+        s_sg_max[gl_SubgroupID] = sg_m;
+    barrier();
+
+    const float block_max = max(max(s_sg_max[0], s_sg_max[1]), max(s_sg_max[2], s_sg_max[3]));
+    const float safe_max = max(block_max, 1e-6);
+    const float inv_max = 1.0 / safe_max;
+
+    uvec4 packed = uvec4(0u);
+    if (gm < uint(p.seqlen))
+    {
+        packed.x = packSnorm4x8(v0 * inv_max);
+        packed.y = packSnorm4x8(v1 * inv_max);
+        packed.z = packSnorm4x8(v2 * inv_max);
+        packed.w = packSnorm4x8(v3 * inv_max);
+    }
+
+    const uint dst_idx = head * uint(p.dst_cstep_v4) + gm * 8u + chunk;
+    dst_i8_data[dst_idx] = packed;
+
+    if (li == 0u)
+        scale_data[head * uint(p.num_blocks) + blk] = safe_max * (1.0 / 127.0);
+}

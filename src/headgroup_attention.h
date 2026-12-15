@@ -30,4 +30,5 @@ inline int choose_head_group_size(int total_heads, int seq_rows)
 
 bool device_supports_headgroup_qkv(const ncnn::VulkanDevice* vkdev);
 bool register_headgroup_attention(ncnn::Net& net, AttentionKernels* kernels);
+void clear_headgroup_pipeline_cache();
 } // namespace h3

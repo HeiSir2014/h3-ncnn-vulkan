@@ -37,10 +37,12 @@ add_executable(h3-ncnn-vulkan
     attention_layout.cpp
     attention_tiles.cpp
     headgroup_attention.cpp
+    h3_adaln.cpp
     transformer_tiles.cpp
     transformer.cpp
     quant_gemm.cpp
     latent_upscaler.cpp
+    relay_vsr.cpp
     dwd_decoder.cpp
     vae.cpp
     vae_encoder.cpp
@@ -51,7 +53,8 @@ add_executable(h3-ncnn-vulkan
 # Embed the GLSL sources so installed binaries can compile for the selected device.
 foreach(shader h3ffn h3ffn_sg h3ffn_cm h3ffn_cm_packed_a h3ffn_bf16s_cm h3ffn_convert_fp16 h3ffn_pack_bf16
         h3attention h3attention_sg h3attention_cm h3attention_cm_pack1 h3attention_bf16s_cm_pack1
-        h3attention_layout h3attention_convert_fp16)
+        h3attention_layout h3attention_convert_fp16
+        h3attention_sage_kmean h3attention_sage_quant h3attention_sage_v_fp16 h3attention_sage_i8_pack1)
     set(source "${CMAKE_CURRENT_SOURCE_DIR}/shader/${shader}.comp")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
     file(READ "${source}" ${shader})

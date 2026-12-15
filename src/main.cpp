@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "pipeline.h"
 #include "filesystem_utils.h"
+#include "q4sq_exporter.h"
 
 #include <algorithm>
 #include <charconv>
@@ -41,6 +42,7 @@ void print_usage()
         "  --lora PATH                       H3 LoRA .safetensors file (repeat to combine)\n"
         "  --lora-scale VALUE                adapter strengths in --lora order (default: 1)\n"
         "  --bake-modulations TYPE           build a bank only: none, video, audio, both\n"
+        "  --export-q4sq DIR                 offline bake LoRA + Q4_1 -> native Q4_SQ (0=5) model dir\n"
         "  --rough-mode 0|1|2|3              exact, alternate text, alternate full, freeze full (default: 0)\n"
         "  --draft-scale VALUE               coarse-to-fine draft scale in (0,1), 0=off (default: 0)\n"
         "  --draft-steps N                   draft denoising steps before full-res refine (default: steps/2)\n"
@@ -51,6 +53,11 @@ void print_usage()
         "  --md-window N                     Flat-VRAM MultiDiffusion sliding window in video frames (0=off, e.g. 73)\n"
         "  --md-overlap N                    MultiDiffusion overlap in video frames (default: 22)\n"
         "  --md-blend MODE                   Window blend: pin (default, clean-history), warmup, average\n"
+        "  --sampler NAME                    Sampling algorithm: res_multistep (default), euler, lcm\n"
+        "  --sigmas LIST                     Manual comma-separated sigma schedule (e.g. 1.0,...,0.0)\n"
+        "  --vsr-2x PATH                     RelayVSR 2x Wan int8_convrot .safetensors for 2x pixel upscale\n"
+        "  --vsr-vae PATH                    RelayVSR 2x Flash VAE .safetensors (required with --vsr-2x)\n"
+        "  --vsr-detail VALUE                RelayVSR 2x detail strength in [0,1] (default: 1.0)\n"
         "  --preview-dir DIR                 save 0-VAE live denoising preview PNGs after each DiT step\n"
         "  --serve                           persistent worker mode reading RUN <argc> jobs from stdin\n"
         "  --kv-cache-mib N                  Vulkan K/V cache ceiling (default: 6144)\n"
@@ -214,6 +221,48 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
                 return fail("--md-blend expects pin, warmup, or average");
             request.md_blend = std::string(value);
         }
+        else if (option == "--sampler")
+        {
+            if (value != "euler" && value != "res_multistep" && value != "lcm")
+                return fail("--sampler expects euler, res_multistep, or lcm");
+            request.sampler = std::string(value);
+        }
+        else if (option == "--sigmas")
+        {
+            request.manual_sigmas.clear();
+            size_t pos = 0;
+            while (pos < value.size())
+            {
+                const size_t comma = value.find(',', pos);
+                std::string_view token = (comma == std::string_view::npos)
+                    ? value.substr(pos)
+                    : value.substr(pos, comma - pos);
+                while (!token.empty() && (token.front() == ' ' || token.front() == '\t'))
+                    token.remove_prefix(1);
+                while (!token.empty() && (token.back() == ' ' || token.back() == '\t'))
+                    token.remove_suffix(1);
+                float s = 0.f;
+                if (token.empty() || !h3::parse_float(std::string(token), s) || s < 0.f || s > 1.f)
+                    return fail("invalid --sigmas value");
+                request.manual_sigmas.push_back(s);
+                if (comma == std::string_view::npos)
+                    break;
+                pos = comma + 1;
+            }
+            if (request.manual_sigmas.size() < 2)
+                return fail("--sigmas requires at least 2 values");
+            request.steps = static_cast<int>(request.manual_sigmas.size());
+            request.steps_explicit = true;
+        }
+        else if (option == "--vsr-2x")
+            request.vsr_wan_path = std::string(value);
+        else if (option == "--vsr-vae")
+            request.vsr_vae_path = std::string(value);
+        else if (option == "--vsr-detail")
+        {
+            if (!h3::parse_float(std::string(value), request.vsr_detail) || request.vsr_detail < 0.f || request.vsr_detail > 1.f)
+                return fail("invalid --vsr-detail value (expected 0..1)");
+        }
         else if (option == "--preview-dir")
             request.preview_dir = std::string(value);
         else if (option == "--kv-cache-mib")
@@ -308,6 +357,16 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
     for (const auto& reference : request.references)
         if (reference.path.empty())
             return fail("reference path must be nonempty");
+    if (request.vsr_wan_path.empty() != request.vsr_vae_path.empty())
+        return fail("--vsr-2x and --vsr-vae must both be specified");
+    if (!request.vsr_wan_path.empty())
+    {
+        std::string fs_err;
+        if (!h3::fsutil::exists(fs_err, std::filesystem::u8path(request.vsr_wan_path)))
+            return fail("--vsr-2x file not found: " + request.vsr_wan_path);
+        if (!h3::fsutil::exists(fs_err, std::filesystem::u8path(request.vsr_vae_path)))
+            return fail("--vsr-vae file not found: " + request.vsr_vae_path);
+    }
     if (request.frames < 1 || request.steps < 2 || request.steps > 1000
         || request.reference_short_edge < 32 || request.reference_short_edge > 4096
         || request.reference_video_short_edge < 32 || request.reference_video_short_edge > 768 || config.gpu < -1)
@@ -473,6 +532,33 @@ int main(int argc, char** argv)
             }
         }
         return 0;
+    }
+
+    // Offline Q4_SQ (0=5) + LoRA baker mode: zero-Python standalone model export
+    {
+        std::string export_dir, model_dir = "models/h3";
+        std::vector<h3::LoraInput> loras;
+        std::vector<float> scales;
+        for (int i = 1; i + 1 < argc; i++)
+        {
+            const std::string_view opt = argv[i];
+            if (opt == "--export-q4sq") export_dir = argv[++i];
+            else if (opt == "-m" || opt == "--model") model_dir = argv[++i];
+            else if (opt == "--lora") loras.push_back({ argv[++i], 1.f });
+            else if (opt == "--lora-scale") scales.push_back(std::strtof(argv[++i], nullptr));
+        }
+        if (!export_dir.empty())
+        {
+            for (size_t i = 0; i < loras.size() && i < scales.size(); i++)
+                loras[i].strength = scales[i];
+            std::string error;
+            if (!h3::export_q4sq_model(error, model_dir, export_dir, loras))
+            {
+                std::fprintf(stderr, "export-q4sq failed: %s\n", error.c_str());
+                return 1;
+            }
+            return 0;
+        }
     }
 
     h3::RuntimeConfig config;

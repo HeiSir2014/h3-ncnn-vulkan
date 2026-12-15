@@ -55,6 +55,8 @@ private:
     bool strict_vram_ = false;
     std::unique_ptr<ReferenceKVCache> cache_;
     std::unique_ptr<AttentionKernels> attention_;
+    struct MappedWeights;
+    std::unique_ptr<MappedWeights> mapped_weights_;
     std::unique_ptr<ncnn::Net> net_;
 };
 

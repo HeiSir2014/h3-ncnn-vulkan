@@ -454,6 +454,158 @@ void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool roug
             return;
     }
 
+    // Fuse adaln_XX_expanded + adaln_XX_params + 4x(mul+add) AND final_expanded + final_params + (mul+add)
+    // into zero-workspace H3AdaLNAffine / H3AdaLNGate reading directly from tiny [32256|10752, K] raw tables.
+    {
+        auto& nodes = graph.nodes;
+        std::map<std::string, size_t> use_count;
+        std::map<std::string, std::vector<size_t>> use_indices;
+        for (size_t idx = 0; idx < nodes.size(); ++idx)
+            for (const auto& inp : nodes[idx].inputs)
+            {
+                use_count[inp]++;
+                use_indices[inp].push_back(idx);
+            }
+
+        auto is_binop = [&](size_t idx, const char* op) -> bool
+        {
+            if (idx >= nodes.size() || nodes[idx].type != "BinaryOp" || nodes[idx].inputs.size() != 2 || nodes[idx].outputs.size() != 1)
+                return false;
+            auto it = nodes[idx].parameters.find(0);
+            const std::string val = (it == nodes[idx].parameters.end()) ? "0" : it->second;
+            return val == op;
+        };
+
+        auto match_affine = [&](const std::string& scale_b, const std::string& shift_b,
+            size_t& mul_idx, size_t& add_idx, std::string& x_in) -> bool
+        {
+            if (use_count[scale_b] != 1 || use_count[shift_b] != 1)
+                return false;
+            mul_idx = use_indices[scale_b][0];
+            add_idx = use_indices[shift_b][0];
+            if (!is_binop(mul_idx, "2") || !is_binop(add_idx, "0"))
+                return false;
+            const std::string& mul_out = nodes[mul_idx].outputs[0];
+            if (use_count[mul_out] != 1)
+                return false;
+            const auto& ai = nodes[add_idx].inputs;
+            if (!((ai[0] == mul_out && ai[1] == shift_b) || (ai[1] == mul_out && ai[0] == shift_b)))
+                return false;
+            const auto& mi = nodes[mul_idx].inputs;
+            x_in = (mi[0] == scale_b) ? mi[1] : mi[0];
+            return true;
+        };
+
+        auto match_gate = [&](const std::string& gate_b,
+            size_t& mul_idx, size_t& add_idx, std::string& res_in, std::string& x_in) -> bool
+        {
+            if (use_count[gate_b] != 1)
+                return false;
+            mul_idx = use_indices[gate_b][0];
+            if (!is_binop(mul_idx, "2"))
+                return false;
+            const std::string& mul_out = nodes[mul_idx].outputs[0];
+            if (use_count[mul_out] != 1)
+                return false;
+            add_idx = use_indices[mul_out][0];
+            if (!is_binop(add_idx, "0"))
+                return false;
+            const auto& mi = nodes[mul_idx].inputs;
+            x_in = (mi[0] == gate_b) ? mi[1] : mi[0];
+            const auto& ai = nodes[add_idx].inputs;
+            res_in = (ai[0] == mul_out) ? ai[1] : ai[0];
+            return true;
+        };
+
+        std::vector<bool> drop(nodes.size(), false);
+        std::map<size_t, std::vector<MemoryNode>> replacements;
+        int fused_blocks = 0;
+
+        for (size_t i = 0; i + 1 < nodes.size(); ++i)
+        {
+            const auto& exp = nodes[i];
+            const auto& slc = nodes[i + 1];
+            if (exp.type != "Gemm" || exp.inputs.size() != 3 || exp.outputs.size() != 1)
+                continue;
+            if (slc.type != "Slice" || slc.inputs.size() != 1 || slc.inputs[0] != exp.outputs[0])
+                continue;
+            if (use_count[exp.outputs[0]] != 1)
+                continue;
+
+            if (exp.name == "final_expanded" && slc.outputs.size() == 2)
+            {
+                size_t m_mul, m_add;
+                std::string xf;
+                if (match_affine(slc.outputs[1], slc.outputs[0], m_mul, m_add, xf))
+                {
+                    drop[i] = drop[i + 1] = drop[m_mul] = drop[m_add] = true;
+                    replacements[m_add] = {
+                        { "H3AdaLNAffine", nodes[m_add].name + "_adaln", { xf, exp.inputs[0], exp.inputs[1] },
+                          nodes[m_add].outputs, { { 0, "0" } }, {} }
+                    };
+                    fused_blocks++;
+                }
+                continue;
+            }
+
+            if (exp.name.find("adaln_") != 0 || exp.name.rfind("_expanded") != exp.name.size() - 9 || slc.outputs.size() != 6)
+                continue;
+
+            size_t ma_mul, ma_add, ga_mul, ga_add, mf_mul, mf_add, gf_mul, gf_add;
+            std::string xa, res_a, x_ga, xf, res_f, x_gf;
+            if (!match_affine(slc.outputs[1], slc.outputs[0], ma_mul, ma_add, xa)) continue;
+            if (!match_gate(slc.outputs[2], ga_mul, ga_add, res_a, x_ga)) continue;
+            if (!match_affine(slc.outputs[4], slc.outputs[3], mf_mul, mf_add, xf)) continue;
+            if (!match_gate(slc.outputs[5], gf_mul, gf_add, res_f, x_gf)) continue;
+
+            const std::string pfx = exp.name + "_f";
+            const std::string s0 = pfx + "_s0", s1 = pfx + "_s1", s2 = pfx + "_s2", s3 = pfx + "_s3";
+            const std::string r0 = pfx + "_r0", r1 = pfx + "_r1", r2 = pfx + "_r2", r3 = pfx + "_r3";
+
+            drop[i] = drop[i + 1] = true;
+            drop[ma_mul] = drop[ga_mul] = drop[mf_mul] = drop[gf_mul] = true;
+            drop[ma_add] = drop[ga_add] = drop[mf_add] = drop[gf_add] = true;
+
+            replacements[i] = {
+                { "Split", pfx + "_sel_split", { exp.inputs[0] }, { s0, s1, s2, s3 }, {}, {} },
+                { "Split", pfx + "_raw_split", { exp.inputs[1] }, { r0, r1, r2, r3 }, {}, {} },
+            };
+            replacements[ma_add] = {
+                { "H3AdaLNAffine", nodes[ma_add].name + "_adaln", { xa, s0, r0 }, nodes[ma_add].outputs, { { 0, "0" } }, {} }
+            };
+            replacements[ga_add] = {
+                { "H3AdaLNGate", nodes[ga_add].name + "_adaln", { res_a, x_ga, s1, r1 }, nodes[ga_add].outputs, { { 0, "2" } }, {} }
+            };
+            replacements[mf_add] = {
+                { "H3AdaLNAffine", nodes[mf_add].name + "_adaln", { xf, s2, r2 }, nodes[mf_add].outputs, { { 0, "3" } }, {} }
+            };
+            replacements[gf_add] = {
+                { "H3AdaLNGate", nodes[gf_add].name + "_adaln", { res_f, x_gf, s3, r3 }, nodes[gf_add].outputs, { { 0, "5" } }, {} }
+            };
+            fused_blocks++;
+        }
+
+        if (fused_blocks > 0)
+        {
+            std::vector<MemoryNode> old_nodes;
+            old_nodes.swap(graph.nodes);
+            graph.nodes.reserve(old_nodes.size());
+            graph.producers.clear();
+            for (size_t idx = 0; idx < old_nodes.size(); ++idx)
+            {
+                auto rep = replacements.find(idx);
+                if (rep != replacements.end())
+                {
+                    for (auto& rn : rep->second)
+                        append_node(graph, std::move(rn));
+                    continue;
+                }
+                if (!drop[idx])
+                    append_node(graph, std::move(old_nodes[idx]));
+            }
+        }
+    }
+
     std::vector<MemoryNode> source;
     source.swap(graph.nodes);
     graph.producers.clear();

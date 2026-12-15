@@ -3,6 +3,7 @@
 #include "vae_tiles.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -86,9 +87,13 @@ ncnn::Mat decode_video_tile(std::string& error, const ncnn::Net& net, const ncnn
 
 bool decode_video(std::string& error, H3ModelSet& models, ncnn::Mat& video, const WriteFrame& write_frame)
 {
+    using Clock = std::chrono::steady_clock;
+    const auto t_vae_load = Clock::now();
     const auto* net = models.prepare(error, Component::VideoDecoder);
     if (!net)
         return false;
+    const double vae_load_s = std::chrono::duration<double>(Clock::now() - t_vae_load).count();
+    double vae_gpu_s = 0.0, vae_enc_s = 0.0;
     for (int c = 0; c < kVideoLatentChannels; c++)
     {
         float* channel = video.channel(c);
@@ -113,6 +118,7 @@ bool decode_video(std::string& error, H3ModelSet& models, ncnn::Mat& video, cons
     for (int i = 0; i < chunks; i++)
     {
         std::vector<ncnn::Mat> tiles;
+        const auto t_gpu = Clock::now();
         for (const auto& y : vertical)
             for (const auto& x : horizontal)
             {
@@ -121,6 +127,7 @@ bool decode_video(std::string& error, H3ModelSet& models, ncnn::Mat& video, cons
                     return false;
                 tiles.push_back(tile);
             }
+        vae_gpu_s += std::chrono::duration<double>(Clock::now() - t_gpu).count();
         ncnn::Mat clip(width, height, clip_length, 3);
         if (clip.empty())
         {
@@ -152,12 +159,15 @@ bool decode_video(std::string& error, H3ModelSet& models, ncnn::Mat& video, cons
                     dest[p * 3 + c] = (unsigned char)std::lround(std::clamp(rgb, 0.f, 1.f) * 255.f);
                 }
             }
+            const auto t_enc = Clock::now();
             if (!write_frame(error, frame))
                 return false;
+            vae_enc_s += std::chrono::duration<double>(Clock::now() - t_enc).count();
         }
         previous = clip;
         std::fprintf(stderr, "video VAE %d/%d\n", i + 1, chunks);
     }
+    std::fprintf(stderr, "video VAE breakdown: load %.2f s, gpu %.2f s, encode %.2f s\n", vae_load_s, vae_gpu_s, vae_enc_s);
     return true;
 }
 }

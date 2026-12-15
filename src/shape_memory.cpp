@@ -924,6 +924,8 @@ private:
         }
         if (node.type == "ResourceImageRows")
             return { first };
+        if (node.type == "H3AdaLNAffine" || node.type == "H3AdaLNGate")
+            return { first };
         if (node.type == "H3HeadGroupAttention")
         {
             const uint64_t heads = static_cast<uint64_t>(get(5, kDiTHeads));

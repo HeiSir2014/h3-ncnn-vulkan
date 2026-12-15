@@ -462,7 +462,7 @@ void main()
         {
             const int gn = gn0 + j;
             if (gn < p.N)
-                buffer_st1(top_blob_data, gm * p.N + gn, acc[i][j]);
+                buffer_st1(top_blob_data, gm * p.N + gn, afp(acc[i][j]));
         }
     }
 #endif
@@ -661,7 +661,7 @@ void main()
             const int li = lane + e * 32; \
             const int gm = base_m + (MOFF) + (li >> 4); \
             const int gn = base_n + (NOFF) + (li & 15); \
-            if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]); \
+            if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, afp(C_scratch[sg_base + li])); \
         } \
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 #endif
@@ -790,15 +790,17 @@ void main()
                     sm = unpackHalf2x16(scales_data[gn * p.groups_per_row + g]);
                 const float sc = subgroupShuffle(sm.x, uint(lane & ~3));
                 const float mn = subgroupShuffle(sm.y, uint(lane & ~3));
+                const f16vec2 sc2 = f16vec2(float16_t(sc));
+                const f16vec2 mn2 = f16vec2(float16_t(mn));
                 const uint packed = qdata_data[gn * k_u32_stride + (g << 2) + ucol];
-                B_tile[c0 + 0] = float16_t(fma(float((packed >> 0)  & 0xFu), sc, mn));
-                B_tile[c0 + 1] = float16_t(fma(float((packed >> 4)  & 0xFu), sc, mn));
-                B_tile[c0 + 2] = float16_t(fma(float((packed >> 8)  & 0xFu), sc, mn));
-                B_tile[c0 + 3] = float16_t(fma(float((packed >> 12) & 0xFu), sc, mn));
-                B_tile[c0 + 4] = float16_t(fma(float((packed >> 16) & 0xFu), sc, mn));
-                B_tile[c0 + 5] = float16_t(fma(float((packed >> 20) & 0xFu), sc, mn));
-                B_tile[c0 + 6] = float16_t(fma(float((packed >> 24) & 0xFu), sc, mn));
-                B_tile[c0 + 7] = float16_t(fma(float((packed >> 28) & 0xFu), sc, mn));
+                const f16vec2 w0 = fma(f16vec2(float16_t(packed & 0xFu),         float16_t((packed >> 4)  & 0xFu)), sc2, mn2);
+                const f16vec2 w1 = fma(f16vec2(float16_t((packed >> 8)  & 0xFu), float16_t((packed >> 12) & 0xFu)), sc2, mn2);
+                const f16vec2 w2 = fma(f16vec2(float16_t((packed >> 16) & 0xFu), float16_t((packed >> 20) & 0xFu)), sc2, mn2);
+                const f16vec2 w3 = fma(f16vec2(float16_t((packed >> 24) & 0xFu), float16_t((packed >> 28) & 0xFu)), sc2, mn2);
+                B_tile[c0 + 0] = w0.x; B_tile[c0 + 1] = w0.y;
+                B_tile[c0 + 2] = w1.x; B_tile[c0 + 3] = w1.y;
+                B_tile[c0 + 4] = w2.x; B_tile[c0 + 5] = w2.y;
+                B_tile[c0 + 6] = w3.x; B_tile[c0 + 7] = w3.y;
             }
             else
             {
@@ -868,7 +870,7 @@ void main()
             const int li = lane + e * 32; \
             const int gm = base_m + (MOFF) + (li >> 4); \
             const int gn = base_n + (NOFF) + (li & 15); \
-            if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]); \
+            if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, afp(C_scratch[sg_base + li])); \
         } \
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 #endif
@@ -1053,7 +1055,7 @@ void main()
             const int li = lane + e * 32; \
             const int gm = base_m + (MOFF) + (li >> 4); \
             const int gn = base_n + (NOFF) + (li & 15); \
-            if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]); \
+            if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, afp(C_scratch[sg_base + li])); \
         } \
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 #endif
@@ -1221,7 +1223,7 @@ void main()
         {
             const int gn = gn0 + j;
             if (gn < p.N)
-                buffer_st1(top_blob_data, gm * p.N + gn, acc[i][j]);
+                buffer_st1(top_blob_data, gm * p.N + gn, afp(acc[i][j]));
         }
     }
 #endif
@@ -2597,22 +2599,19 @@ int QuantGemm::forward(const ncnn::Mat& bottom_blob, ncnn::Mat& top_blob, const 
 
 #if NCNN_VULKAN
 
+static std::mutex g_quant_pipe_mu;
+static std::unordered_map<std::string, ncnn::Pipeline*> g_quant_pipe_cache;
+
 int QuantGemm::create_pipeline(const ncnn::Option& opt)
 {
     if (!opt.use_vulkan_compute)
         return 0;
 
-    delete pipeline_;
     pipeline_ = nullptr;
-    delete pipeline_pack4_;
     pipeline_pack4_ = nullptr;
-    delete pipeline_quant_act_;
     pipeline_quant_act_ = nullptr;
-    delete pipeline_quant_act_pack4_;
     pipeline_quant_act_pack4_ = nullptr;
-    delete pipeline_calib_;
     pipeline_calib_ = nullptr;
-    delete pipeline_calib_pack4_;
     pipeline_calib_pack4_ = nullptr;
     use_w8a8_int8_ = false;
     use_w4a8_int8_ = false;
@@ -2634,6 +2633,23 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
                    && vkdev->info.subgroup_size() == 32;
 
     auto build_shader = [&](const char* src, bool pack4, bool smooth, int lx, int ly, ncnn::Pipeline*& out_pipe) -> int {
+        char key_buf[128];
+        std::snprintf(key_buf, sizeof(key_buf), "%p|%p|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d",
+            (const void*)vkdev, (const void*)src, int(pack4), int(smooth),
+            int(opt.use_bf16_storage), int(opt.use_bf16_packed),
+            int(opt.use_fp16_storage), int(opt.use_fp16_packed), int(opt.use_fp16_arithmetic),
+            int(opt.use_int8_storage), lx, ly);
+        const std::string cache_key(key_buf);
+
+        {
+            std::lock_guard<std::mutex> lock(g_quant_pipe_mu);
+            auto it = g_quant_pipe_cache.find(cache_key);
+            if (it != g_quant_pipe_cache.end())
+            {
+                out_pipe = it->second;
+                return 0;
+            }
+        }
         std::string shader_src(src);
         std::string defs;
         if (pack4) defs += "#define QUANT_GEMM_PACK4 1\n";
@@ -2658,6 +2674,15 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
         {
             delete pipe;
             return ret;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_quant_pipe_mu);
+            auto [it, inserted] = g_quant_pipe_cache.emplace(cache_key, pipe);
+            if (!inserted)
+            {
+                delete pipe;
+                pipe = it->second;
+            }
         }
         out_pipe = pipe;
         return 0;
@@ -2722,10 +2747,10 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
                 return 0;
             }
             fprintf(stderr, "[QuantGemm] H3 INT8 CoopMat pipeline failed (ret=%d), falling back\n", ret);
-            delete pipeline_; pipeline_ = nullptr;
-            delete pipeline_pack4_; pipeline_pack4_ = nullptr;
-            delete pipeline_quant_act_; pipeline_quant_act_ = nullptr;
-            delete pipeline_quant_act_pack4_; pipeline_quant_act_pack4_ = nullptr;
+            pipeline_ = nullptr;
+            pipeline_pack4_ = nullptr;
+            pipeline_quant_act_ = nullptr;
+            pipeline_quant_act_pack4_ = nullptr;
         }
     }
 
@@ -2744,7 +2769,6 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
                 ret = build_shader(simt_src, true, false, 16, 16, pipeline_pack4_);
                 if (ret != 0)
                 {
-                    delete pipeline_;
                     pipeline_ = nullptr;
                 }
             }
@@ -2794,7 +2818,6 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
             ret = build_shader(pick_shader(coop), true, false, lx, ly, pipeline_pack4_);
             if (ret != 0)
             {
-                delete pipeline_;
                 pipeline_ = nullptr;
                 return ret;
             }
@@ -2843,17 +2866,12 @@ int QuantGemm::destroy_pipeline(const ncnn::Option& opt)
             }
         }
     }
-    delete pipeline_;
+    // Pipelines are owned by g_quant_pipe_cache and freed in clear_quant_gemm_pipeline_cache().
     pipeline_ = nullptr;
-    delete pipeline_pack4_;
     pipeline_pack4_ = nullptr;
-    delete pipeline_quant_act_;
     pipeline_quant_act_ = nullptr;
-    delete pipeline_quant_act_pack4_;
     pipeline_quant_act_pack4_ = nullptr;
-    delete pipeline_calib_;
     pipeline_calib_ = nullptr;
-    delete pipeline_calib_pack4_;
     pipeline_calib_pack4_ = nullptr;
     qdata_vk_.release();
     scales_vk_.release();
@@ -3401,6 +3419,14 @@ int QuantGemm::forward_slice_quantized(const ncnn::VkMat& act_i8, const ncnn::Vk
     dispatcher.c = 1;
     cmd.record_pipeline(pipe, bindings, constants, dispatcher);
     return 0;
+}
+
+void clear_quant_gemm_pipeline_cache()
+{
+    std::lock_guard<std::mutex> lock(g_quant_pipe_mu);
+    for (auto& kv : g_quant_pipe_cache)
+        delete kv.second;
+    g_quant_pipe_cache.clear();
 }
 
 #endif // NCNN_VULKAN

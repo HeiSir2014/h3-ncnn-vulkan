@@ -62,5 +62,8 @@ private:
 };
 
 void register_quant_gemm_layer(ncnn::Net& net);
+#if NCNN_VULKAN
+void clear_quant_gemm_pipeline_cache();
+#endif
 
 } // namespace qwenimage

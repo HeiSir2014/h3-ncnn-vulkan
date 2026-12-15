@@ -66,6 +66,11 @@ struct GenerateRequest
     int md_overlap = 22;
     std::string md_blend = "pin"; // pin (default, autoregressive clean-history), warmup, or average
     std::string preview_dir;      // optional directory for 0-VAE live denoising preview PNGs
+    std::string sampler = "res_multistep"; // res_multistep (default), euler, lcm
+    std::vector<float> manual_sigmas; // optional ManualSigmas (overrides scheduler & steps)
+    std::string vsr_wan_path;      // optional RelayVSR 2x Wan int8_convrot .safetensors
+    std::string vsr_vae_path;      // optional RelayVSR 2x Flash VAE .safetensors
+    float vsr_detail = 1.0f;       // RelayVSR 2x detail strength [0..1]
     uint64_t seed = 42;
     bool persistent_cache = false;
 };

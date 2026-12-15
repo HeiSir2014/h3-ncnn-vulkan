@@ -111,4 +111,70 @@ void euler_step(float* samples, const float* velocity, size_t count, float sigma
         samples[i] = ratio * samples[i] + (1.f - ratio) * denoised;
     }
 }
+
+void res_multistep_step(float* samples, const float* velocity, size_t count, float sigma, float sigma_next,
+    float sigma_prev, std::vector<float>& old_denoised)
+{
+    const float sigma_from_timestep = 1.f - (1.f - sigma);
+    if (old_denoised.size() != count || sigma_next <= 0.f || sigma_prev <= 0.f)
+    {
+        const float ratio = sigma_next / sigma;
+        if (sigma_next > 0.f)
+            old_denoised.resize(count);
+        for (size_t i = 0; i < count; i++)
+        {
+            const float denoised = samples[i] + sigma_from_timestep * velocity[i];
+            samples[i] = ratio * samples[i] + (1.f - ratio) * denoised;
+            if (sigma_next > 0.f)
+                old_denoised[i] = denoised;
+        }
+        return;
+    }
+
+    // Second-order deterministic exponential integrator (eta=0), matching ComfyUI sample_res_multistep.
+    const double t = -std::log(double(sigma));
+    const double t_next = -std::log(double(sigma_next));
+    const double t_prev = -std::log(double(sigma_prev));
+    const double h = t_next - t;
+    const double c2 = (t_prev - t) / h;
+    const double phi1 = std::expm1(-h) / (-h);
+    const double phi2 = (phi1 - 1.0) / (-h);
+    const double b2_d = (std::isfinite(phi2 / c2) ? (phi2 / c2) : 0.0);
+    const double b1_d = (std::isfinite(phi1 - b2_d) ? (phi1 - b2_d) : 0.0);
+    const float exp_neg_h = static_cast<float>(std::exp(-h));
+    const float hb1 = static_cast<float>(h * b1_d);
+    const float hb2 = static_cast<float>(h * b2_d);
+
+    for (size_t i = 0; i < count; i++)
+    {
+        const float denoised = samples[i] + sigma_from_timestep * velocity[i];
+        const float prev = old_denoised[i];
+        samples[i] = exp_neg_h * samples[i] + hb1 * denoised + hb2 * prev;
+        old_denoised[i] = denoised;
+    }
+}
+
+void lcm_step(float* samples, const float* velocity, size_t count, float sigma, float sigma_next, GaussianNoise& noise)
+{
+    const float sigma_from_timestep = 1.f - (1.f - sigma);
+    if (sigma_next <= 0.f)
+    {
+        for (size_t i = 0; i < count; i++)
+            samples[i] = samples[i] + sigma_from_timestep * velocity[i];
+        return;
+    }
+    const float keep = 1.f - sigma_next;
+    // Generate Gaussian noise in fixed-size chunks (multiple of 16 for Box-Muller alignment).
+    float eps[4096];
+    for (size_t base = 0; base < count; base += 4096)
+    {
+        const size_t n = std::min<size_t>(4096, count - base);
+        noise.fill(eps, n);
+        for (size_t j = 0; j < n; j++)
+        {
+            const float denoised = samples[base + j] + sigma_from_timestep * velocity[base + j];
+            samples[base + j] = keep * denoised + sigma_next * eps[j];
+        }
+    }
+}
 }
