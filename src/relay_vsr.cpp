@@ -1232,9 +1232,12 @@ bool run_flash_decoder(std::string& error, VsrEngine& eng, const std::string& va
         for (int p = 0; p < S; p++)
             for (int c = 0; c < 48; c++)
                 lat_hwc[size_t(p) * 48 + c] = lat[size_t(c) * S + p];
-        ncnn::VkMat vk_lat;
-        eng.upload_f32(lat_hwc.data(), lat_hwc.size(), vk_lat);
         ncnn::VkCompute cmd(eng.vkdev);
+        ncnn::VkMat vk_lat;
+        {
+            ncnn::Mat host_lat(int(lat_hwc.size()), (void*)lat_hwc.data(), size_t(4), 1);
+            cmd.record_upload(host_lat, vk_lat, eng.opt);
+        }
         eng.record_gemm_f16(cmd, vk_lat, cond_proj.w_f16, cond_proj.bias, vk_xn, S, D, 48, 1, 0);
         eng.record_ln_mod(cmd, vk_xn, vk_cond_nw, eng.dummy_f32, eng.dummy_f32, eng.dummy_f32, vk_x, S, D, kEps, 2);
         eng.record_elem(cmd, vk_x, eng.dummy_f32, vk_ctype, S, D, 3);
@@ -1392,15 +1395,17 @@ bool run_flash_decoder(std::string& error, VsrEngine& eng, const std::string& va
                     lr_chw[(size_t(2) * pH + y) * pW + x] = float(p3[2]) * (2.f / 255.f) - 1.f;
                 }
             }
-            ncnn::VkMat vk_lr;
-            eng.upload_f32(lr_chw.data(), lr_chw.size(), vk_lr);
-
             const bool emit = !(win > 0 && f == first);
             const int tk = has_past ? 4 : 3;
             const int pe = int(plane_elems);
 
-            // Single GPU command buffer for entire frame: lr_encoder + 10 Flash blocks + spatial_head + bicubic2x_ps16!
+            // Single GPU command buffer for entire frame: upload + lr_encoder + 10 Flash blocks + spatial_head + bicubic2x_ps16!
             ncnn::VkCompute cmd(eng.vkdev);
+            ncnn::VkMat vk_lr;
+            {
+                ncnn::Mat host_lr(int(lr_chw.size()), (void*)lr_chw.data(), size_t(4), 1);
+                cmd.record_upload(host_lr, vk_lr, eng.opt);
+            }
             eng.record_conv3x3_s2(cmd, vk_lr, lr_c0.w_f16, lr_c0.bias, vk_c0, 3, pH, pW, 64, 0);
             eng.record_conv3x3_s2(cmd, vk_c0, lr_c2.w_f16, lr_c2.bias, vk_c2, 64, pH / 2, pW / 2, 128, 0);
             eng.record_conv3x3_s2(cmd, vk_c2, lr_c4.w_f16, lr_c4.bias, vk_c4, 128, pH / 4, pW / 4, 128, 1); // HWC

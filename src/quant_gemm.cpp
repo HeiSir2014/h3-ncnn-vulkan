@@ -1443,9 +1443,8 @@ layout (push_constant) uniform parameter
     int n_offset;
 } p;
 
-shared uint A_tile[64 * 20];
+shared int A_tile[64 * 20];
 shared uint B_tile[128 * 20];
-shared int C_scratch[4 * 256];
 
 void main()
 {
@@ -1481,10 +1480,10 @@ void main()
             const int gm = block_m + row;
             const int dst = row * 20 + (vcol << 2);
             const uvec4 v = (gm < p.M) ? act_i8_data[gm * k_v4_stride + k_v4_base + vcol] : uvec4(0u);
-            A_tile[dst + 0] = v.x;
-            A_tile[dst + 1] = v.y;
-            A_tile[dst + 2] = v.z;
-            A_tile[dst + 3] = v.w;
+            A_tile[dst + 0] = int(v.x);
+            A_tile[dst + 1] = int(v.y);
+            A_tile[dst + 2] = int(v.z);
+            A_tile[dst + 3] = int(v.w);
         }
 
         for (int i = 0; i < 4; i++)
@@ -1540,7 +1539,7 @@ void main()
 #ifdef QUANT_GEMM_PACK4
     const int M4 = p.M >> 2;
     #define STORE_TILE_I8(ACC, MOFF, NOFF) \
-        coopMatStore(ACC, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
+        coopMatStore(ACC, A_tile, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease); \
         for (int e = 0; e < 2; e++) { \
             const int li = lane + e * 32; \
@@ -1552,24 +1551,24 @@ void main()
                 const int c_off = sg_base + (rb << 6) + col; \
                 const int gm0 = gmb << 2; \
                 const float sw = w_scale_data[p.n_offset + gn]; \
-                const float v0 = float(C_scratch[c_off])      * act_scale_data[gm0 + 0] * sw; \
-                const float v1 = float(C_scratch[c_off + 16]) * act_scale_data[gm0 + 1] * sw; \
-                const float v2 = float(C_scratch[c_off + 32]) * act_scale_data[gm0 + 2] * sw; \
-                const float v3 = float(C_scratch[c_off + 48]) * act_scale_data[gm0 + 3] * sw; \
+                const float v0 = float(A_tile[c_off])      * act_scale_data[gm0 + 0] * sw; \
+                const float v1 = float(A_tile[c_off + 16]) * act_scale_data[gm0 + 1] * sw; \
+                const float v2 = float(A_tile[c_off + 32]) * act_scale_data[gm0 + 2] * sw; \
+                const float v3 = float(A_tile[c_off + 48]) * act_scale_data[gm0 + 3] * sw; \
                 buffer_st4(top_blob_data, gmb * p.N + gn, afpvec4(v0, v1, v2, v3)); \
             } \
         } \
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 #else
     #define STORE_TILE_I8(ACC, MOFF, NOFF) \
-        coopMatStore(ACC, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
+        coopMatStore(ACC, A_tile, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease); \
         for (int e = 0; e < 8; e++) { \
             const int li = lane + e * 32; \
             const int gm = base_m + (MOFF) + (li >> 4); \
             const int gn = base_n + (NOFF) + (li & 15); \
             if (gm < p.M && gn < p.N) { \
-                const float val = float(C_scratch[sg_base + li]) * act_scale_data[gm] * w_scale_data[p.n_offset + gn]; \
+                const float val = float(A_tile[sg_base + li]) * act_scale_data[gm] * w_scale_data[p.n_offset + gn]; \
                 buffer_st1(top_blob_data, gm * p.N + gn, afp(val)); \
             } \
         } \
@@ -1614,9 +1613,8 @@ layout (push_constant) uniform parameter
     int n_offset;
 } p;
 
-shared uint A_tile[64 * 20];
+shared int A_tile[64 * 20];
 shared uint B_tile[128 * 20];
-shared int C_scratch[4 * 256];
 
 void unpack_q4_to_i8x8(uint word, int ss, out uint lo, out uint hi)
 {
@@ -1668,10 +1666,10 @@ void main()
             const int gm = block_m + row;
             const int dst = row * 20 + (vcol << 2);
             const uvec4 v = (gm < p.M) ? act_i8_data[gm * k_v4_stride + k_v4_base + vcol] : uvec4(0u);
-            A_tile[dst + 0] = v.x;
-            A_tile[dst + 1] = v.y;
-            A_tile[dst + 2] = v.z;
-            A_tile[dst + 3] = v.w;
+            A_tile[dst + 0] = int(v.x);
+            A_tile[dst + 1] = int(v.y);
+            A_tile[dst + 2] = int(v.z);
+            A_tile[dst + 3] = int(v.w);
         }
 
         for (int i = 0; i < 2; i++)
@@ -1752,7 +1750,7 @@ void main()
 #ifdef QUANT_GEMM_PACK4
     const int M4 = p.M >> 2;
     #define STORE_TILE_W4(ACC, MOFF, NOFF) \
-        coopMatStore(ACC, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
+        coopMatStore(ACC, A_tile, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease); \
         for (int e = 0; e < 2; e++) { \
             const int li = lane + e * 32; \
@@ -1764,24 +1762,24 @@ void main()
                 const int c_off = sg_base + (rb << 6) + col; \
                 const int gm0 = gmb << 2; \
                 const float sw = w_scale_data[p.n_offset + gn]; \
-                const float v0 = float(C_scratch[c_off])      * act_scale_data[gm0 + 0] * sw; \
-                const float v1 = float(C_scratch[c_off + 16]) * act_scale_data[gm0 + 1] * sw; \
-                const float v2 = float(C_scratch[c_off + 32]) * act_scale_data[gm0 + 2] * sw; \
-                const float v3 = float(C_scratch[c_off + 48]) * act_scale_data[gm0 + 3] * sw; \
+                const float v0 = float(A_tile[c_off])      * act_scale_data[gm0 + 0] * sw; \
+                const float v1 = float(A_tile[c_off + 16]) * act_scale_data[gm0 + 1] * sw; \
+                const float v2 = float(A_tile[c_off + 32]) * act_scale_data[gm0 + 2] * sw; \
+                const float v3 = float(A_tile[c_off + 48]) * act_scale_data[gm0 + 3] * sw; \
                 buffer_st4(top_blob_data, gmb * p.N + gn, afpvec4(v0, v1, v2, v3)); \
             } \
         } \
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 #else
     #define STORE_TILE_W4(ACC, MOFF, NOFF) \
-        coopMatStore(ACC, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
+        coopMatStore(ACC, A_tile, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease); \
         for (int e = 0; e < 8; e++) { \
             const int li = lane + e * 32; \
             const int gm = base_m + (MOFF) + (li >> 4); \
             const int gn = base_n + (NOFF) + (li & 15); \
             if (gm < p.M && gn < p.N) { \
-                const float val = float(C_scratch[sg_base + li]) * act_scale_data[gm] * w_scale_data[p.n_offset + gn]; \
+                const float val = float(A_tile[sg_base + li]) * act_scale_data[gm] * w_scale_data[p.n_offset + gn]; \
                 buffer_st1(top_blob_data, gm * p.N + gn, afp(val)); \
             } \
         } \

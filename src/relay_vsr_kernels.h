@@ -163,9 +163,8 @@ layout(push_constant) uniform parameter
     int act; // 0=none, 1=gelu_tanh
 } p;
 
-shared uint A_tile[64 * 20];
+shared int A_tile[64 * 20];
 shared uint B_tile[128 * 20];
-shared int C_scratch[4 * 256];
 
 float gelu_tanh(float x)
 {
@@ -205,7 +204,7 @@ void main()
             const int gm = block_m + row;
             const int dst = row * 20 + (vcol << 2);
             const uvec4 v = (gm < p.M) ? act_i8_data[gm * k_v4_stride + k_v4_base + vcol] : uvec4(0u);
-            A_tile[dst + 0] = v.x; A_tile[dst + 1] = v.y; A_tile[dst + 2] = v.z; A_tile[dst + 3] = v.w;
+            A_tile[dst + 0] = int(v.x); A_tile[dst + 1] = int(v.y); A_tile[dst + 2] = int(v.z); A_tile[dst + 3] = int(v.w);
         }
         for (int i = 0; i < 4; i++)
         {
@@ -243,14 +242,14 @@ void main()
     const int base_n = block_n + sg_n * 64;
 
     #define STORE_VSR_I8(ACC, MOFF, NOFF) \
-        coopMatStore(ACC, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
+        coopMatStore(ACC, A_tile, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease); \
         for (int e = 0; e < 8; e++) { \
             const int li = lane + e * 32; \
             const int gm = base_m + (MOFF) + (li >> 4); \
             const int gn = base_n + (NOFF) + (li & 15); \
             if (gm < p.M && gn < p.N) { \
-                float val = float(C_scratch[sg_base + li]) * act_scale_data[gm] * w_scale_data[gn]; \
+                float val = float(A_tile[sg_base + li]) * act_scale_data[gm] * w_scale_data[gn]; \
                 if (p.has_bias != 0) val += bias_data[gn]; \
                 if (p.act == 1) val = gelu_tanh(val); \
                 out_data[gm * p.N + gn] = val; \
