@@ -236,6 +236,11 @@ struct VaeFusedPipelines
 
 inline std::mutex& vae_pipe_mutex() { static std::mutex m; return m; }
 inline std::unordered_map<uint64_t, VaeFusedPipelines>& vae_pipe_cache() { static std::unordered_map<uint64_t, VaeFusedPipelines> c; return c; }
+inline void clear_vae_fused_pipeline_cache()
+{
+    std::lock_guard<std::mutex> lock(vae_pipe_mutex());
+    vae_pipe_cache().clear();
+}
 
 inline std::unique_ptr<ncnn::Pipeline> compile_vae_pipe(const ncnn::VulkanDevice* vkdev, const ncnn::Option& opt,
     const char* src, bool pack4, int lx, int ly, int lz, const char* name)

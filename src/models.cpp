@@ -5,6 +5,7 @@
 #include "reference_kv.h"
 #include "attention_tiles.h"
 #include "headgroup_attention.h"
+#include "h3_adaln.h"
 #include "transformer_graph.h"
 #include "transformer_tiles.h"
 #include "vae_fused.h"
@@ -232,6 +233,8 @@ H3ModelSet::~H3ModelSet()
     release();
     qwenimage::clear_quant_gemm_pipeline_cache();
     clear_headgroup_pipeline_cache();
+    clear_h3_adaln_pipeline_cache();
+    vae_fused_detail::clear_vae_fused_pipeline_cache();
     attention_.reset();
     cache_.reset();
     if (gpu_ >= 0)

@@ -518,12 +518,13 @@ bool device_supports_headgroup_qkv(const ncnn::VulkanDevice* vkdev)
         && info.subgroup_size() == 32;
 }
 
+static std::vector<std::unique_ptr<HeadGroupContext>> g_hg_contexts;
+
 bool register_headgroup_attention(ncnn::Net& net, AttentionKernels* kernels)
 {
-    // Store context per net instance? We use a small static ring/list so userdata remains valid for net lifetime.
-    static std::vector<std::unique_ptr<HeadGroupContext>> contexts;
-    contexts.push_back(std::make_unique<HeadGroupContext>(HeadGroupContext { &net, kernels }));
-    return net.register_custom_layer("H3HeadGroupAttention", create_headgroup_attention, nullptr, contexts.back().get()) == 0;
+    std::lock_guard<std::mutex> lock(g_hg_pipe_mu);
+    g_hg_contexts.push_back(std::make_unique<HeadGroupContext>(HeadGroupContext { &net, kernels }));
+    return net.register_custom_layer("H3HeadGroupAttention", create_headgroup_attention, nullptr, g_hg_contexts.back().get()) == 0;
 }
 
 void clear_headgroup_pipeline_cache()
@@ -532,5 +533,6 @@ void clear_headgroup_pipeline_cache()
     for (auto& kv : g_hg_pipe_cache)
         delete kv.second;
     g_hg_pipe_cache.clear();
+    g_hg_contexts.clear();
 }
 } // namespace h3
