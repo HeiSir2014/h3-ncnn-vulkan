@@ -5,6 +5,7 @@
 #include "h3_config.h"
 #include "reference_input.h"
 #include "reference_kv.h"
+#include "ref_lora.h"
 #include "scheduler.h"
 
 #include <algorithm>
@@ -15,12 +16,13 @@
 namespace h3
 {
 Transformer::Transformer(H3ModelSet& models, Component component, const TransformerLayout& layout,
-    ModulationBank& bank, int sparse_window)
+    ModulationBank& bank, int sparse_window, const RefRowLoRA* ref_lora)
     : models_(models)
     , component_(component)
     , bank_(bank)
     , layout_(layout)
     , sparse_window_(sparse_window)
+    , ref_lora_(ref_lora)
 {
     const int count = (int)layout.positions.size();
     cos_.create(96, count, 1);
@@ -190,6 +192,7 @@ bool Transformer::predict(std::string& error, const ncnn::Mat& video, const ncnn
     output_names.push_back("video_velocity");
     output_names.push_back("audio_velocity");
     std::vector<ncnn::Mat> outputs;
+    ActiveRefRowLoRA ref_lora_scope(ref_lora_, reuse ? 0 : layout_.text_rows, reuse ? 0 : layout_.condition_video_rows);
     if (!net || !run_model(error, *net, inputs, output_names, outputs, reuse)
         || (cache && !cache->finish(error)))
         return false;
@@ -325,6 +328,7 @@ bool Transformer::predict_packed(std::string& error, const TransformerLayout& pa
     }
     std::vector<const char*> output_names = { "video_velocity", "audio_velocity" };
     std::vector<ncnn::Mat> outputs;
+    ActiveRefRowLoRA ref_lora_scope(ref_lora_, packed_layout.text_rows, packed_layout.condition_video_rows);
     if (!net || !run_model(error, *net, inputs, output_names, outputs, false))
         return false;
     video_velocity = outputs[0];
@@ -366,13 +370,30 @@ void add_frame(TransformerLayout& layout, double time, const std::vector<double>
         }
 }
 
-void add_video_positions(
-    TransformerLayout& layout, double time, int frames, const std::vector<double>& ys, const std::vector<double>& xs)
+void add_video_positions(TransformerLayout& layout, double time, int frames, const std::vector<double>& ys,
+    const std::vector<double>& xs, const std::vector<uint8_t>* keep_mask = nullptr)
 {
     double elapsed = 0.0;
+    const bool use_mask = keep_mask && keep_mask->size() == size_t(frames) * ys.size() * xs.size();
+    size_t idx = 0;
     for (int t = 0; t < frames; t++)
     {
-        add_frame(layout, time + elapsed, ys, xs);
+        if (!use_mask)
+        {
+            add_frame(layout, time + elapsed, ys, xs);
+        }
+        else
+        {
+            for (double y : ys)
+                for (double x : xs)
+                {
+                    if ((*keep_mask)[idx++])
+                    {
+                        layout.positions.push_back({ time + elapsed, y, x });
+                        layout.tags.push_back(kVideoTag);
+                    }
+                }
+        }
         elapsed += frame_span(t);
     }
 }
@@ -424,7 +445,8 @@ TransformerLayout make_transformer_layout(std::vector<int> tags, const std::vect
         const auto cx = spatial_axis(video.w, condition_area);
         const auto cy = spatial_axis(video.h, condition_area);
         const double start = reference ? origin : keyframe_origin;
-        add_video_positions(layout, condition.last_frame ? end : start, video.d, cy, cx);
+        const std::vector<uint8_t>* mask_ptr = (reference && !condition.keep_mask.empty()) ? &condition.keep_mask : nullptr;
+        add_video_positions(layout, condition.last_frame ? end : start, video.d, cy, cx, mask_ptr);
         add_audio_positions(audio_layout, origin, sound, cx);
         if (reference)
         {

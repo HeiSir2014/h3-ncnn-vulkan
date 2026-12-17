@@ -11,6 +11,7 @@ constexpr int kVideoTag = 0;
 constexpr int kTextTag = 1;
 constexpr int kAudioTag = 2;
 class ModulationBank;
+class RefRowLoRA;
 struct Condition;
 
 struct TransformerLayout
@@ -33,7 +34,7 @@ class Transformer
 {
 public:
     Transformer(H3ModelSet& models, Component component, const TransformerLayout& layout, ModulationBank& bank,
-        int sparse_window = 0);
+        int sparse_window = 0, const RefRowLoRA* ref_lora = nullptr);
     bool predict(std::string& error, const ncnn::Mat& video, const ncnn::Mat& audio, const ncnn::Mat& text, int step,
         float video_time, float audio_time, ncnn::Mat& video_velocity, ncnn::Mat& audio_velocity,
         ncnn::Mat* final_hidden = nullptr, int pin_video_rows = 0, int pin_audio_frames = 0,
@@ -50,6 +51,7 @@ private:
     ModulationBank& bank_;
     const TransformerLayout& layout_;
     int sparse_window_ = 0;
+    const RefRowLoRA* ref_lora_ = nullptr;
     ncnn::Mat cos_;
     ncnn::Mat sin_;
 };

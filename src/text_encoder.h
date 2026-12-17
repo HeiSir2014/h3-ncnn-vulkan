@@ -12,7 +12,8 @@ public:
     {
     }
     ncnn::Mat encode(std::string& error, const ncnn::Mat& token_ids,
-        const std::vector<VisionResult>& vision, const ncnn::Mat& grids);
+        const std::vector<VisionResult>& vision, const ncnn::Mat& grids,
+        const std::vector<uint8_t>* keep_rows = nullptr);
 
 private:
     H3ModelSet& models_;

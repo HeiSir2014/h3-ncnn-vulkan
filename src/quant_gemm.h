@@ -4,6 +4,7 @@
 
 #include "layer.h"
 #include "net.h"
+#include "ref_lora.h"
 
 namespace qwenimage {
 
@@ -21,7 +22,12 @@ public:
     int destroy_pipeline(const ncnn::Option& opt) override;
     int upload_model(ncnn::VkTransfer& cmd, const ncnn::Option& opt) override;
     int forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, ncnn::VkCompute& cmd, const ncnn::Option& opt) const override;
-    bool supports_headgroup_slice() const { return use_w4a8_int8_ || use_w8a8_int8_; }
+    bool supports_headgroup_slice() const
+    {
+        if (const auto* rl = h3::ActiveRefRowLoRA::current(); rl && rl->lora && rl->ref_count > 0)
+            return false; // Route q/k/v through QuantGemm::forward() so RefRowLoRA applies identically to all 6 projections.
+        return use_w4a8_int8_ || use_w8a8_int8_;
+    }
     int output_width() const { return N_; }
     int input_width() const { return K_; }
     int quantize_activation(const ncnn::VkMat& bottom_blob, ncnn::VkMat& act_i8, ncnn::VkMat& act_scale,

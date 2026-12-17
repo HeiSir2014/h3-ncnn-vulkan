@@ -1,6 +1,7 @@
 // Weight-only quantized Gemm custom layer (Q8_0 / Q4_1, group_size=32) for ncnn Vulkan.
 
 #include "quant_gemm.h"
+#include "ref_lora.h"
 
 #include <algorithm>
 #include <cmath>
@@ -3250,6 +3251,8 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
         dispatcher.h = (M + 63) / 64;
         dispatcher.c = 1;
         cmd.record_pipeline(pipe, bindings, constants, dispatcher);
+        if (const auto* rl = h3::ActiveRefRowLoRA::current(); rl && rl->lora && rl->ref_count > 0)
+            rl->lora->apply_vk(name, bottom_blob, top_blob, M, rl->ref_start, rl->ref_count, 0, N_, cmd, opt);
         return 0;
     }
 
@@ -3283,6 +3286,8 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
         dispatcher.h = ((M + 63) / 64) * 16;
         dispatcher.c = 1;
         cmd.record_pipeline(pipe, bindings, constants, dispatcher);
+        if (const auto* rl = h3::ActiveRefRowLoRA::current(); rl && rl->lora && rl->ref_count > 0)
+            rl->lora->apply_vk(name, bottom_blob, top_blob, M, rl->ref_start, rl->ref_count, 0, N_, cmd, opt);
         return 0;
     }
 
@@ -3332,6 +3337,8 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
     }
 
     cmd.record_pipeline(pipe, bindings, constants, dispatcher);
+    if (const auto* rl = h3::ActiveRefRowLoRA::current(); rl && rl->lora && rl->ref_count > 0)
+        rl->lora->apply_vk(name, bottom_blob, top_blob, M, rl->ref_start, rl->ref_count, 0, N_, cmd, opt);
     return 0;
 }
 

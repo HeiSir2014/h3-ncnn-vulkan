@@ -64,10 +64,17 @@ struct GenerateRequest
     int sparse_attn = 0;
     float codec_skip = 0.f;        // CTU dynamic token skip quantile in [0, 0.9] (0=off)
     int codec_gop = 0;             // GOP I/B temporal pyramid: Stage-1 half-FPS I-anchor steps (0=off)
+    float codec_ref_prune = 0.f;   // CodecOPSD-style reference token prune ratio in [0, 0.9] (0=off)
+    bool vlm_drop = false;         // prune redundant reference vision tokens before Qwen3-VL text encoder
+    std::string ref_lora;          // optional CodecOPSD ref-row LoRA .safetensors (applied only to reference rows)
+    float ref_lora_scale = 1.f;    // strength multiplier for --ref-lora
+    std::string taeh3_path;        // optional TAEH3 tiny encoder .safetensors for 4-8x faster reference encoding
     int md_window = 0;
     int md_overlap = 22;
     std::string md_blend = "pin"; // pin (default, autoregressive clean-history), dpb, warmup, or average
     bool dpb_refresh_beat = false; // refresh DPB Scene-LTP anchor on beat ("||") transitions (Dual-Slot LTP)
+    std::string dpb_id_image;      // optional prop-free portrait/character anchor locked into DPB Slot-0 (ID-LTP)
+    std::string drive_audio;       // optional WAV/WebM audio track pinned at t=1.0 to drive exact lip-sync & gestures
     std::string checkpoint_dir;    // optional directory for DPB GOP-level latent checkpoint / resume
     std::string preview_dir;      // optional directory for 0-VAE live denoising preview PNGs
     std::string sampler = "res_multistep"; // res_multistep (default), euler, lcm

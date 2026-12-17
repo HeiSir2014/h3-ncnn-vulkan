@@ -64,7 +64,8 @@ ncnn::Mat lookup_embeddings(
 }
 }
 ncnn::Mat TextEncoder::encode(std::string& error, const ncnn::Mat& ids,
-    const std::vector<VisionResult>& vision, const ncnn::Mat& grids)
+    const std::vector<VisionResult>& vision, const ncnn::Mat& grids,
+    const std::vector<uint8_t>* keep_rows)
 {
     if (ids.dims != 1 || ids.w <= 0)
     {
@@ -126,29 +127,6 @@ ncnn::Mat TextEncoder::encode(std::string& error, const ncnn::Mat& ids,
         error = "positions must have shape (3,tokens)";
         return {};
     }
-    const int width = 64;
-    ncnn::Mat cos(width, count, 1), sin(width, count, 1), mask(count, count);
-    if (cos.empty() || sin.empty() || mask.empty())
-    {
-        error = "cannot allocate text rotary tables and mask";
-        return {};
-    }
-    cos.fill(0.f);
-    sin.fill(0.f);
-    mask.fill(0.f);
-    for (int i = 0; i < count; i++)
-    {
-        for (int j = 0; j < 64; j++)
-        {
-            const int axis = (j < 60 && j % 3 == 1) ? 1 : (j < 60 && j % 3 == 2) ? 2 : 0;
-            const float position = positions.empty() ? (float)i : positions.row(axis)[i];
-            const float angle = position / std::pow(5000000.f, (float)(2 * j) / 128);
-            cos.channel(0).row(i)[j] = std::cos(angle);
-            sin.channel(0).row(i)[j] = std::sin(angle);
-        }
-        for (int j = i + 1; j < count; j++)
-            mask.row(i)[j] = -std::numeric_limits<float>::infinity();
-    }
     std::vector<ncnn::Mat> additions(3);
     for (int layer = 0; layer < 3; layer++)
     {
@@ -163,6 +141,83 @@ ncnn::Mat TextEncoder::encode(std::string& error, const ncnn::Mat& ids,
         for (const auto& block : vision)
             for (int j = 0; j < block.merged.h; j++, row++)
                 std::memcpy(additions[layer].row(visual_indices[row]), block.deepstack[layer].row(j), 5120 * sizeof(float));
+    }
+
+    // Optional CodecOPSD VLM vision token drop: compact embeddings, M-RoPE positions, and deepstack additions
+    // while preserving each kept token's exact original M-RoPE (t, h, w) coordinates.
+    int active_count = count;
+    if (keep_rows && (int)keep_rows->size() == count)
+    {
+        std::vector<int> kept_idx;
+        kept_idx.reserve(count);
+        for (int i = 0; i < count; i++)
+            if ((*keep_rows)[i])
+                kept_idx.push_back(i);
+        if (!kept_idx.empty() && (int)kept_idx.size() < count)
+        {
+            active_count = (int)kept_idx.size();
+            ncnn::Mat h_comp(5120, active_count, hidden.elemsize);
+            if (h_comp.empty())
+            {
+                error = "cannot allocate compacted VLM embeddings";
+                return {};
+            }
+            const size_t row_bytes = size_t(5120) * hidden.elemsize;
+            for (int k = 0; k < active_count; k++)
+                std::memcpy(static_cast<unsigned char*>(h_comp.data) + size_t(k) * row_bytes,
+                    static_cast<const unsigned char*>(hidden.data) + size_t(kept_idx[k]) * row_bytes, row_bytes);
+            hidden = std::move(h_comp);
+
+            if (!positions.empty())
+            {
+                ncnn::Mat p_comp(active_count, 3);
+                if (p_comp.empty())
+                {
+                    error = "cannot allocate compacted VLM positions";
+                    return {};
+                }
+                for (int axis = 0; axis < 3; axis++)
+                    for (int k = 0; k < active_count; k++)
+                        p_comp.row(axis)[k] = positions.row(axis)[kept_idx[k]];
+                positions = std::move(p_comp);
+            }
+            for (int layer = 0; layer < 3; layer++)
+            {
+                ncnn::Mat a_comp(5120, active_count);
+                if (a_comp.empty())
+                {
+                    error = "cannot allocate compacted VLM deepstack";
+                    return {};
+                }
+                for (int k = 0; k < active_count; k++)
+                    std::memcpy(a_comp.row(k), additions[layer].row(kept_idx[k]), 5120 * sizeof(float));
+                additions[layer] = std::move(a_comp);
+            }
+        }
+    }
+
+    const int width = 64;
+    ncnn::Mat cos(width, active_count, 1), sin(width, active_count, 1), mask(active_count, active_count);
+    if (cos.empty() || sin.empty() || mask.empty())
+    {
+        error = "cannot allocate text rotary tables and mask";
+        return {};
+    }
+    cos.fill(0.f);
+    sin.fill(0.f);
+    mask.fill(0.f);
+    for (int i = 0; i < active_count; i++)
+    {
+        for (int j = 0; j < 64; j++)
+        {
+            const int axis = (j < 60 && j % 3 == 1) ? 1 : (j < 60 && j % 3 == 2) ? 2 : 0;
+            const float position = positions.empty() ? (float)i : positions.row(axis)[i];
+            const float angle = position / std::pow(5000000.f, (float)(2 * j) / 128);
+            cos.channel(0).row(i)[j] = std::cos(angle);
+            sin.channel(0).row(i)[j] = std::sin(angle);
+        }
+        for (int j = i + 1; j < active_count; j++)
+            mask.row(i)[j] = -std::numeric_limits<float>::infinity();
     }
     auto* net = models_.prepare(error, Component::Text);
     if (!net)

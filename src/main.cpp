@@ -52,10 +52,17 @@ void print_usage()
         "  --sparse-attn N                   Radial block-sparse attention temporal window in latent frames (0=off)\n"
         "  --codec-skip VALUE                CTU dynamic static-token pooling ratio in (0,0.9], 0=off (default: 0)\n"
         "  --codec-gop N                     GOP I/B temporal pyramid: Stage-1 half-FPS I-anchor steps (0=off)\n"
+        "  --codec-ref-prune VALUE           CodecOPSD reference token prune ratio in [0,0.9] for ref2va (0=off, e.g. 0.65)\n"
+        "  --vlm-drop                        also drop redundant reference vision tokens before Qwen3-VL encoder\n"
+        "  --ref-lora PATH                   optional CodecOPSD ref-row LoRA .safetensors (applied to reference rows only)\n"
+        "  --ref-lora-scale VALUE            strength for --ref-lora (default: 1.0)\n"
+        "  --taeh3 PATH                      optional TAEH3 tiny encoder .safetensors for fast reference encoding\n"
         "  --md-window N                     Flat-VRAM MultiDiffusion sliding window in video frames (0=off, e.g. 73)\n"
         "  --md-overlap N                    MultiDiffusion overlap in video frames (default: 22)\n"
         "  --md-blend MODE                   Window blend: pin (default, clean-history), dpb (LTP+STR), warmup, average\n"
-        "  --dpb-refresh-beat                enable Dual-Slot DPB: lock Slot-0 ID-LTP + refresh Slot-1 Scene-LTP on '||' beats\n"
+        "  --dpb-refresh-beat                enable Dual-Slot DPB: lock Slot-0 ID-LTP + A3 beat/post-action Slot-1 Scene-LTP\n"
+        "  --dpb-id-image PATH               optional prop-free portrait/character image locked into DPB Slot-0 ID-LTP\n"
+        "  --drive-audio PATH                optional WAV/WebM audio track pinned at t=1.0 for exact lip-sync & gestures\n"
         "  --checkpoint-dir DIR              save/resume DPB GOP latent checkpoints in DIR for 1-3 min long takes\n"
         "  --sampler NAME                    Sampling algorithm: res_multistep (default), euler, lcm\n"
         "  --sigmas LIST                     Manual comma-separated sigma schedule (e.g. 1.0,...,0.0)\n"
@@ -106,6 +113,11 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
         if (option == "--dpb-refresh-beat")
         {
             request.dpb_refresh_beat = true;
+            continue;
+        }
+        if (option == "--vlm-drop")
+        {
+            request.vlm_drop = true;
             continue;
         }
         if (i + 1 == argc)
@@ -227,6 +239,28 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
         }
         else if (option == "--codec-gop")
             request.codec_gop = number<int>(error, value, option);
+        else if (option == "--codec-ref-prune")
+        {
+            if (!h3::parse_float(std::string(value), request.codec_ref_prune) || request.codec_ref_prune < 0.f || request.codec_ref_prune > 0.9f)
+                return fail("invalid --codec-ref-prune (expected 0..0.9)");
+        }
+        else if (option == "--ref-lora")
+        {
+            if (value.empty())
+                return fail("--ref-lora expects a safetensors path");
+            request.ref_lora = std::string(value);
+        }
+        else if (option == "--ref-lora-scale")
+        {
+            if (!h3::parse_float(std::string(value), request.ref_lora_scale))
+                return fail("invalid --ref-lora-scale value");
+        }
+        else if (option == "--taeh3")
+        {
+            if (value.empty())
+                return fail("--taeh3 expects a safetensors path");
+            request.taeh3_path = std::string(value);
+        }
         else if (option == "--md-window")
             request.md_window = number<int>(error, value, option);
         else if (option == "--md-overlap")
@@ -239,6 +273,18 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
         }
         else if (option == "--checkpoint-dir")
             request.checkpoint_dir = std::string(value);
+        else if (option == "--dpb-id-image")
+        {
+            if (value.empty())
+                return fail("--dpb-id-image expects an image path");
+            request.dpb_id_image = std::string(value);
+        }
+        else if (option == "--drive-audio")
+        {
+            if (value.empty())
+                return fail("--drive-audio expects a WAV or WebM/MKV audio path");
+            request.drive_audio = std::string(value);
+        }
         else if (option == "--sampler")
         {
             if (value != "euler" && value != "res_multistep" && value != "lcm")

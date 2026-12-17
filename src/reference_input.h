@@ -18,6 +18,9 @@ struct Condition
     ncnn::Mat video;
     ncnn::Mat audio;
     bool last_frame = false;
+    std::vector<uint8_t> keep_mask;     // optional DiT reference token keep mask (1=keep, 0=drop)
+    std::vector<uint8_t> vlm_keep_mask; // optional VLM vision token keep mask (1=keep, 0=drop)
+    int keep_tok_t = 0, keep_tok_h = 0, keep_tok_w = 0;
 };
 
 struct VisionBlock
