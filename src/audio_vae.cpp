@@ -134,37 +134,85 @@ std::array<ncnn::Mat, 2> decode_audio(
     const auto* net = models.prepare(error, Component::AudioDecoder);
     if (!net)
         return audio;
-    for (int stereo = 0; stereo < 2; stereo++)
+
+    // For long clips (>15s / >600 audio latents), decode in overlapping 15s chunks with smooth linear
+    // crossfade so AudioDecoder VRAM stays strictly O(1) (<300 MiB) even for 2-3 minute videos.
+    constexpr int kAudioChunk = 600;
+    constexpr int kAudioOverlap = 24;
+    const bool chunked = length > kAudioChunk;
+
+    auto decode_span = [&](int stereo, int t0, int len, ncnn::Mat& out_wave) -> bool
     {
-        ncnn::Mat input(length, 1, kAudioLatentChannels);
+        ncnn::Mat input(len, 1, kAudioLatentChannels);
         if (input.empty())
         {
             error = "cannot allocate audio decoder inputs";
-            return {};
+            return false;
         }
         for (int c = 0; c < kAudioLatentChannels; c++)
         {
             float* channel = input.channel(c);
-            for (int t = 0; t < length; t++)
-                channel[t] = rows.row(start + stereo * length + t)[c] * kAudioLatentStd[c] + kAudioLatentMean[c];
+            for (int t = 0; t < len; t++)
+                channel[t] = rows.row(start + stereo * length + t0 + t)[c] * kAudioLatentStd[c] + kAudioLatentMean[c];
         }
-
         std::vector<ncnn::Mat> outputs;
         if (!run_model(error, *net, { { "in0", input } }, { "out0" }, outputs))
-            return {};
+            return false;
         const ncnn::Mat& waveform = outputs[0];
-        if (waveform.w != length * kAudioHop || waveform.h != 1 || waveform.c != 1 || waveform.d != 1)
+        if (waveform.w != len * kAudioHop || waveform.h != 1 || waveform.c != 1 || waveform.d != 1)
         {
             error = "unexpected audio decoder output shape";
-            return {};
+            return false;
         }
         for (int i = 0; i < waveform.w; i++)
             if (!std::isfinite(waveform[i]))
             {
                 error = "non-finite audio decoder output";
-                return {};
+                return false;
             }
-        audio[stereo] = waveform.reshape(waveform.w);
+        out_wave = waveform.reshape(waveform.w);
+        return true;
+    };
+
+    for (int stereo = 0; stereo < 2; stereo++)
+    {
+        if (!chunked)
+        {
+            if (!decode_span(stereo, 0, length, audio[stereo]))
+                return {};
+            continue;
+        }
+        ncnn::Mat full_wave(length * kAudioHop);
+        if (full_wave.empty())
+        {
+            error = "cannot allocate full audio waveform";
+            return {};
+        }
+        full_wave.fill(0.f);
+        const int stride = kAudioChunk - kAudioOverlap;
+        int pos = 0;
+        while (pos < length)
+        {
+            const int len = std::min(kAudioChunk, length - pos);
+            ncnn::Mat chunk_wave;
+            if (!decode_span(stereo, pos, len, chunk_wave))
+                return {};
+            const int ov_samples = (pos > 0) ? (kAudioOverlap * kAudioHop) : 0;
+            const int dst_off = pos * kAudioHop;
+            float* dst = static_cast<float*>(full_wave.data) + dst_off;
+            const float* src = static_cast<const float*>(chunk_wave.data);
+            for (int i = 0; i < ov_samples && i < chunk_wave.w; i++)
+            {
+                const float w = float(i) / float(ov_samples);
+                dst[i] = dst[i] * (1.f - w) + src[i] * w;
+            }
+            for (int i = ov_samples; i < chunk_wave.w; i++)
+                dst[i] = src[i];
+            if (pos + len >= length)
+                break;
+            pos += stride;
+        }
+        audio[stereo] = std::move(full_wave);
     }
     return audio;
 }

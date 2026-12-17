@@ -62,9 +62,13 @@ struct GenerateRequest
     int upscale_height = 0;
     float upscale_scale = 0.f;
     int sparse_attn = 0;
+    float codec_skip = 0.f;        // CTU dynamic token skip quantile in [0, 0.9] (0=off)
+    int codec_gop = 0;             // GOP I/B temporal pyramid: Stage-1 half-FPS I-anchor steps (0=off)
     int md_window = 0;
     int md_overlap = 22;
-    std::string md_blend = "pin"; // pin (default, autoregressive clean-history), warmup, or average
+    std::string md_blend = "pin"; // pin (default, autoregressive clean-history), dpb, warmup, or average
+    bool dpb_refresh_beat = false; // refresh DPB Scene-LTP anchor on beat ("||") transitions (Dual-Slot LTP)
+    std::string checkpoint_dir;    // optional directory for DPB GOP-level latent checkpoint / resume
     std::string preview_dir;      // optional directory for 0-VAE live denoising preview PNGs
     std::string sampler = "res_multistep"; // res_multistep (default), euler, lcm
     std::vector<float> manual_sigmas; // optional ManualSigmas (overrides scheduler & steps)

@@ -38,6 +38,11 @@ public:
         float video_time, float audio_time, ncnn::Mat& video_velocity, ncnn::Mat& audio_velocity,
         ncnn::Mat* final_hidden = nullptr, int pin_video_rows = 0, int pin_audio_frames = 0,
         bool bank_has_pin = false);
+    bool predict_packed(std::string& error, const TransformerLayout& packed_layout, const ncnn::Mat& video,
+        const ncnn::Mat& audio, const ncnn::Mat& text, int step, float video_time, float audio_time,
+        ncnn::Mat& video_velocity, ncnn::Mat& audio_velocity, int pin_video_rows = 0, int pin_audio_frames = 0,
+        bool bank_has_pin = false);
+    const TransformerLayout& layout() const { return layout_; }
 
 private:
     H3ModelSet& models_;

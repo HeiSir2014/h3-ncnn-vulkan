@@ -41,6 +41,7 @@ add_executable(h3-ncnn-vulkan
     transformer_tiles.cpp
     transformer.cpp
     quant_gemm.cpp
+    latent_motion.cpp
     latent_upscaler.cpp
     relay_vsr.cpp
     dwd_decoder.cpp

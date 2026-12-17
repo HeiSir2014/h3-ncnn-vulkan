@@ -4,6 +4,7 @@
 #include "condition_tables.h"
 #include "dwd_decoder.h"
 #include "image_io.h"
+#include "latent_motion.h"
 #include "latent_upscaler.h"
 #include "lora.h"
 #include "reference_input.h"
@@ -369,12 +370,13 @@ bool video_ok(int status, std::string& error)
     return false;
 }
 
-int aligned_frames(std::string& error, int requested)
+int aligned_frames(std::string& error, int requested, bool allow_dpb_long = false)
 {
-    if (requested > kMaxClipFrames)
+    const int max_frames = allow_dpb_long ? kMaxDpbFrames : kMaxClipFrames;
+    if (requested > max_frames)
     {
-        error = "a segment supports up to " + std::to_string(kMaxClipFrames)
-            + " frames. Use intermediate FL2VA keyframes for longer videos";
+        error = "a segment supports up to " + std::to_string(max_frames)
+            + " frames" + (allow_dpb_long ? " in DPB mode" : ". Use --md-window + --md-blend dpb or FL2VA keyframes for longer videos");
         return 0;
     }
     if (requested <= kVaeTailFrames)
@@ -537,10 +539,378 @@ void write_latent_preview(const std::string& dir, int step_idx, int total_steps,
     }
 }
 
+struct CtuEntry
+{
+    int count = 0;
+    int rows[4] = {};
+};
+
+struct CtuPlan
+{
+    bool active = false;
+    int cond_rows = 0;
+    int gen_rows = 0;
+    int packed_gen_rows = 0;
+    TransformerLayout layout;
+    std::vector<CtuEntry> entries;
+    ncnn::Mat cached_vel;
+
+    void reset()
+    {
+        active = false;
+        cond_rows = gen_rows = packed_gen_rows = 0;
+        layout = {};
+        entries.clear();
+        cached_vel.release();
+    }
+
+    bool build(const TransformerLayout& base, const ncnn::Mat& full_video, const ncnn::Mat& full_vel, float sigma,
+        int cond_video_rows, int pin_latents, int gen_frames, int tok_w, int tok_h, float skip_quantile)
+    {
+        reset();
+        const int hw_tok = tok_w * tok_h;
+        if (skip_quantile <= 0.f || gen_frames <= std::max(1, pin_latents) || tok_w < 2 || tok_h < 2 || hw_tok <= 0)
+            return false;
+        const int total_gen = gen_frames * hw_tok;
+        const int vel_off = full_vel.h - total_gen;
+        if (vel_off < 0 || full_video.h < cond_video_rows + total_gen)
+            return false;
+        const int feat = full_video.w;
+
+        // Compute x0_hat = x_sigma + sigma * v and global signal scale for relative motion guardrails.
+        std::vector<float> x0(size_t(total_gen) * feat);
+        double x0_abs_sum = 0.0;
+        for (int r = 0; r < total_gen; r++)
+        {
+            const float* xv = full_video.row(cond_video_rows + r);
+            const float* vv = full_vel.row(vel_off + r);
+            float* dst = x0.data() + size_t(r) * feat;
+            for (int k = 0; k < feat; k++)
+            {
+                const float val = xv[k] + sigma * vv[k];
+                dst[k] = val;
+                x0_abs_sum += std::abs(val);
+            }
+        }
+        const float x0_scale = std::max(1e-3f, float(x0_abs_sum / double(size_t(total_gen) * feat)));
+
+        const int ctu_w = (tok_w + 1) / 2;
+        const int ctu_h = (tok_h + 1) / 2;
+        const int ctu_per_frame = ctu_w * ctu_h;
+        const int first_skip_t = std::max(1, pin_latents);
+        const int skip_frames = gen_frames - first_skip_t;
+        if (skip_frames <= 0)
+            return false;
+
+        std::vector<float> energy(size_t(skip_frames) * ctu_per_frame, 0.f);
+        std::vector<float> sorted_e;
+        sorted_e.reserve(energy.size());
+        for (int f = first_skip_t; f < gen_frames; f++)
+        {
+            for (int cy = 0; cy < ctu_h; cy++)
+            {
+                for (int cx = 0; cx < ctu_w; cx++)
+                {
+                    double acc = 0.0;
+                    int cnt = 0;
+                    for (int dy = 0; dy < 2; dy++)
+                    {
+                        const int y = cy * 2 + dy;
+                        if (y >= tok_h)
+                            continue;
+                        for (int dx = 0; dx < 2; dx++)
+                        {
+                            const int x = cx * 2 + dx;
+                            if (x >= tok_w)
+                                continue;
+                            const int r_cur = f * hw_tok + y * tok_w + x;
+                            const int r_prv = (f - 1) * hw_tok + y * tok_w + x;
+                            const float* p_cur = x0.data() + size_t(r_cur) * feat;
+                            const float* p_prv = x0.data() + size_t(r_prv) * feat;
+                            double d = 0.0;
+                            for (int k = 0; k < feat; k++)
+                                d += std::abs(p_cur[k] - p_prv[k]);
+                            acc += d / double(feat);
+                            cnt++;
+                        }
+                    }
+                    const float rel_e = cnt > 0 ? float(acc / cnt) / x0_scale : 0.f;
+                    const size_t idx = size_t(f - first_skip_t) * ctu_per_frame + cy * ctu_w + cx;
+                    energy[idx] = rel_e;
+                    sorted_e.push_back(rel_e);
+                }
+            }
+        }
+        if (sorted_e.empty())
+            return false;
+        std::sort(sorted_e.begin(), sorted_e.end());
+        const size_t q_idx = std::min(sorted_e.size() - 1, size_t(std::floor(skip_quantile * float(sorted_e.size()))));
+        // Sigma-aware quality guardrail: at high sigma, x0_hat carries higher estimation jitter,
+        // while fast camera motion still spikes well above the noise floor.
+        const float max_static_rel = 0.22f + 0.32f * std::clamp(sigma, 0.f, 1.f);
+        const float thresh = std::min(sorted_e[q_idx], max_static_rel);
+
+        // Mark active CTUs and expand 4-neighbor 1-CTU halo to protect motion edges.
+        std::vector<uint8_t> is_active(size_t(skip_frames) * ctu_per_frame, 0);
+        for (size_t idx = 0; idx < energy.size(); idx++)
+            if (energy[idx] >= thresh)
+                is_active[idx] = 1;
+        std::vector<uint8_t> dilated = is_active;
+        for (int sf = 0; sf < skip_frames; sf++)
+        {
+            const size_t base_i = size_t(sf) * ctu_per_frame;
+            for (int cy = 0; cy < ctu_h; cy++)
+                for (int cx = 0; cx < ctu_w; cx++)
+                    if (is_active[base_i + cy * ctu_w + cx])
+                    {
+                        if (cy > 0) dilated[base_i + (cy - 1) * ctu_w + cx] = 1;
+                        if (cy + 1 < ctu_h) dilated[base_i + (cy + 1) * ctu_w + cx] = 1;
+                        if (cx > 0) dilated[base_i + cy * ctu_w + (cx - 1)] = 1;
+                        if (cx + 1 < ctu_w) dilated[base_i + cy * ctu_w + (cx + 1)] = 1;
+                    }
+        }
+
+        // Build packed TransformerLayout: keep text + condition_video intact, pack gen_video, keep audio intact.
+        layout.text_rows = base.text_rows;
+        layout.condition_video_rows = base.condition_video_rows;
+        layout.condition_audio_rows = base.condition_audio_rows;
+        layout.frame_tokens = 0;
+        const int prefix_end = base.text_rows + base.condition_video_rows;
+        const int audio_begin = base.text_rows + base.video_rows;
+        layout.positions.reserve(base.positions.size());
+        layout.tags.reserve(base.tags.size());
+        layout.positions.insert(layout.positions.end(), base.positions.begin(), base.positions.begin() + prefix_end);
+        layout.tags.insert(layout.tags.end(), base.tags.begin(), base.tags.begin() + prefix_end);
+
+        entries.reserve(total_gen);
+        int skipped_ctus = 0, total_ctus = skip_frames * ctu_per_frame;
+        for (int f = 0; f < gen_frames; f++)
+        {
+            if (f < first_skip_t)
+            {
+                for (int r = f * hw_tok; r < (f + 1) * hw_tok; r++)
+                {
+                    CtuEntry e;
+                    e.count = 1;
+                    e.rows[0] = r;
+                    entries.push_back(e);
+                    layout.positions.push_back(base.positions[prefix_end + r]);
+                    layout.tags.push_back(kVideoTag);
+                }
+                continue;
+            }
+            const size_t base_i = size_t(f - first_skip_t) * ctu_per_frame;
+            for (int cy = 0; cy < ctu_h; cy++)
+            {
+                for (int cx = 0; cx < ctu_w; cx++)
+                {
+                    const bool keep_fine = dilated[base_i + cy * ctu_w + cx] != 0;
+                    if (keep_fine)
+                    {
+                        for (int dy = 0; dy < 2; dy++)
+                        {
+                            const int y = cy * 2 + dy;
+                            if (y >= tok_h) continue;
+                            for (int dx = 0; dx < 2; dx++)
+                            {
+                                const int x = cx * 2 + dx;
+                                if (x >= tok_w) continue;
+                                const int r = f * hw_tok + y * tok_w + x;
+                                CtuEntry e;
+                                e.count = 1;
+                                e.rows[0] = r;
+                                entries.push_back(e);
+                                layout.positions.push_back(base.positions[prefix_end + r]);
+                                layout.tags.push_back(kVideoTag);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        CtuEntry e;
+                        for (int dy = 0; dy < 2; dy++)
+                        {
+                            const int y = cy * 2 + dy;
+                            if (y >= tok_h) continue;
+                            for (int dx = 0; dx < 2; dx++)
+                            {
+                                const int x = cx * 2 + dx;
+                                if (x >= tok_w) continue;
+                                const int r = f * hw_tok + y * tok_w + x;
+                                e.rows[e.count++] = r;
+                            }
+                        }
+                        if (e.count > 0)
+                        {
+                            // Keep 1 unaveraged representative token at its exact native RoPE position so noise
+                            // variance stays strictly 1.0 (zero SNR/AdaLN mismatch); skipped siblings reuse their
+                            // cached per-token Rectified Flow velocity.
+                            entries.push_back(e);
+                            layout.positions.push_back(base.positions[prefix_end + e.rows[0]]);
+                            layout.tags.push_back(kVideoTag);
+                            skipped_ctus++;
+                        }
+                    }
+                }
+            }
+        }
+        packed_gen_rows = (int)entries.size();
+        if (packed_gen_rows >= total_gen)
+        {
+            reset();
+            return false;
+        }
+        layout.video_rows = base.condition_video_rows + packed_gen_rows;
+        layout.positions.insert(layout.positions.end(), base.positions.begin() + audio_begin, base.positions.end());
+        layout.tags.insert(layout.tags.end(), base.tags.begin() + audio_begin, base.tags.end());
+        cond_rows = cond_video_rows;
+        gen_rows = total_gen;
+        cached_vel.create(feat, total_gen);
+        if (cached_vel.empty())
+        {
+            reset();
+            return false;
+        }
+        std::memcpy(cached_vel.row(0), full_vel.row(vel_off), size_t(total_gen) * feat * sizeof(float));
+        active = true;
+        std::fprintf(stderr, "[CTU] Static-skip locked: %d/%d CTUs skipped (rel p50=%.2f, cap=%.2f) -> video tokens %d -> %d (-%.1f%%)\n",
+            skipped_ctus, total_ctus, sorted_e[sorted_e.size() / 2], max_static_rel, total_gen, packed_gen_rows,
+            100.0 * double(total_gen - packed_gen_rows) / double(total_gen));
+        return true;
+    }
+
+    bool pack_video(const ncnn::Mat& full_video, ncnn::Mat& packed_video) const
+    {
+        packed_video.create(full_video.w, cond_rows + packed_gen_rows);
+        if (packed_video.empty())
+            return false;
+        const int feat = full_video.w;
+        if (cond_rows > 0)
+            std::memcpy(packed_video.row(0), full_video.row(0), size_t(cond_rows) * feat * sizeof(float));
+        for (int i = 0; i < packed_gen_rows; i++)
+        {
+            const auto& e = entries[i];
+            std::memcpy(packed_video.row(cond_rows + i), full_video.row(cond_rows + e.rows[0]),
+                size_t(feat) * sizeof(float));
+        }
+        return true;
+    }
+
+    bool unpack_velocity(const ncnn::Mat& packed_vel, ncnn::Mat& full_gen_vel) const
+    {
+        full_gen_vel.create(packed_vel.w, gen_rows);
+        if (full_gen_vel.empty())
+            return false;
+        const int feat = packed_vel.w;
+        const int p_off = packed_vel.h - packed_gen_rows;
+        if (p_off < 0 || cached_vel.empty())
+            return false;
+        for (int i = 0; i < packed_gen_rows; i++)
+        {
+            const auto& e = entries[i];
+            const float* src = packed_vel.row(p_off + i);
+            std::memcpy(full_gen_vel.row(e.rows[0]), src, size_t(feat) * sizeof(float));
+            // For skipped siblings in static CTUs, reuse their cached per-token Rectified Flow velocity
+            // plus damped first-order local drift from the freshly evaluated representative token.
+            if (e.count > 1)
+            {
+                const float* rep_cached = cached_vel.row(e.rows[0]);
+                for (int m = 1; m < e.count; m++)
+                {
+                    const float* sib_cached = cached_vel.row(e.rows[m]);
+                    float* dst = full_gen_vel.row(e.rows[m]);
+                    for (int k = 0; k < feat; k++)
+                        dst[k] = sib_cached[k] + 0.5f * (src[k] - rep_cached[k]);
+                }
+            }
+        }
+        return true;
+    }
+};
+
+bool save_dpb_checkpoint(const std::string& dir, int completed_win, int num_win, int width, int height,
+    int frames, uint64_t seed, const ncnn::Mat& video, const ncnn::Mat& audio, const ncnn::Mat& ltp_patch)
+{
+    if (dir.empty())
+        return true;
+    std::error_code ec;
+    const auto d = std::filesystem::u8path(dir);
+    std::filesystem::create_directories(d, ec);
+    const auto final_p = d / "dpb_state.bin";
+    const auto tmp_p = d / "dpb_state.bin.tmp";
+    {
+        std::ofstream f(tmp_p, std::ios::binary | std::ios::trunc);
+        if (!f)
+            return false;
+        const uint64_t hdr[12] = {
+            0x4833434B50543130ULL, // "H3CKPT10"
+            uint64_t(completed_win), uint64_t(num_win), uint64_t(width), uint64_t(height), uint64_t(frames),
+            seed, uint64_t(video.w), uint64_t(video.h), uint64_t(audio.w), uint64_t(audio.h),
+            uint64_t(ltp_patch.empty() ? 0 : ltp_patch.h)
+        };
+        f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        f.write(reinterpret_cast<const char*>(video.data), std::streamsize(size_t(video.w) * video.h * sizeof(float)));
+        f.write(reinterpret_cast<const char*>(audio.data), std::streamsize(size_t(audio.w) * audio.h * sizeof(float)));
+        if (!ltp_patch.empty())
+            f.write(reinterpret_cast<const char*>(ltp_patch.data), std::streamsize(size_t(ltp_patch.w) * ltp_patch.h * sizeof(float)));
+        if (!f)
+        {
+            std::filesystem::remove(tmp_p, ec);
+            return false;
+        }
+    }
+    std::filesystem::rename(tmp_p, final_p, ec);
+    if (ec)
+    {
+        std::filesystem::remove(final_p, ec);
+        ec.clear();
+        std::filesystem::rename(tmp_p, final_p, ec);
+    }
+    return !ec;
+}
+
+int load_dpb_checkpoint(const std::string& dir, int num_win, int width, int height, int frames, uint64_t seed,
+    ncnn::Mat& video, ncnn::Mat& audio, ncnn::Mat& ltp_patch_out)
+{
+    if (dir.empty())
+        return -1;
+    const auto p = std::filesystem::u8path(dir) / "dpb_state.bin";
+    std::ifstream f(p, std::ios::binary);
+    if (!f)
+        return -1;
+    uint64_t hdr[12] = {};
+    f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (!f || hdr[0] != 0x4833434B50543130ULL || int(hdr[2]) != num_win || int(hdr[3]) != width
+        || int(hdr[4]) != height || int(hdr[5]) != frames || hdr[6] != seed
+        || int(hdr[7]) != video.w || int(hdr[8]) != video.h || int(hdr[9]) != audio.w || int(hdr[10]) != audio.h)
+        return -1;
+    const int completed_win = int(hdr[1]);
+    if (completed_win < 0 || completed_win >= num_win)
+        return -1;
+    const size_t v_bytes = size_t(video.w) * video.h * sizeof(float);
+    const size_t a_bytes = size_t(audio.w) * audio.h * sizeof(float);
+    f.read(reinterpret_cast<char*>(video.data), std::streamsize(v_bytes));
+    f.read(reinterpret_cast<char*>(audio.data), std::streamsize(a_bytes));
+    if (!f)
+        return -1;
+    const int ltp_h = int(hdr[11]);
+    if (ltp_h > 0)
+    {
+        ltp_patch_out.create(video.w, ltp_h);
+        if (ltp_patch_out.empty())
+            return -1;
+        f.read(reinterpret_cast<char*>(ltp_patch_out.data), std::streamsize(size_t(video.w) * ltp_h * sizeof(float)));
+        if (!f)
+            return -1;
+    }
+    return completed_win;
+}
+
 bool sample_clip(std::string& error, H3ModelSet& models, Component component, ModulationBank& bank,
     const std::vector<float>& video_sigmas, const std::vector<float>& audio_sigmas,
     uint64_t seed, bool shared_keyframes, float draft_scale, int draft_steps_req,
-    const std::string& latent_upscaler, int sparse_attn, const std::string& preview_dir,
+    const std::string& latent_upscaler, int sparse_attn, float codec_skip, int codec_gop,
+    bool dpb_refresh_beat, const std::string& checkpoint_dir, const std::string& preview_dir,
     Sampler sampler, Clip& clip)
 {
     const auto& workload = clip.workload;
@@ -625,7 +995,7 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
     std::vector<Condition> md_win0_conditions;
     if (conditions.size() == 1 && !conditions[0].video.empty() && conditions[0].audio.empty() && !conditions[0].last_frame
         && clip.md_window_frames > 0 && workload.frames > clip.md_window_frames
-        && (clip.md_blend == "pin" || clip.md_blend == "warmup"))
+        && (clip.md_blend == "pin" || clip.md_blend == "dpb" || clip.md_blend == "warmup"))
     {
         md_win0_conditions.push_back(conditions[0]);
     }
@@ -813,29 +1183,217 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
 
         const int gen_video_rows = latent_frames * hw_tok;
         const int gen_audio_rows = 2 * audio_frames;
-        const bool want_dwd = models.lora() && models.lora()->has_dwd();
+        // RAM guardrail: DWD hidden buffer requires gen_video_rows * 5376 * 4 bytes (~9.3 GB for 2-min 960x544).
+        // Auto-fallback to streaming Video VAE (constant ~2 GB VRAM) on very long DPB videos.
+        const bool want_dwd = models.lora() && models.lora()->has_dwd() && gen_video_rows <= 120000;
+        if (models.lora() && models.lora()->has_dwd() && !want_dwd)
+            std::fprintf(stderr, "[DPB] Long video (%d tokens): bypassing monolithic DWD buffer to keep RAM O(1)\n", gen_video_rows);
         ncnn::Mat win_video(video.w, win_lat * hw_tok);
         ncnn::Mat win_audio_mat(audio.w, 2 * win_audio);
 
-        if (clip.md_blend == "pin" || clip.md_blend == "warmup")
+        if (clip.md_blend == "pin" || clip.md_blend == "dpb" || clip.md_blend == "warmup")
         {
+            const bool is_dpb = (clip.md_blend == "dpb");
             const bool is_warmup = (clip.md_blend == "warmup") && (total_steps - start_step >= 2);
             const int seq_end = is_warmup ? (total_steps - 1) : total_steps;
             if (want_dwd)
                 clip.dwd_hidden.create(kDiTWidth, gen_video_rows);
 
-            // Sequential clean-history pass (pin): Window w freezes overlap from Window w-1 at t=0.999/1.0
-            // so Step 0 immediately sees the exact subject identity, outfit, lighting, and motion.
-            for (int w = 0; w < num_win; w++)
+            // DPB Long-Term Picture (LTP) anchor state.
+            // When dpb_refresh_beat is enabled, uses Dual-Slot LTP:
+            //   Slot 0 (ID-LTP, locked forever): prevents identity/style drift over 1-3 minute videos.
+            //   Slot 1 (Scene-LTP, refreshed on '||' beats): lets exited props disappear cleanly on scene shifts.
+            const bool dual_ltp = is_dpb && dpb_refresh_beat;
+            std::vector<TransformerLayout> dpb_layouts;
+            std::vector<std::unique_ptr<Transformer>> dpb_transformers;
+            ncnn::Mat ltp_patch;
+            int slot_rows = 0;
+            int ltp_rows = 0;
+            int ltp_w_locked = 0, ltp_h_locked = 0;
+            ncnn::Mat dpb_video;
+
+            auto refresh_dpb_scene_ltp = [&](int src_latent_frame) -> bool
             {
+                if (!is_dpb || ltp_rows <= 0 || ltp_w_locked <= 0 || ltp_h_locked <= 0)
+                    return true;
+                ncnn::Mat raw = unpatchify_video(video, video_start + src_latent_frame * hw_tok, latent_w, latent_h, 1);
+                if (raw.empty())
+                {
+                    error = "cannot extract refreshed DPB Scene-LTP anchor latent";
+                    return false;
+                }
+                if (raw.w != ltp_w_locked || raw.h != ltp_h_locked)
+                {
+                    raw = resize_video_latent(raw, ltp_w_locked, ltp_h_locked);
+                    if (raw.empty())
+                    {
+                        error = "cannot resize refreshed DPB Scene-LTP anchor latent";
+                        return false;
+                    }
+                }
+                fill_video_noise(noise, raw, true);
+                // Dual-Slot LTP: keep Slot 0 (ID-LTP) immutable, overwrite only Slot 1 (Scene-LTP).
+                patchify_video(raw, ltp_patch, dual_ltp ? slot_rows : 0);
+                return true;
+            };
+
+            auto init_dpb_ltp = [&]() -> bool
+            {
+                if (!is_dpb || ltp_rows > 0)
+                    return true;
+                ncnn::Mat ltp_raw = !md_win0_conditions.empty()
+                    ? md_win0_conditions[0].video.clone()
+                    : unpatchify_video(video, video_start, latent_w, latent_h, 1);
+                if (ltp_raw.empty())
+                {
+                    error = "cannot extract DPB LTP anchor latent";
+                    return false;
+                }
+                const int max_short_edge = dual_ltp ? 18 : 24; // Dual-Slot: ~144x2 = ~288 tok; Single: ~252 tok
+                int ltp_w = ltp_raw.w;
+                int ltp_h = ltp_raw.h;
+                const int short_edge = std::min(ltp_w, ltp_h);
+                if (short_edge > max_short_edge)
+                {
+                    const float s = float(max_short_edge) / float(short_edge);
+                    ltp_w = std::max(2, int(std::lround(ltp_w * s / 2.f)) * 2);
+                    ltp_h = std::max(2, int(std::lround(ltp_h * s / 2.f)) * 2);
+                    ltp_raw = resize_video_latent(ltp_raw, ltp_w, ltp_h);
+                    if (ltp_raw.empty())
+                    {
+                        error = "cannot resize DPB LTP anchor latent";
+                        return false;
+                    }
+                }
+                ltp_w_locked = ltp_w;
+                ltp_h_locked = ltp_h;
+                slot_rows = (ltp_w / 2) * (ltp_h / 2);
+                ltp_rows = dual_ltp ? (2 * slot_rows) : slot_rows;
+                ltp_patch.create(video.w, ltp_rows);
+                if (ltp_patch.empty())
+                {
+                    error = "cannot allocate DPB LTP patch buffer";
+                    return false;
+                }
+                ncnn::Mat ltp_noisy = ltp_raw.clone();
+                if (ltp_noisy.empty())
+                {
+                    error = "cannot clone DPB LTP anchor latent";
+                    return false;
+                }
+                fill_video_noise(noise, ltp_noisy, true);
+                patchify_video(ltp_noisy, ltp_patch, 0);
+                if (dual_ltp)
+                    std::memcpy(ltp_patch.row(slot_rows), ltp_patch.row(0), size_t(slot_rows) * video.w * sizeof(float));
+
+                std::vector<Condition> ltp_conditions;
+                Condition id_cond;
+                id_cond.kind = ReferenceKind::Image;
+                id_cond.video = ltp_raw.clone();
+                id_cond.last_frame = false;
+                ltp_conditions.push_back(std::move(id_cond));
+                if (dual_ltp)
+                {
+                    Condition scene_cond;
+                    scene_cond.kind = ReferenceKind::Image;
+                    scene_cond.video = std::move(ltp_raw);
+                    scene_cond.last_frame = false;
+                    ltp_conditions.push_back(std::move(scene_cond));
+                }
+
+                dpb_layouts.reserve(beat_count);
+                dpb_transformers.reserve(beat_count);
+                for (int b = 0; b < beat_count; b++)
+                {
+                    const auto& tags_b = num_beats > 0 ? clip.md_prompts[b].tags : base_tags;
+                    dpb_layouts.push_back(make_transformer_layout(
+                        tags_b, ltp_conditions, latent_w, latent_h, win_lat, win_audio, /*reference=*/true));
+                }
+                for (int b = 0; b < beat_count; b++)
+                    dpb_transformers.push_back(
+                        std::make_unique<Transformer>(models, component, dpb_layouts[b], bank, sparse_attn));
+                dpb_video.create(video.w, ltp_rows + win_lat * hw_tok);
+                if (dpb_video.empty())
+                {
+                    error = "cannot allocate DPB GOP video buffer";
+                    return false;
+                }
+                const double kv_mib = double(ltp_rows) * kDiTBlocks * (2.0 * kDiTHeads * kDiTHeadWidth * 2.0) / double(kMiB);
+                std::fprintf(stderr, "[DPB] %s LTP anchor locked: %dx%d latent (%d tokens, %.1f MiB KV if cached)\n",
+                    dual_ltp ? "Dual-Slot (ID+Scene)" : "Single-Slot", ltp_w, ltp_h, ltp_rows, kv_mib);
+                return true;
+            };
+
+            // Optional GOP-level checkpoint resume for 1-3 minute DPB renders.
+            int start_win = 0;
+            int prev_beat = -1;
+            if (is_dpb && !checkpoint_dir.empty())
+            {
+                ncnn::Mat saved_ltp;
+                const int done_w = load_dpb_checkpoint(checkpoint_dir, num_win, width, height, workload.frames, seed,
+                    video, audio, saved_ltp);
+                if (done_w >= 0)
+                {
+                    if (!init_dpb_ltp())
+                        return false;
+                    if (!saved_ltp.empty() && saved_ltp.h == ltp_patch.h && saved_ltp.w == ltp_patch.w)
+                        std::memcpy(ltp_patch.data, saved_ltp.data, size_t(ltp_patch.w) * ltp_patch.h * sizeof(float));
+                    start_win = done_w + 1;
+                    prev_beat = beat_for_win(done_w);
+                    std::fprintf(stderr, "[DPB] Resumed from checkpoint: skipping completed windows 1..%d/%d\n",
+                        done_w + 1, num_win);
+                }
+            }
+
+            // Sequential clean-history pass (pin/dpb): Window w freezes overlap from Window w-1 at t=0.999/1.0
+            // so Step 0 immediately sees the exact subject identity, outfit, lighting, and motion.
+            // In DPB mode, Window w>=1 also injects compact LTP anchor(s) via bounded ref2va RoPE.
+            for (int w = start_win; w < num_win; w++)
+            {
+                if (auto* cache = models.reference_cache())
+                    cache->clear();
                 const auto win_start_t = Clock::now();
                 const int t0 = win_starts[w];
                 const int a0 = audio_starts[w];
                 const int ov_l = (w == 0) ? 0 : (win_starts[w - 1] + win_lat - t0);
                 const int a_ov_l = (w == 0) ? 0 : std::max(0, audio_starts[w - 1] + win_audio - a0);
                 const int b_idx = beat_for_win(w);
+                if (dpb_refresh_beat && is_dpb && w > 0 && b_idx != prev_beat && ltp_rows > 0)
+                {
+                    const int src_f = std::max(0, win_starts[w - 1] + win_lat - 1);
+                    if (!refresh_dpb_scene_ltp(src_f))
+                        return false;
+                    std::fprintf(stderr, "[DPB] Beat %d->%d transition: refreshed Slot-1 Scene-LTP from latent frame %d (Slot-0 ID-LTP preserved)\n",
+                        prev_beat + 1, b_idx + 1, src_f);
+                }
+                prev_beat = b_idx;
                 const ncnn::Mat& beat_text = text_for_beat(b_idx);
                 const bool use_win0_cond = (w == 0 && !md_win0_conditions.empty());
+                GaussianNoise win_lcm_noise(seed + 0x9e3779b97f4a7c15ULL + uint64_t(w) * 1315423911ULL);
+                std::vector<float> win_old_v_denoised, win_old_a_denoised;
+                auto step_update = [&](float* v_dst, const float* v_vel, size_t v_cnt, float* a_dst, const float* a_vel,
+                                       size_t a_cnt, int step_idx)
+                {
+                    if (is_dpb && sampler == Sampler::Lcm)
+                    {
+                        lcm_step(v_dst, v_vel, v_cnt, video_sigmas[step_idx], video_sigmas[step_idx + 1], win_lcm_noise);
+                        lcm_step(a_dst, a_vel, a_cnt, audio_sigmas[step_idx], audio_sigmas[step_idx + 1], win_lcm_noise);
+                    }
+                    else if (is_dpb && sampler == Sampler::ResMultistep)
+                    {
+                        const float v_prev = step_idx > start_step ? video_sigmas[step_idx - 1] : 0.f;
+                        const float a_prev = step_idx > start_step ? audio_sigmas[step_idx - 1] : 0.f;
+                        res_multistep_step(v_dst, v_vel, v_cnt, video_sigmas[step_idx], video_sigmas[step_idx + 1],
+                            v_prev, win_old_v_denoised);
+                        res_multistep_step(a_dst, a_vel, a_cnt, audio_sigmas[step_idx], audio_sigmas[step_idx + 1],
+                            a_prev, win_old_a_denoised);
+                    }
+                    else
+                    {
+                        euler_step(v_dst, v_vel, v_cnt, video_sigmas[step_idx], video_sigmas[step_idx + 1]);
+                        euler_step(a_dst, a_vel, a_cnt, audio_sigmas[step_idx], audio_sigmas[step_idx + 1]);
+                    }
+                };
 
                 if (use_win0_cond)
                 {
@@ -861,10 +1419,9 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                                 v_vel_w, a_vel_w, capture_dwd ? &hidden_w : nullptr))
                             return false;
                         const int v_off = v_vel_w.h - win_lat * hw_tok;
-                        euler_step(win0_video.row(video_start), v_vel_w.row(v_off),
-                            size_t(win_lat) * hw_tok * video.w, video_sigmas[i], video_sigmas[i + 1]);
-                        euler_step(win_audio_mat.row(0), a_vel_w.row(a_vel_w.h - 2 * win_audio),
-                            size_t(2 * win_audio) * audio.w, audio_sigmas[i], audio_sigmas[i + 1]);
+                        step_update(win0_video.row(video_start), v_vel_w.row(v_off),
+                            size_t(win_lat) * hw_tok * video.w, win_audio_mat.row(0),
+                            a_vel_w.row(a_vel_w.h - 2 * win_audio), size_t(2 * win_audio) * audio.w, i);
                         if (capture_dwd)
                         {
                             const int h_off = hidden_w.h - win_lat * hw_tok;
@@ -885,40 +1442,257 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                     }
                     std::fprintf(stderr, "DiT[MD %s win %d/%d (fl2va-cond), beat %d/%d] %.2f s\n",
                         clip.md_blend.c_str(), w + 1, num_win, b_idx + 1, beat_count, elapsed_seconds(win_start_t));
+                    if (!init_dpb_ltp())
+                        return false;
+                    if (is_dpb && !checkpoint_dir.empty())
+                        save_dpb_checkpoint(checkpoint_dir, w, num_win, width, height, workload.frames, seed, video, audio, ltp_patch);
                     continue;
                 }
 
-                auto& transformer = *beat_transformers[b_idx];
+                const bool use_dpb_ltp = is_dpb && w > 0 && ltp_rows > 0;
+                auto& transformer = use_dpb_ltp ? *dpb_transformers[b_idx] : *beat_transformers[b_idx];
+                ncnn::Mat& active_win_video = use_dpb_ltp ? dpb_video : win_video;
+                const int active_v_base = use_dpb_ltp ? ltp_rows : 0;
 
-                std::memcpy(win_video.data, video.row(video_start + t0 * hw_tok),
+                if (use_dpb_ltp)
+                    std::memcpy(active_win_video.row(0), ltp_patch.data, size_t(ltp_rows) * video.w * sizeof(float));
+                std::memcpy(active_win_video.row(active_v_base), video.row(video_start + t0 * hw_tok),
                     size_t(win_lat) * hw_tok * video.w * sizeof(float));
                 std::memcpy(win_audio_mat.row(0), audio.row(audio_start + a0),
                     size_t(win_audio) * audio.w * sizeof(float));
                 std::memcpy(win_audio_mat.row(win_audio), audio.row(audio_start + audio_frames + a0),
                     size_t(win_audio) * audio.w * sizeof(float));
 
-                for (int i = start_step; i < seq_end; i++)
+                auto update_win_audio = [&](const ncnn::Mat& a_vel_w, int step_idx) -> bool
+                {
+                    const int a_off = a_vel_w.h - 2 * win_audio;
+                    const int new_a_rows = win_audio - a_ov_l;
+                    if (is_dpb && sampler == Sampler::Lcm)
+                    {
+                        for (int ch = 0; ch < 2; ch++)
+                            lcm_step(win_audio_mat.row(ch * win_audio + a_ov_l), a_vel_w.row(a_off + ch * win_audio + a_ov_l),
+                                size_t(new_a_rows) * audio.w, audio_sigmas[step_idx], audio_sigmas[step_idx + 1], win_lcm_noise);
+                    }
+                    else if (is_dpb && sampler == Sampler::ResMultistep)
+                    {
+                        const float a_prev = step_idx > start_step ? audio_sigmas[step_idx - 1] : 0.f;
+                        ncnn::Mat a_pack(audio.w, 2 * new_a_rows), av_pack(audio.w, 2 * new_a_rows);
+                        if (a_pack.empty() || av_pack.empty())
+                        {
+                            error = "cannot allocate DPB audio res_multistep buffer";
+                            return false;
+                        }
+                        for (int ch = 0; ch < 2; ch++)
+                        {
+                            std::memcpy(a_pack.row(ch * new_a_rows), win_audio_mat.row(ch * win_audio + a_ov_l),
+                                size_t(new_a_rows) * audio.w * sizeof(float));
+                            std::memcpy(av_pack.row(ch * new_a_rows), a_vel_w.row(a_off + ch * win_audio + a_ov_l),
+                                size_t(new_a_rows) * audio.w * sizeof(float));
+                        }
+                        res_multistep_step(a_pack.row(0), av_pack.row(0), size_t(2 * new_a_rows) * audio.w,
+                            audio_sigmas[step_idx], audio_sigmas[step_idx + 1], a_prev, win_old_a_denoised);
+                        for (int ch = 0; ch < 2; ch++)
+                            std::memcpy(win_audio_mat.row(ch * win_audio + a_ov_l), a_pack.row(ch * new_a_rows),
+                                size_t(new_a_rows) * audio.w * sizeof(float));
+                    }
+                    else
+                    {
+                        for (int ch = 0; ch < 2; ch++)
+                            euler_step(win_audio_mat.row(ch * win_audio + a_ov_l), a_vel_w.row(a_off + ch * win_audio + a_ov_l),
+                                size_t(new_a_rows) * audio.w, audio_sigmas[step_idx], audio_sigmas[step_idx + 1]);
+                    }
+                    return true;
+                };
+
+                int win_refine_start = start_step;
+                const int new_lat = win_lat - ov_l;
+                const int win_gop_steps = (is_dpb && codec_gop > 0 && new_lat >= 5 && (seq_end - start_step) >= 3)
+                    ? std::min(codec_gop, seq_end - start_step - 2)
+                    : 0;
+                if (win_gop_steps > 0)
+                {
+                    // Keep all STR pinned frames [0..ov_l) intact; subsample new frames [ov_l..win_lat) by 2x.
+                    std::vector<int> win_anchors;
+                    for (int f = 0; f < ov_l; f++)
+                        win_anchors.push_back(f);
+                    for (int f = ov_l; f < win_lat; f += 2)
+                        win_anchors.push_back(f);
+                    if (win_anchors.back() != win_lat - 1)
+                        win_anchors.push_back(win_lat - 1);
+                    const int num_wa = (int)win_anchors.size();
+                    const int new_wa = num_wa - ov_l;
+                    const int wa_rows = num_wa * hw_tok;
+
+                    const auto& base_lay = transformer.layout();
+                    TransformerLayout wg_layout;
+                    wg_layout.text_rows = base_lay.text_rows;
+                    wg_layout.condition_video_rows = base_lay.condition_video_rows;
+                    wg_layout.condition_audio_rows = base_lay.condition_audio_rows;
+                    wg_layout.video_rows = base_lay.condition_video_rows + wa_rows;
+                    wg_layout.frame_tokens = 0;
+                    const int prefix_end = base_lay.text_rows + base_lay.condition_video_rows;
+                    const int audio_begin = base_lay.text_rows + base_lay.video_rows;
+                    wg_layout.positions.reserve(prefix_end + wa_rows + (base_lay.positions.size() - audio_begin));
+                    wg_layout.tags.reserve(wg_layout.positions.capacity());
+                    wg_layout.positions.insert(wg_layout.positions.end(), base_lay.positions.begin(), base_lay.positions.begin() + prefix_end);
+                    wg_layout.tags.insert(wg_layout.tags.end(), base_lay.tags.begin(), base_lay.tags.begin() + prefix_end);
+                    for (int f : win_anchors)
+                    {
+                        const int src_b = prefix_end + f * hw_tok;
+                        wg_layout.positions.insert(wg_layout.positions.end(),
+                            base_lay.positions.begin() + src_b, base_lay.positions.begin() + src_b + hw_tok);
+                        wg_layout.tags.insert(wg_layout.tags.end(), hw_tok, kVideoTag);
+                    }
+                    wg_layout.positions.insert(wg_layout.positions.end(), base_lay.positions.begin() + audio_begin, base_lay.positions.end());
+                    wg_layout.tags.insert(wg_layout.tags.end(), base_lay.tags.begin() + audio_begin, base_lay.tags.end());
+
+                    ncnn::Mat wg_video(video.w, active_v_base + wa_rows);
+                    ncnn::Mat wg_x0_patch(video.w, new_wa * hw_tok);
+                    if (wg_video.empty() || wg_x0_patch.empty())
+                    {
+                        error = "cannot allocate DPB GOP I-anchor buffers";
+                        return false;
+                    }
+                    if (active_v_base > 0)
+                        std::memcpy(wg_video.row(0), active_win_video.row(0), size_t(active_v_base) * video.w * sizeof(float));
+                    for (int a = 0; a < num_wa; a++)
+                    {
+                        std::memcpy(wg_video.row(active_v_base + a * hw_tok),
+                            active_win_video.row(active_v_base + win_anchors[a] * hw_tok),
+                            size_t(hw_tok) * video.w * sizeof(float));
+                    }
+
+                    const int new_wa_rows = new_wa * hw_tok;
+                    const size_t new_wa_cnt = size_t(new_wa_rows) * video.w;
+                    for (int i = start_step; i < start_step + win_gop_steps; i++)
+                    {
+                        const float video_time = 1.f - video_sigmas[i], audio_time = 1.f - audio_sigmas[i];
+                        ncnn::Mat wg_v_vel, a_vel_w;
+                        if (!transformer.predict_packed(error, wg_layout, wg_video, win_audio_mat, beat_text, i,
+                                video_time, audio_time, wg_v_vel, a_vel_w, ov_l * hw_tok, a_ov_l, true))
+                            return false;
+                        const int v_off = wg_v_vel.h - wa_rows;
+                        const float* v_vel_new = wg_v_vel.row(v_off + ov_l * hw_tok);
+                        float* v_dst_new = wg_video.row(active_v_base + ov_l * hw_tok);
+
+                        if (i + 1 == start_step + win_gop_steps)
+                        {
+                            const float sigma = video_sigmas[i];
+                            float* x0_p = wg_x0_patch.row(0);
+                            for (size_t k = 0; k < new_wa_cnt; k++)
+                                x0_p[k] = v_dst_new[k] + sigma * v_vel_new[k];
+                        }
+
+                        if (sampler == Sampler::Lcm)
+                            lcm_step(v_dst_new, v_vel_new, new_wa_cnt, video_sigmas[i], video_sigmas[i + 1], win_lcm_noise);
+                        else if (sampler == Sampler::ResMultistep)
+                        {
+                            const float v_prev = i > start_step ? video_sigmas[i - 1] : 0.f;
+                            res_multistep_step(v_dst_new, v_vel_new, new_wa_cnt, video_sigmas[i], video_sigmas[i + 1],
+                                v_prev, win_old_v_denoised);
+                        }
+                        else
+                            euler_step(v_dst_new, v_vel_new, new_wa_cnt, video_sigmas[i], video_sigmas[i + 1]);
+                        if (!update_win_audio(a_vel_w, i))
+                            return false;
+                    }
+
+                    // Write denoised I-anchors back & synthesize missing B-frames via latent MV warping.
+                    std::vector<ncnn::Mat> new_anchor_x0(new_wa);
+                    for (int na = 0; na < new_wa; na++)
+                    {
+                        const int a = ov_l + na;
+                        std::memcpy(active_win_video.row(active_v_base + win_anchors[a] * hw_tok),
+                            wg_video.row(active_v_base + a * hw_tok), size_t(hw_tok) * video.w * sizeof(float));
+                        new_anchor_x0[na] = unpatchify_video(wg_x0_patch, na * hw_tok, latent_w, latent_h, 1);
+                        if (new_anchor_x0[na].empty())
+                        {
+                            error = "cannot unpatchify DPB GOP I-anchor";
+                            return false;
+                        }
+                    }
+                    const float sigma_join = video_sigmas[start_step + win_gop_steps];
+                    const float keep_join = 1.f - sigma_join;
+                    for (int na = 0; na + 1 < new_wa; na++)
+                    {
+                        const int f0 = win_anchors[ov_l + na];
+                        const int f1 = win_anchors[ov_l + na + 1];
+                        for (int bf = f0 + 1; bf < f1; bf++)
+                        {
+                            ncnn::Mat b_x0 = warp_latent_bframe(new_anchor_x0[na], new_anchor_x0[na + 1], 3, nullptr);
+                            ncnn::Mat b_patch(video.w, hw_tok);
+                            if (b_x0.empty() || b_patch.empty())
+                            {
+                                error = "cannot warp DPB GOP B-frame";
+                                return false;
+                            }
+                            patchify_video(b_x0, b_patch, 0);
+                            float* dst = active_win_video.row(active_v_base + bf * hw_tok);
+                            const float* x0_p = b_patch.row(0);
+                            const size_t n = size_t(hw_tok) * video.w;
+                            for (size_t k = 0; k < n; k++)
+                                dst[k] = keep_join * x0_p[k] + sigma_join * dst[k];
+                        }
+                    }
+                    win_old_v_denoised.clear();
+                    win_refine_start = start_step + win_gop_steps;
+                }
+
+                CtuPlan gop_ctu;
+                const int gop_steps = seq_end - win_refine_start;
+                const bool gop_can_ctu = codec_skip > 0.f && gop_steps >= 4;
+                const int gop_refresh_step = (gop_steps >= 7) ? (win_refine_start + gop_steps / 2) : -1;
+                for (int i = win_refine_start; i < seq_end; i++)
                 {
                     const float video_time = 1.f - video_sigmas[i], audio_time = 1.f - audio_sigmas[i];
                     const bool capture_dwd = (!is_warmup) && (i + 1 == total_steps) && want_dwd;
+                    const bool is_refresh = (i == gop_refresh_step);
+                    const bool use_ctu_step = gop_ctu.active && (i >= win_refine_start + 2) && (i + 1 < seq_end) && !is_refresh && !capture_dwd;
                     ncnn::Mat v_vel_w, a_vel_w, hidden_w;
-                    if (!transformer.predict(error, win_video, win_audio_mat, beat_text, i, video_time, audio_time,
-                            v_vel_w, a_vel_w, capture_dwd ? &hidden_w : nullptr, ov_l * hw_tok, a_ov_l, true))
-                        return false;
-
-                    // Update only non-pinned new frames; keep pinned clean history [0..ov_l) untouched.
-                    const int new_v_rows = (win_lat - ov_l) * hw_tok;
-                    euler_step(win_video.row(ov_l * hw_tok), v_vel_w.row(ov_l * hw_tok),
-                        size_t(new_v_rows) * video.w, video_sigmas[i], video_sigmas[i + 1]);
-                    const int new_a_rows = win_audio - a_ov_l;
-                    for (int ch = 0; ch < 2; ch++)
+                    if (use_ctu_step)
                     {
-                        euler_step(win_audio_mat.row(ch * win_audio + a_ov_l), a_vel_w.row(ch * win_audio + a_ov_l),
-                            size_t(new_a_rows) * audio.w, audio_sigmas[i], audio_sigmas[i + 1]);
+                        ncnn::Mat packed_v, packed_v_vel;
+                        if (!gop_ctu.pack_video(active_win_video, packed_v)
+                            || !transformer.predict_packed(error, gop_ctu.layout, packed_v, win_audio_mat, beat_text, i,
+                                video_time, audio_time, packed_v_vel, a_vel_w, ov_l * hw_tok, a_ov_l, true)
+                            || !gop_ctu.unpack_velocity(packed_v_vel, v_vel_w))
+                            return false;
                     }
+                    else
+                    {
+                        if (!transformer.predict(error, active_win_video, win_audio_mat, beat_text, i, video_time, audio_time,
+                                v_vel_w, a_vel_w, capture_dwd ? &hidden_w : nullptr, ov_l * hw_tok, a_ov_l, true))
+                            return false;
+                        if (gop_can_ctu && (i == win_refine_start + 1 || is_refresh))
+                            gop_ctu.build(transformer.layout(), active_win_video, v_vel_w, video_sigmas[i],
+                                active_v_base, ov_l, win_lat, latent_w / 2, latent_h / 2, codec_skip);
+                    }
+
+                    // Update only non-pinned new frames; keep LTP anchor and pinned clean history [0..ov_l) untouched.
+                    const int v_off = v_vel_w.h - win_lat * hw_tok;
+                    const int new_v_rows = (win_lat - ov_l) * hw_tok;
+                    if (is_dpb && sampler == Sampler::Lcm)
+                    {
+                        lcm_step(active_win_video.row(active_v_base + ov_l * hw_tok), v_vel_w.row(v_off + ov_l * hw_tok),
+                            size_t(new_v_rows) * video.w, video_sigmas[i], video_sigmas[i + 1], win_lcm_noise);
+                    }
+                    else if (is_dpb && sampler == Sampler::ResMultistep)
+                    {
+                        const float v_prev = i > win_refine_start ? video_sigmas[i - 1] : 0.f;
+                        res_multistep_step(active_win_video.row(active_v_base + ov_l * hw_tok), v_vel_w.row(v_off + ov_l * hw_tok),
+                            size_t(new_v_rows) * video.w, video_sigmas[i], video_sigmas[i + 1], v_prev, win_old_v_denoised);
+                    }
+                    else
+                    {
+                        euler_step(active_win_video.row(active_v_base + ov_l * hw_tok), v_vel_w.row(v_off + ov_l * hw_tok),
+                            size_t(new_v_rows) * video.w, video_sigmas[i], video_sigmas[i + 1]);
+                    }
+                    if (!update_win_audio(a_vel_w, i))
+                        return false;
                     if (capture_dwd)
                     {
-                        std::memcpy(clip.dwd_hidden.row((t0 + ov_l) * hw_tok), hidden_w.row(ov_l * hw_tok),
+                        const int h_off = hidden_w.h - win_lat * hw_tok;
+                        std::memcpy(clip.dwd_hidden.row((t0 + ov_l) * hw_tok), hidden_w.row(h_off + ov_l * hw_tok),
                             size_t(new_v_rows) * kDiTWidth * sizeof(float));
                         clip.dwd_time = video_time;
                         clip.dwd_lw = latent_w;
@@ -928,7 +1702,7 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                 }
 
                 // Commit newly denoised video/audio frames into the global buffer.
-                std::memcpy(video.row(video_start + (t0 + ov_l) * hw_tok), win_video.row(ov_l * hw_tok),
+                std::memcpy(video.row(video_start + (t0 + ov_l) * hw_tok), active_win_video.row(active_v_base + ov_l * hw_tok),
                     size_t(win_lat - ov_l) * hw_tok * video.w * sizeof(float));
                 for (int ch = 0; ch < 2; ch++)
                 {
@@ -948,8 +1722,16 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                         }
                     }
                 }
-                std::fprintf(stderr, "DiT[MD %s win %d/%d, beat %d/%d] %.2f s\n",
-                    clip.md_blend.c_str(), w + 1, num_win, b_idx + 1, beat_count, elapsed_seconds(win_start_t));
+                std::fprintf(stderr, "DiT[MD %s win %d/%d%s, beat %d/%d] %.2f s\n",
+                    clip.md_blend.c_str(), w + 1, num_win, use_dpb_ltp ? " (LTP+STR)" : "",
+                    b_idx + 1, beat_count, elapsed_seconds(win_start_t));
+                if (w == 0 && !init_dpb_ltp())
+                    return false;
+                if (is_dpb && !checkpoint_dir.empty())
+                {
+                    if (save_dpb_checkpoint(checkpoint_dir, w, num_win, width, height, workload.frames, seed, video, audio, ltp_patch))
+                        std::fprintf(stderr, "[DPB] Checkpoint saved: win %d/%d\n", w + 1, num_win);
+                }
             }
 
             // Optional final joint MultiDiffusion polish step for warmup mode.
@@ -1191,15 +1973,198 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
         Transformer transformer(models, component, layout, bank, sparse_attn);
         std::vector<float> old_video_denoised, old_audio_denoised;
         GaussianNoise lcm_noise(seed ^ 0x9e3779b97f4a7c15ull);
-        for (int i = start_step; i < total_steps; i++)
+        int refine_start_step = start_step;
+
+        // Stage 1 + 2 (GOP I/B Temporal Pyramid): denoise half-rate I-frame anchors at native 3D RoPE
+        // timestamps, synthesize missing B-frames via 24-ch latent bidirectional MV warping, then hand off
+        // to Stage 3 full-FPS residual refinement.
+        const int gop_anchor_steps = (codec_gop > 0 && latent_frames >= 7 && (total_steps - start_step) >= 3)
+            ? std::min(codec_gop, total_steps - start_step - 2)
+            : 0;
+        if (gop_anchor_steps > 0)
+        {
+            const int hw_tok = (latent_h / 2) * (latent_w / 2);
+            std::vector<int> anchor_frames;
+            for (int f = 0; f < latent_frames; f += 2)
+                anchor_frames.push_back(f);
+            if (anchor_frames.back() != latent_frames - 1)
+                anchor_frames.push_back(latent_frames - 1);
+            const int num_anchors = (int)anchor_frames.size();
+            const int anchor_rows = num_anchors * hw_tok;
+
+            TransformerLayout gop_layout;
+            gop_layout.text_rows = layout.text_rows;
+            gop_layout.condition_video_rows = layout.condition_video_rows;
+            gop_layout.condition_audio_rows = layout.condition_audio_rows;
+            gop_layout.video_rows = layout.condition_video_rows + anchor_rows;
+            gop_layout.frame_tokens = 0;
+            const int prefix_end = layout.text_rows + layout.condition_video_rows;
+            const int audio_begin = layout.text_rows + layout.video_rows;
+            gop_layout.positions.reserve(prefix_end + anchor_rows + (layout.positions.size() - audio_begin));
+            gop_layout.tags.reserve(gop_layout.positions.capacity());
+            gop_layout.positions.insert(gop_layout.positions.end(), layout.positions.begin(), layout.positions.begin() + prefix_end);
+            gop_layout.tags.insert(gop_layout.tags.end(), layout.tags.begin(), layout.tags.begin() + prefix_end);
+            for (int f : anchor_frames)
+            {
+                const int src_begin = prefix_end + f * hw_tok;
+                gop_layout.positions.insert(gop_layout.positions.end(),
+                    layout.positions.begin() + src_begin, layout.positions.begin() + src_begin + hw_tok);
+                gop_layout.tags.insert(gop_layout.tags.end(), hw_tok, kVideoTag);
+            }
+            gop_layout.positions.insert(gop_layout.positions.end(), layout.positions.begin() + audio_begin, layout.positions.end());
+            gop_layout.tags.insert(gop_layout.tags.end(), layout.tags.begin() + audio_begin, layout.tags.end());
+
+            ncnn::Mat gop_video(video.w, video_start + anchor_rows);
+            ncnn::Mat anchor_x0_patch(video.w, anchor_rows);
+            if (gop_video.empty() || anchor_x0_patch.empty())
+            {
+                error = "cannot allocate GOP I-anchor buffers";
+                return false;
+            }
+            if (video_start > 0)
+                std::memcpy(gop_video.row(0), video.row(0), size_t(video_start) * video.w * sizeof(float));
+            for (int a = 0; a < num_anchors; a++)
+            {
+                std::memcpy(gop_video.row(video_start + a * hw_tok), video.row(video_start + anchor_frames[a] * hw_tok),
+                    size_t(hw_tok) * video.w * sizeof(float));
+            }
+
+            std::fprintf(stderr, "[GOP] Stage 1 I-anchor pass (%d/%d latent frames, %d -> %d video tokens, steps %d..%d/%d)\n",
+                num_anchors, latent_frames, latent_frames * hw_tok, anchor_rows,
+                start_step + 1, start_step + gop_anchor_steps, total_steps);
+
+            const int generated_audio = audio.h - audio_start;
+            const size_t a_count = size_t(audio.w) * generated_audio;
+            const size_t gop_v_count = size_t(anchor_rows) * video.w;
+            for (int i = start_step; i < start_step + gop_anchor_steps; i++)
+            {
+                const auto step_t = Clock::now();
+                ncnn::Mat gop_v_vel, a_vel;
+                const float video_time = 1.f - video_sigmas[i], audio_time = 1.f - audio_sigmas[i];
+                if (!transformer.predict_packed(error, gop_layout, gop_video, audio, clip.text, i,
+                        video_time, audio_time, gop_v_vel, a_vel))
+                    return false;
+                const float* v_vel = gop_v_vel.row(gop_v_vel.h - anchor_rows);
+                const float* a_vel_p = a_vel.row(a_vel.h - generated_audio);
+
+                // Capture clean x0_hat of all I-anchors right before the final Stage-1 step update.
+                if (i + 1 == start_step + gop_anchor_steps)
+                {
+                    const float sigma = video_sigmas[i];
+                    const float* x_ptr = gop_video.row(video_start);
+                    float* x0_ptr = anchor_x0_patch.row(0);
+                    for (size_t k = 0; k < gop_v_count; k++)
+                        x0_ptr[k] = x_ptr[k] + sigma * v_vel[k];
+                }
+
+                if (sampler == Sampler::ResMultistep)
+                {
+                    const float v_prev = i > start_step ? video_sigmas[i - 1] : 0.f;
+                    const float a_prev = i > start_step ? audio_sigmas[i - 1] : 0.f;
+                    res_multistep_step(gop_video.row(video_start), v_vel, gop_v_count, video_sigmas[i], video_sigmas[i + 1],
+                        v_prev, old_video_denoised);
+                    res_multistep_step(audio.row(audio_start), a_vel_p, a_count, audio_sigmas[i], audio_sigmas[i + 1],
+                        a_prev, old_audio_denoised);
+                }
+                else if (sampler == Sampler::Lcm)
+                {
+                    lcm_step(gop_video.row(video_start), v_vel, gop_v_count, video_sigmas[i], video_sigmas[i + 1], lcm_noise);
+                    lcm_step(audio.row(audio_start), a_vel_p, a_count, audio_sigmas[i], audio_sigmas[i + 1], lcm_noise);
+                }
+                else
+                {
+                    euler_step(gop_video.row(video_start), v_vel, gop_v_count, video_sigmas[i], video_sigmas[i + 1]);
+                    euler_step(audio.row(audio_start), a_vel_p, a_count, audio_sigmas[i], audio_sigmas[i + 1]);
+                }
+                std::fprintf(stderr, "DiT[GOP-I] %d/%d %.2f s\n", i + 1, total_steps, elapsed_seconds(step_t));
+            }
+
+            // Stage 2: commit I-anchor trajectories back to full video & synthesize B-frames via latent MV warping.
+            const auto warp_t = Clock::now();
+            std::vector<ncnn::Mat> anchor_x0(num_anchors);
+            for (int a = 0; a < num_anchors; a++)
+            {
+                std::memcpy(video.row(video_start + anchor_frames[a] * hw_tok), gop_video.row(video_start + a * hw_tok),
+                    size_t(hw_tok) * video.w * sizeof(float));
+                anchor_x0[a] = unpatchify_video(anchor_x0_patch, a * hw_tok, latent_w, latent_h, 1);
+                if (anchor_x0[a].empty())
+                {
+                    error = "cannot unpatchify GOP I-anchor latent";
+                    return false;
+                }
+            }
+            const float sigma_join = video_sigmas[start_step + gop_anchor_steps];
+            const float keep_join = 1.f - sigma_join;
+            int warped_b = 0;
+            double mv_acc = 0.0;
+            for (int a = 0; a + 1 < num_anchors; a++)
+            {
+                const int f0 = anchor_frames[a];
+                const int f1 = anchor_frames[a + 1];
+                for (int bf = f0 + 1; bf < f1; bf++)
+                {
+                    float mv_mag = 0.f;
+                    ncnn::Mat b_x0 = warp_latent_bframe(anchor_x0[a], anchor_x0[a + 1], /*radius=*/3, &mv_mag);
+                    if (b_x0.empty())
+                    {
+                        error = "cannot warp GOP B-frame latent";
+                        return false;
+                    }
+                    // Re-noise warped B-frame x0 onto the uniform Rectified Flow trajectory at sigma_join,
+                    // reusing the B-frame's original initial Gaussian noise already stored in video.
+                    ncnn::Mat b_patch(video.w, hw_tok);
+                    if (b_patch.empty())
+                    {
+                        error = "cannot allocate GOP B-frame patch";
+                        return false;
+                    }
+                    patchify_video(b_x0, b_patch, 0);
+                    float* dst = video.row(video_start + bf * hw_tok);
+                    const float* x0_p = b_patch.row(0);
+                    const size_t n = size_t(hw_tok) * video.w;
+                    for (size_t k = 0; k < n; k++)
+                        dst[k] = keep_join * x0_p[k] + sigma_join * dst[k];
+                    mv_acc += mv_mag;
+                    warped_b++;
+                }
+            }
+            old_video_denoised.clear();
+            refine_start_step = start_step + gop_anchor_steps;
+            std::fprintf(stderr, "[GOP-MV] Warped %d B-frames from %d I-anchors in %.2f ms (avg MV=%.2f lat-px, sigma_join=%.3f)\n",
+                warped_b, num_anchors, elapsed_seconds(warp_t) * 1000.0,
+                warped_b > 0 ? mv_acc / double(warped_b) : 0.0, sigma_join);
+        }
+
+        CtuPlan single_ctu;
+        const int run_steps = total_steps - refine_start_step;
+        const bool can_ctu = codec_skip > 0.f && run_steps >= 4;
+        const int refresh_step = (run_steps >= 7) ? (refine_start_step + run_steps / 2) : -1;
+        for (int i = refine_start_step; i < total_steps; i++)
         {
             const auto step = Clock::now();
             ncnn::Mat video_velocity, audio_velocity;
             const float video_time = 1.f - video_sigmas[i], audio_time = 1.f - audio_sigmas[i];
             const bool capture_dwd = (i + 1 == total_steps) && models.lora() && models.lora()->has_dwd();
-            if (!transformer.predict(error, video, audio, clip.text, i, video_time, audio_time,
-                    video_velocity, audio_velocity, capture_dwd ? &clip.dwd_hidden : nullptr))
-                return false;
+            const bool is_refresh = (i == refresh_step);
+            const bool use_ctu_step = single_ctu.active && (i >= refine_start_step + 2) && (i + 1 < total_steps) && !is_refresh && !capture_dwd;
+            if (use_ctu_step)
+            {
+                ncnn::Mat packed_v, packed_v_vel;
+                if (!single_ctu.pack_video(video, packed_v)
+                    || !transformer.predict_packed(error, single_ctu.layout, packed_v, audio, clip.text, i,
+                        video_time, audio_time, packed_v_vel, audio_velocity)
+                    || !single_ctu.unpack_velocity(packed_v_vel, video_velocity))
+                    return false;
+            }
+            else
+            {
+                if (!transformer.predict(error, video, audio, clip.text, i, video_time, audio_time,
+                        video_velocity, audio_velocity, capture_dwd ? &clip.dwd_hidden : nullptr))
+                    return false;
+                if (can_ctu && (i == refine_start_step + 1 || is_refresh))
+                    single_ctu.build(transformer.layout(), video, video_velocity, video_sigmas[i],
+                        video_start, 0, latent_frames, latent_w / 2, latent_h / 2, codec_skip);
+            }
             if (capture_dwd)
             {
                 clip.dwd_time = video_time;
@@ -1227,7 +2192,7 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
             const size_t a_count = (size_t)audio.w * generated_audio;
             if (sampler == Sampler::ResMultistep)
             {
-                const float v_prev = i > start_step ? video_sigmas[i - 1] : 0.f;
+                const float v_prev = i > refine_start_step ? video_sigmas[i - 1] : 0.f;
                 const float a_prev = i > start_step ? audio_sigmas[i - 1] : 0.f;
                 res_multistep_step(video.row(video_start), v_vel, count, video_sigmas[i], video_sigmas[i + 1], v_prev, old_video_denoised);
                 res_multistep_step(audio.row(audio_start), a_vel, a_count, audio_sigmas[i], audio_sigmas[i + 1], a_prev, old_audio_denoised);
@@ -1389,7 +2354,8 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
         for (size_t i = 0; i < item.clip_count; i++)
         {
             const int requested = item.joined ? request.segments[i].frames : request.frames;
-            const int frames = bake_only ? 0 : aligned_frames(error, requested);
+            const bool allow_dpb_long = !item.joined && request.md_window > 0 && request.md_blend == "dpb";
+            const int frames = bake_only ? 0 : aligned_frames(error, requested, allow_dpb_long);
             if (!bake_only && !frames)
                 return false;
             clips[item.clip_offset + i].workload.frames = frames;
@@ -1529,7 +2495,7 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
                 workload.text_rows = (int)prompt.ids.size();
                 const bool md_cond_ok = conditions.empty()
                     || (conditions.size() == 1 && !conditions[0].frames.empty() && conditions[0].samples[0].empty()
-                        && !conditions[0].last_frame && (clip.md_blend == "pin" || clip.md_blend == "warmup"));
+                        && !conditions[0].last_frame && (clip.md_blend == "pin" || clip.md_blend == "dpb" || clip.md_blend == "warmup"));
                 if (clip.md_window_frames > 0 && frames > clip.md_window_frames && md_cond_ok)
                 {
                     if (clip.md_blend != "average")
@@ -1607,7 +2573,7 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
         MemoryWorkload planned = clip.workload;
         const bool md_cond_ok = clip.conditions.empty()
             || (clip.conditions.size() == 1 && !clip.conditions[0].frames.empty() && clip.conditions[0].samples[0].empty()
-                && !clip.conditions[0].last_frame && (clip.md_blend == "pin" || clip.md_blend == "warmup"));
+                && !clip.conditions[0].last_frame && (clip.md_blend == "pin" || clip.md_blend == "dpb" || clip.md_blend == "warmup"));
         if (clip.md_window_frames > 0 && planned.frames > clip.md_window_frames && md_cond_ok)
         {
             planned.frames = clip.md_window_frames;
@@ -1744,7 +2710,8 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
                                                                        : Sampler::Euler;
             if (!sample_clip(error, models, component, item.banks[clip.bank].data, item.video_sigmas, item.audio_sigmas,
                     request.seed, item.joined, request.draft_scale, request.draft_steps, request.latent_upscaler,
-                    request.sparse_attn, request.preview_dir, sampler, clip))
+                    request.sparse_attn, request.codec_skip, request.codec_gop, request.dpb_refresh_beat,
+                    request.checkpoint_dir, request.preview_dir, sampler, clip))
                 return false;
         }
     }
@@ -1862,12 +2829,49 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
             vsr_cfg.vae_path = request.vsr_vae_path;
             vsr_cfg.detail = request.vsr_detail;
             vsr_cfg.seed = request.seed;
-            const auto write_hr = [&](std::string& frame_error, const ncnn::Mat& hr_frame)
+            // Chunked RelayVSR 2x: for long videos (>481 frames / >20s), process in 361-frame (15s, 25-keyframe)
+            // chunks sharing 1 boundary keyframe so Wan Transformer VRAM stays strictly O(1) even for 2-3 min videos.
+            constexpr size_t kVsrChunkFrames = 361;
+            if (lq_frames.size() <= 481)
             {
-                return video_ok(muxer.write_video(hr_frame), frame_error);
-            };
-            if (!run_relay_vsr_2x(error, models.device(), vsr_cfg, lq_frames, write_hr))
-                return false;
+                const auto write_hr = [&](std::string& frame_error, const ncnn::Mat& hr_frame)
+                {
+                    return video_ok(muxer.write_video(hr_frame), frame_error);
+                };
+                if (!run_relay_vsr_2x(error, models.device(), vsr_cfg, lq_frames, write_hr))
+                    return false;
+            }
+            else
+            {
+                const size_t total_lq = lq_frames.size();
+                size_t chunk_idx = 0;
+                for (size_t pos = 0; pos < total_lq; )
+                {
+                    const size_t end = std::min(total_lq, pos + kVsrChunkFrames);
+                    std::vector<ncnn::Mat> sub_frames(lq_frames.begin() + pos, lq_frames.begin() + end);
+                    bool drop_first = (pos > 0);
+                    const auto write_hr = [&](std::string& frame_error, const ncnn::Mat& hr_frame)
+                    {
+                        if (drop_first)
+                        {
+                            drop_first = false;
+                            return true;
+                        }
+                        return video_ok(muxer.write_video(hr_frame), frame_error);
+                    };
+                    std::fprintf(stderr, "[RelayVSR] Chunk %zu: frames [%zu..%zu) / %zu\n",
+                        ++chunk_idx, pos, end, total_lq);
+                    if (!run_relay_vsr_2x(error, models.device(), vsr_cfg, sub_frames, write_hr))
+                        return false;
+                    // Release already-upscaled frames immediately to keep host RAM flat.
+                    const size_t free_end = (end < total_lq) ? (end - 1) : end;
+                    for (size_t k = pos; k < free_end; k++)
+                        lq_frames[k].release();
+                    if (end >= total_lq)
+                        break;
+                    pos = end - 1;
+                }
+            }
             lq_frames.clear();
         }
         if (!video_ok(muxer.finish(), error))

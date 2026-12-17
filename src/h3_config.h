@@ -24,6 +24,7 @@ constexpr int kVideoFps = 24;
 constexpr int kDefaultFrames = 124;
 constexpr int kNativeTrainFrames = 345;
 constexpr int kMaxClipFrames = 725;
+constexpr int kMaxDpbFrames = 4325; // Up to 3 minutes @ 24fps when DPB O(1) streaming GOP is enabled
 
 // The video VAE keeps five latent frames per 17-frame clip. The last
 // clip contributes a five-frame tail, represented by two latent frames.

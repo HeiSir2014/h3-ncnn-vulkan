@@ -230,6 +230,114 @@ bool Transformer::predict(std::string& error, const ncnn::Mat& video, const ncnn
     return true;
 }
 
+bool Transformer::predict_packed(std::string& error, const TransformerLayout& packed_layout, const ncnn::Mat& video,
+    const ncnn::Mat& audio, const ncnn::Mat& text, int step, float video_time, float audio_time,
+    ncnn::Mat& video_velocity, ncnn::Mat& audio_velocity, int pin_video_rows, int pin_audio_frames, bool bank_has_pin)
+{
+    const int count = (int)packed_layout.tags.size();
+    ncnn::Mat cos_p(96, count, 1), sin_p(96, count, 1);
+    if (cos_p.empty() || sin_p.empty())
+    {
+        error = "cannot allocate packed transformer RoPE";
+        return false;
+    }
+    float frequency[16];
+    float freq_t[16];
+    for (int j = 0; j < 16; j++)
+    {
+        frequency[j] = 1.f / std::pow(10000.f, (float)j / 16);
+        freq_t[j] = frequency[j];
+    }
+    const int v_begin = packed_layout.text_rows + packed_layout.condition_video_rows;
+    const int v_end = packed_layout.text_rows + packed_layout.video_rows;
+    if (v_end > v_begin)
+    {
+        const double t_span = packed_layout.positions[v_end - 1][0] - packed_layout.positions[v_begin][0];
+        if (t_span > 580.0)
+        {
+            constexpr int kIntrinsicIdx = 8;
+            const float target = 0.9f * 6.28318530717958647692f / static_cast<float>(t_span);
+            if (target < freq_t[kIntrinsicIdx])
+                freq_t[kIntrinsicIdx] = target;
+        }
+    }
+    for (int i = 0; i < count; i++)
+    {
+        float* cosine = cos_p.channel(0).row(i);
+        float* sine = sin_p.channel(0).row(i);
+        for (int axis = 0; axis < 3; axis++)
+            for (int j = 0; j < 16; j++)
+            {
+                const float f = axis == 0 ? freq_t[j] : frequency[j];
+                const float angle = (float)packed_layout.positions[i][axis] * f;
+                const int offset = axis * 16 + j;
+                cosine[offset] = cosine[offset + 48] = std::cos(angle);
+                sine[offset] = sine[offset + 48] = std::sin(angle);
+            }
+    }
+
+    const int audio_start = packed_layout.text_rows + packed_layout.video_rows;
+    const int clean_video_rows = packed_layout.condition_video_rows + std::max(0, pin_video_rows);
+    std::vector<float> row_times(count, video_time);
+    std::fill_n(row_times.begin() + packed_layout.text_rows, clean_video_rows, std::max(video_time, kConditionTime));
+    std::fill(row_times.begin() + audio_start, row_times.end(), audio_time);
+    std::fill_n(row_times.begin() + audio_start, packed_layout.condition_audio_rows, 1.f);
+    if (pin_audio_frames > 0)
+    {
+        const int gen_audio_start = audio_start + packed_layout.condition_audio_rows;
+        const int gen_audio_per_ch = (count - gen_audio_start) / 2;
+        const int pin_a = std::min(pin_audio_frames, gen_audio_per_ch);
+        std::fill_n(row_times.begin() + gen_audio_start, pin_a, 1.f);
+        std::fill_n(row_times.begin() + gen_audio_start + gen_audio_per_ch, pin_a, 1.f);
+    }
+    const auto times = modulation_times(video_time, audio_time, clean_video_rows != 0 || bank_has_pin,
+        packed_layout.condition_audio_rows != 0 || pin_audio_frames > 0 || bank_has_pin);
+    const int time_count = (int)times.size();
+    ncnn::Mat selector(time_count, count), adaln(time_count * 3, count);
+    if (selector.empty() || adaln.empty())
+    {
+        error = "cannot allocate packed transformer selectors";
+        return false;
+    }
+    selector.fill(0.f);
+    adaln.fill(0.f);
+    for (int i = 0; i < count; i++)
+    {
+        const int index = (int)(std::lower_bound(times.begin(), times.end(), row_times[i]) - times.begin());
+        selector.row(i)[index] = 1.f;
+        adaln.row(i)[index * 3 + packed_layout.tags[i]] = 1.f;
+    }
+
+    if (auto* cache = models_.reference_cache())
+        cache->clear();
+    std::vector<ModelInput> inputs = { { "video", video, true }, { "audio", audio, true },
+        { "adaln_selector", adaln }, { "time_selector", selector }, { "cos", cos_p }, { "sin", sin_p },
+        { "text", text } };
+    if (!bank_.bind(error, step, inputs))
+        return false;
+    const auto* net = models_.prepare(error, component_);
+    if (auto* attn = models_.attention_mut())
+    {
+        attn->sparse_text_rows = packed_layout.text_rows + packed_layout.condition_video_rows;
+        attn->sparse_video_rows = std::max(0, packed_layout.video_rows - packed_layout.condition_video_rows);
+        attn->sparse_frame_tokens = 0;
+        attn->sparse_window = 0; // Packed CTU tokens are irregular; use dense Flash/SageAttention.
+    }
+    std::vector<const char*> output_names = { "video_velocity", "audio_velocity" };
+    std::vector<ncnn::Mat> outputs;
+    if (!net || !run_model(error, *net, inputs, output_names, outputs, false))
+        return false;
+    video_velocity = outputs[0];
+    audio_velocity = outputs[1];
+    if (video_velocity.w != video.w || video_velocity.h != video.h || audio_velocity.w != audio.w
+        || audio_velocity.h != audio.h || video_velocity.dims != 2 || audio_velocity.dims != 2)
+    {
+        error = "unexpected packed transformer output shape";
+        return false;
+    }
+    return true;
+}
+
 namespace
 {
 double frame_span(int frame)

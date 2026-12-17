@@ -50,9 +50,13 @@ void print_usage()
         "  --upscale-size W,H                target pixel dimensions after 3D latent upscaling (multiples of 32)\n"
         "  --upscale-scale VALUE             upscale multiplier for 3D latent upscaler (e.g. 1.5, 2.0)\n"
         "  --sparse-attn N                   Radial block-sparse attention temporal window in latent frames (0=off)\n"
+        "  --codec-skip VALUE                CTU dynamic static-token pooling ratio in (0,0.9], 0=off (default: 0)\n"
+        "  --codec-gop N                     GOP I/B temporal pyramid: Stage-1 half-FPS I-anchor steps (0=off)\n"
         "  --md-window N                     Flat-VRAM MultiDiffusion sliding window in video frames (0=off, e.g. 73)\n"
         "  --md-overlap N                    MultiDiffusion overlap in video frames (default: 22)\n"
-        "  --md-blend MODE                   Window blend: pin (default, clean-history), warmup, average\n"
+        "  --md-blend MODE                   Window blend: pin (default, clean-history), dpb (LTP+STR), warmup, average\n"
+        "  --dpb-refresh-beat                enable Dual-Slot DPB: lock Slot-0 ID-LTP + refresh Slot-1 Scene-LTP on '||' beats\n"
+        "  --checkpoint-dir DIR              save/resume DPB GOP latent checkpoints in DIR for 1-3 min long takes\n"
         "  --sampler NAME                    Sampling algorithm: res_multistep (default), euler, lcm\n"
         "  --sigmas LIST                     Manual comma-separated sigma schedule (e.g. 1.0,...,0.0)\n"
         "  --vsr-2x PATH                     RelayVSR 2x Wan int8_convrot .safetensors for 2x pixel upscale\n"
@@ -97,6 +101,11 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
         if (option == "--strict-vram")
         {
             config.strict_vram = true;
+            continue;
+        }
+        if (option == "--dpb-refresh-beat")
+        {
+            request.dpb_refresh_beat = true;
             continue;
         }
         if (i + 1 == argc)
@@ -211,16 +220,25 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
         }
         else if (option == "--sparse-attn")
             request.sparse_attn = number<int>(error, value, option);
+        else if (option == "--codec-skip")
+        {
+            if (!h3::parse_float(std::string(value), request.codec_skip) || request.codec_skip < 0.f || request.codec_skip > 0.9f)
+                return fail("invalid --codec-skip (expected 0..0.9)");
+        }
+        else if (option == "--codec-gop")
+            request.codec_gop = number<int>(error, value, option);
         else if (option == "--md-window")
             request.md_window = number<int>(error, value, option);
         else if (option == "--md-overlap")
             request.md_overlap = number<int>(error, value, option);
         else if (option == "--md-blend")
         {
-            if (value != "pin" && value != "warmup" && value != "average")
-                return fail("--md-blend expects pin, warmup, or average");
+            if (value != "pin" && value != "dpb" && value != "warmup" && value != "average")
+                return fail("--md-blend expects pin, dpb, warmup, or average");
             request.md_blend = std::string(value);
         }
+        else if (option == "--checkpoint-dir")
+            request.checkpoint_dir = std::string(value);
         else if (option == "--sampler")
         {
             if (value != "euler" && value != "res_multistep" && value != "lcm")
