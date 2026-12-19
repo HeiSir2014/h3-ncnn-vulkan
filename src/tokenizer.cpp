@@ -479,6 +479,26 @@ BpeTokenizer BpeTokenizer::LoadFromModel(std::string& error, const std::string& 
         return {};
     }
 
+    // MiniMax-H3 extended multimodal tokens (fixed IDs from official MiniMax-H3 tokenizer_config):
+    // enables native <d>[Lang] spoken dialogue</d>, lyrics, cutoff, and caption separation.
+    static constexpr std::pair<const char*, int> kMiniMaxExtraTokens[] = {
+        { "<d>", 151669 },
+        { "</d>", 151670 },
+        { "<|cutoff|>", 151671 },
+        { "<|lyrics_start|>", 151672 },
+        { "<|lyrics_end|>", 151673 },
+        { "<|caption_start|>", 151674 },
+        { "<|caption_end|>", 151675 },
+    };
+    for (const auto& kv : kMiniMaxExtraTokens)
+    {
+        if (tokenizer.token_to_id_.find(kv.first) == tokenizer.token_to_id_.end())
+        {
+            tokenizer.token_to_id_.emplace(kv.first, kv.second);
+            tokenizer.additional_tokens_.emplace_back(kv.first, kv.second);
+        }
+    }
+
     std::stable_sort(tokenizer.additional_tokens_.begin(), tokenizer.additional_tokens_.end(),
         [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
     tokenizer.InitByteMaps();

@@ -493,8 +493,45 @@ std::unique_ptr<ncnn::Net> H3ModelSet::load(std::string& error, Component compon
     return net;
 }
 
+ncnn::Net* H3ModelSet::prepare_sidecar_vae(std::string& error)
+{
+    if (sidecar_vae_net_)
+        return sidecar_vae_net_.get();
+    const auto& plan = memory_plan_.stages[static_cast<size_t>(Component::VideoDecoder)].selected;
+    if (plan.vram)
+    {
+        std::string mem_err;
+        const MemorySnapshot avail = query_memory(mem_err, device());
+        const uint64_t need = plan.vram_weights + plan.vram_workspace + 512 * kMiB;
+        if (!mem_err.empty() || avail.vram_available < need)
+        {
+            std::fprintf(stderr,
+                "[StreamVAE] Free VRAM (%llu MiB) < required (%llu MiB with 512 MiB headroom); falling back to post-DiT VAE decode\n",
+                (unsigned long long)(avail.vram_available / kMiB), (unsigned long long)(need / kMiB));
+            return nullptr;
+        }
+    }
+    auto net = load(error, Component::VideoDecoder, plan, "");
+    if (!net)
+    {
+        std::fprintf(stderr, "[StreamVAE] Sidecar VideoDecoder load failed (%s); falling back to post-DiT VAE decode\n",
+            error.c_str());
+        error.clear();
+        return nullptr;
+    }
+    sidecar_vae_net_ = std::move(net);
+    std::fprintf(stderr, "[StreamVAE] Co-resident VideoDecoder active alongside DiT!\n");
+    return sidecar_vae_net_.get();
+}
+
+void H3ModelSet::release_sidecar_vae()
+{
+    sidecar_vae_net_.reset();
+}
+
 void H3ModelSet::release()
 {
+    release_sidecar_vae();
     if (!net_)
         return;
 

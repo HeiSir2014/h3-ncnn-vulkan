@@ -61,15 +61,19 @@ void print_usage()
         "  --md-overlap N                    MultiDiffusion overlap in video frames (default: 22)\n"
         "  --md-blend MODE                   Window blend: pin (default, clean-history), dpb (LTP+STR), warmup, average\n"
         "  --dpb-refresh-beat                enable Dual-Slot DPB: lock Slot-0 ID-LTP + A3 beat/post-action Slot-1 Scene-LTP\n"
+        "  --dpb-idr-beat                    H.265/AV1 IDR clean scene cut on beat (\"||\") transitions (flushes STR overlap)\n"
         "  --dpb-id-image PATH               optional prop-free portrait/character image locked into DPB Slot-0 ID-LTP\n"
         "  --drive-audio PATH                optional WAV/WebM audio track pinned at t=1.0 for exact lip-sync & gestures\n"
         "  --checkpoint-dir DIR              save/resume DPB GOP latent checkpoints in DIR for 1-3 min long takes\n"
+        "  --reroll-wins LIST                comma-separated 1-based DPB window indices to re-roll in-place from checkpoint\n"
         "  --sampler NAME                    Sampling algorithm: res_multistep (default), euler, lcm\n"
         "  --sigmas LIST                     Manual comma-separated sigma schedule (e.g. 1.0,...,0.0)\n"
         "  --vsr-2x PATH                     RelayVSR 2x Wan int8_convrot .safetensors for 2x pixel upscale\n"
         "  --vsr-vae PATH                    RelayVSR 2x Flash VAE .safetensors (required with --vsr-2x)\n"
         "  --vsr-detail VALUE                RelayVSR 2x detail strength in [0,1] (default: 1.0)\n"
         "  --preview-dir DIR                 save 0-VAE live denoising preview PNGs after each DiT step\n"
+        "  --stream-vae                      co-reside Video VAE alongside DiT to decode & preview progressively per GOP\n"
+        "  --live-webm PATH                  stream decoded per-GOP WebM VP9 clusters live to PATH (zero FFmpeg, implies --stream-vae)\n"
         "  --serve                           persistent worker mode reading RUN <argc> jobs from stdin\n"
         "  --kv-cache-mib N                  Vulkan K/V cache ceiling (default: 6144)\n"
         "  --ram-budget MiB                  process RAM budget (0=auto, default)\n"
@@ -115,9 +119,19 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
             request.dpb_refresh_beat = true;
             continue;
         }
+        if (option == "--dpb-idr-beat")
+        {
+            request.dpb_idr_beat = true;
+            continue;
+        }
         if (option == "--vlm-drop")
         {
             request.vlm_drop = true;
+            continue;
+        }
+        if (option == "--stream-vae")
+        {
+            request.stream_vae = true;
             continue;
         }
         if (i + 1 == argc)
@@ -273,6 +287,27 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
         }
         else if (option == "--checkpoint-dir")
             request.checkpoint_dir = std::string(value);
+        else if (option == "--reroll-wins")
+        {
+            request.reroll_wins.clear();
+            std::string s(value);
+            size_t pos = 0;
+            while (pos < s.size())
+            {
+                size_t comma = s.find(',', pos);
+                std::string tok = (comma == std::string::npos) ? s.substr(pos) : s.substr(pos, comma - pos);
+                if (!tok.empty())
+                {
+                    int w = number<int>(error, tok, option);
+                    if (!error.empty() || w <= 0)
+                        return fail("invalid --reroll-wins index (expected 1-based positive integers)");
+                    request.reroll_wins.push_back(w);
+                }
+                if (comma == std::string::npos)
+                    break;
+                pos = comma + 1;
+            }
+        }
         else if (option == "--dpb-id-image")
         {
             if (value.empty())
@@ -329,6 +364,11 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
         }
         else if (option == "--preview-dir")
             request.preview_dir = std::string(value);
+        else if (option == "--live-webm")
+        {
+            request.live_webm = std::string(value);
+            request.stream_vae = true;
+        }
         else if (option == "--kv-cache-mib")
             config.kv_cache_mib = number<int>(error, value, option);
         else if (option == "--seed" || option == "-r")

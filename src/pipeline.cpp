@@ -10,6 +10,7 @@
 #include "image_io.h"
 #include "latent_motion.h"
 #include "latent_upscaler.h"
+#include "live_webm.h"
 #include "lora.h"
 #include "reference_input.h"
 #include "reference_kv.h"
@@ -68,6 +69,8 @@ struct Clip
     std::string md_blend = "pin";
     bool vlm_drop = false;
     std::string taeh3_path;
+    std::string streamed_rgb_path;
+    int streamed_rgb_w = 0, streamed_rgb_h = 0, streamed_rgb_frames = 0;
     float dwd_time = 0.f;
     int dwd_lw = 0, dwd_lh = 0, dwd_lt = 0;
 };
@@ -1017,8 +1020,10 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
     const std::vector<float>& video_sigmas, const std::vector<float>& audio_sigmas,
     uint64_t seed, bool shared_keyframes, float draft_scale, int draft_steps_req,
     const std::string& latent_upscaler, int sparse_attn, float codec_skip, int codec_gop,
-    bool dpb_refresh_beat, const std::string& checkpoint_dir, const std::string& preview_dir,
-    Sampler sampler, Clip& clip, const RefRowLoRA* ref_lora = nullptr)
+    bool dpb_refresh_beat, bool dpb_idr_beat, const std::string& checkpoint_dir, const std::string& preview_dir,
+    Sampler sampler, Clip& clip, const RefRowLoRA* ref_lora = nullptr,
+    bool stream_vae = false, const std::string& stream_rgb_path = "",
+    const std::string& live_webm_path = "", const std::vector<int>& reroll_wins = {})
 {
     const auto& workload = clip.workload;
     const int width = workload.width, height = workload.height;
@@ -1283,7 +1288,9 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
     {
         const int win_lat = video_latent_frames(clip.md_window_frames);
         const int win_audio = audio_latent_frames(clip.md_window_frames);
-        const int ov_lat_req = std::max(kVaeClipLatents, video_latent_frames(std::max(kVaeTailFrames + 1, clip.md_overlap_frames)));
+        const int ov_lat_req = (dpb_idr_beat && clip.md_overlap_frames <= kVaeTailFrames)
+            ? kVaeTailLatents
+            : std::max(kVaeClipLatents, video_latent_frames(std::max(kVaeTailFrames + 1, clip.md_overlap_frames)));
         const int stride_lat = std::max(kVaeClipLatents, ((win_lat - std::min(ov_lat_req, win_lat - kVaeClipLatents)) / kVaeClipLatents) * kVaeClipLatents);
         const int hw_tok = (latent_h / 2) * (latent_w / 2);
 
@@ -1456,10 +1463,10 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                 clip.dwd_hidden.create(kDiTWidth, gen_video_rows);
 
             // DPB Long-Term Picture (LTP) anchor state.
-            // When dpb_refresh_beat is enabled, uses Dual-Slot LTP:
-            //   Slot 0 (ID-LTP, locked forever): prevents identity/style drift over 1-3 minute videos.
-            //   Slot 1 (Scene-LTP, refreshed on '||' beats): lets exited props disappear cleanly on scene shifts.
-            const bool dual_ltp = is_dpb && dpb_refresh_beat;
+            // When dpb_refresh_beat or dpb_idr_beat is enabled, uses Dual-Slot LTP:
+            //   Slot 0 (ID-LTP, locked forever from win 0 or --dpb-id-image): preserves faces/outfits across cuts.
+            //   Slot 1 (Scene-LTP / AV1 GOLDEN_FRAME): rolls every 2 GOPs inside a scene and resets on IDR cuts.
+            const bool dual_ltp = is_dpb && (dpb_refresh_beat || dpb_idr_beat);
             std::vector<TransformerLayout> dpb_layouts;
             std::vector<std::unique_ptr<Transformer>> dpb_transformers;
             ncnn::Mat ltp_patch;
@@ -1619,8 +1626,13 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
 
             // Optional GOP-level checkpoint resume for 1-3 minute DPB renders.
             int start_win = 0;
+            int done_w_ckpt = -1;
             int prev_beat = -1;
             int beat_start_win = 0;
+            auto is_reroll_target = [&](int w0) -> bool
+            {
+                return std::find(reroll_wins.begin(), reroll_wins.end(), w0 + 1) != reroll_wins.end();
+            };
             if (is_dpb && !checkpoint_dir.empty())
             {
                 ncnn::Mat saved_ltp;
@@ -1628,6 +1640,7 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                     video, audio, saved_ltp);
                 if (done_w >= 0)
                 {
+                    done_w_ckpt = done_w;
                     if (!init_dpb_ltp())
                         return false;
                     if (!saved_ltp.empty() && saved_ltp.h == ltp_patch.h && saved_ltp.w == ltp_patch.w)
@@ -1637,85 +1650,220 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                     beat_start_win = done_w;
                     while (beat_start_win > 0 && beat_for_win(beat_start_win - 1) == prev_beat)
                         beat_start_win--;
-                    std::fprintf(stderr, "[DPB] Resumed from checkpoint: skipping completed windows 1..%d/%d\n",
-                        done_w + 1, num_win);
+                    if (!reroll_wins.empty())
+                    {
+                        for (int rw : reroll_wins)
+                        {
+                            if (rw >= 1 && rw <= num_win)
+                                start_win = std::min(start_win, rw - 1);
+                        }
+                        std::fprintf(stderr, "[DPB] In-place re-roll mode: loaded checkpoint (1..%d/%d), re-rolling %zu window(s)\n",
+                            done_w + 1, num_win, reroll_wins.size());
+                    }
+                    else
+                    {
+                        std::fprintf(stderr, "[DPB] Resumed from checkpoint: skipping completed windows 1..%d/%d\n",
+                            done_w + 1, num_win);
+                    }
                 }
             }
 
-            // 24-channel Latent Moment Anchoring (prevents autoregressive exposure bias / chroma & variance explosion 1.03^N).
+            // 24-channel In-Loop DPB Filter (HEVC SAO-style LF Moment Anchor + HF Overshoot Cap):
+            // Prevents autoregressive exposure/shadow drift AND 2nd-order high-frequency over-sharpening (1.03^N)
+            // without ever amplifying high-frequency noise or distorting normal texture sharpness.
             bool has_ref_moments = false;
             float ref_ch_mean[kVideoLatentChannels] = {};
             float ref_ch_std[kVideoLatentChannels] = {};
-            auto record_latent_moments = [&](int base_row, int num_rows)
+            float ref_hf_std[kVideoLatentChannels] = {};
+            auto compute_band_moments = [&](int base_row, int num_frames, float out_mean[kVideoLatentChannels],
+                                            float out_std[kVideoLatentChannels], float out_hf_std[kVideoLatentChannels],
+                                            std::vector<ncnn::Mat>* out_lf = nullptr)
             {
-                if (num_rows <= 0)
-                    return;
-                double sum[kVideoLatentChannels] = {}, sq[kVideoLatentChannels] = {};
-                const double n = double(num_rows) * 4.0;
-                for (int r = 0; r < num_rows; r++)
+                double sum[kVideoLatentChannels] = {}, sq[kVideoLatentChannels] = {}, hf_sq[kVideoLatentChannels] = {};
+                const double n = double(num_frames) * double(latent_w) * double(latent_h);
+                if (out_lf)
+                    out_lf->resize(num_frames);
+                for (int f = 0; f < num_frames; f++)
                 {
-                    const float* p = video.row(base_row + r);
+                    ncnn::Mat z = unpatchify_video(video, base_row + f * hw_tok, latent_w, latent_h, 1);
+                    ncnn::Mat lf(latent_w, latent_h, 1, kVideoLatentChannels);
                     for (int c = 0; c < kVideoLatentChannels; c++)
                     {
-                        for (int s = 0; s < 4; s++)
+                        const float* src = z.channel(c);
+                        float* dst = lf.channel(c);
+                        for (int y = 0; y < latent_h; y++)
                         {
-                            const double v = p[c * 4 + s];
-                            sum[c] += v;
-                            sq[c] += v * v;
+                            const int y0 = std::max(0, y - 1), y1 = std::min(latent_h - 1, y + 1);
+                            for (int x = 0; x < latent_w; x++)
+                            {
+                                const int x0 = std::max(0, x - 1), x1 = std::min(latent_w - 1, x + 1);
+                                // 3x3 separable Gaussian [1,2,1]/4 x [1,2,1]/4 low-pass filter
+                                const float v = (src[y0 * latent_w + x0] + 2.f * src[y0 * latent_w + x] + src[y0 * latent_w + x1]
+                                    + 2.f * src[y * latent_w + x0] + 4.f * src[y * latent_w + x] + 2.f * src[y * latent_w + x1]
+                                    + src[y1 * latent_w + x0] + 2.f * src[y1 * latent_w + x] + src[y1 * latent_w + x1]) * (1.f / 16.f);
+                                const double hf = double(src[y * latent_w + x]) - double(v);
+                                dst[y * latent_w + x] = v;
+                                sum[c] += v;
+                                sq[c] += double(v) * double(v);
+                                hf_sq[c] += hf * hf;
+                            }
                         }
                     }
+                    if (out_lf)
+                        (*out_lf)[f] = std::move(lf);
                 }
                 for (int c = 0; c < kVideoLatentChannels; c++)
                 {
-                    const double m = sum[c] / n;
-                    ref_ch_mean[c] = float(m);
-                    ref_ch_std[c] = float(std::sqrt(std::max(1e-6, sq[c] / n - m * m)));
+                    const double m = sum[c] / std::max(1.0, n);
+                    out_mean[c] = float(m);
+                    out_std[c] = float(std::sqrt(std::max(1e-6, sq[c] / std::max(1.0, n) - m * m)));
+                    out_hf_std[c] = float(std::sqrt(std::max(1e-6, hf_sq[c] / std::max(1.0, n))));
                 }
+            };
+            auto record_latent_moments = [&](int base_row, int num_rows)
+            {
+                const int num_frames = (hw_tok > 0) ? (num_rows / hw_tok) : 0;
+                if (num_frames <= 0)
+                    return;
+                compute_band_moments(base_row, num_frames, ref_ch_mean, ref_ch_std, ref_hf_std, nullptr);
                 has_ref_moments = true;
             };
             auto anchor_latent_moments = [&](int base_row, int num_frames)
             {
                 if (!has_ref_moments || num_frames <= 0)
                     return;
-                const int num_rows = num_frames * hw_tok;
-                double sum[kVideoLatentChannels] = {}, sq[kVideoLatentChannels] = {};
-                const double n = double(num_rows) * 4.0;
-                for (int r = 0; r < num_rows; r++)
+                float cur_mean[kVideoLatentChannels], cur_std[kVideoLatentChannels], cur_hf_std[kVideoLatentChannels];
+                std::vector<ncnn::Mat> lf_frames;
+                compute_band_moments(base_row, num_frames, cur_mean, cur_std, cur_hf_std, &lf_frames);
+
+                // Auto-detect scene cut: if LF mean shifted strongly across channels, adopt new scene reference.
+                double rel_shift = 0.0;
+                for (int c = 0; c < kVideoLatentChannels; c++)
+                    rel_shift += std::abs(double(cur_mean[c] - ref_ch_mean[c])) / std::max(0.1, double(ref_ch_std[c]));
+                if (rel_shift / double(kVideoLatentChannels) > 0.55)
                 {
-                    const float* p = video.row(base_row + r);
-                    for (int c = 0; c < kVideoLatentChannels; c++)
-                        for (int s = 0; s < 4; s++)
-                        {
-                            const double v = p[c * 4 + s];
-                            sum[c] += v;
-                            sq[c] += v * v;
-                        }
+                    std::memcpy(ref_ch_mean, cur_mean, sizeof(ref_ch_mean));
+                    std::memcpy(ref_ch_std, cur_std, sizeof(ref_ch_std));
+                    std::memcpy(ref_hf_std, cur_hf_std, sizeof(ref_hf_std));
+                    return;
                 }
-                float cur_mean[kVideoLatentChannels], scale[kVideoLatentChannels], shift[kVideoLatentChannels];
+
+                float gain[kVideoLatentChannels], shift[kVideoLatentChannels], hf_gain[kVideoLatentChannels];
+                constexpr float kDeadzone = 0.02f;
+                constexpr float kHfCap = 1.02f;
                 for (int c = 0; c < kVideoLatentChannels; c++)
                 {
-                    const double m = sum[c] / n;
-                    const float sd = float(std::sqrt(std::max(1e-6, sq[c] / n - m * m)));
-                    cur_mean[c] = float(m);
-                    scale[c] = (sd > 1.015f * ref_ch_std[c]) ? (1.f + 0.55f * (ref_ch_std[c] / sd - 1.f)) : 1.f;
-                    shift[c] = 0.45f * (ref_ch_mean[c] - cur_mean[c]);
+                    const float delta = std::log(std::max(1e-4f, cur_std[c]) / std::max(1e-4f, ref_ch_std[c]));
+                    float g = 1.f;
+                    if (std::abs(delta) > kDeadzone)
+                    {
+                        const float excess = (delta > 0.f ? (delta - kDeadzone) : (delta + kDeadzone));
+                        g = std::clamp(std::exp(-0.65f * excess), 0.95f, 1.05f);
+                    }
+                    gain[c] = g;
+                    shift[c] = ref_ch_mean[c] - cur_mean[c];
+                    // HEVC SAO-style one-sided HF cap: never amplify HF, only damp excess overshoot above 1.02x ref
+                    const float hf_limit = kHfCap * ref_hf_std[c];
+                    hf_gain[c] = (cur_hf_std[c] > hf_limit) ? std::max(0.90f, hf_limit / cur_hf_std[c]) : 1.f;
                 }
                 for (int f = 0; f < num_frames; f++)
                 {
                     const float ramp = std::min(1.f, float(f + 1) / 4.f);
-                    for (int t = 0; t < hw_tok; t++)
+                    ncnn::Mat z = unpatchify_video(video, base_row + f * hw_tok, latent_w, latent_h, 1);
+                    const ncnn::Mat& lf = lf_frames[f];
+                    for (int c = 0; c < kVideoLatentChannels; c++)
                     {
-                        float* p = video.row(base_row + f * hw_tok + t);
-                        for (int c = 0; c < kVideoLatentChannels; c++)
+                        float* zp = z.channel(c);
+                        const float* lp = lf.channel(c);
+                        const float g = 1.f + ramp * (gain[c] - 1.f);
+                        const float hg = 1.f + ramp * (hf_gain[c] - 1.f);
+                        const float sh = ramp * shift[c];
+                        const float m = cur_mean[c];
+                        const int pixels = latent_w * latent_h;
+                        for (int i = 0; i < pixels; i++)
                         {
-                            const float sc = 1.f + ramp * (scale[c] - 1.f);
-                            const float sh = ramp * shift[c];
-                            const float m = cur_mean[c];
-                            for (int s = 0; s < 4; s++)
-                                p[c * 4 + s] = (p[c * 4 + s] - m) * sc + m + sh;
+                            const float l_val = lp[i];
+                            const float h_val = zp[i] - l_val;
+                            zp[i] = (l_val - m) * g + m + sh + h_val * hg;
+                        }
+                    }
+                    patchify_video(z, video, base_row + f * hw_tok);
+                }
+            };
+
+            // Progressive per-GOP Video VAE streaming state (disabled automatically on checkpoint resume).
+            StreamingVideoVae stream_vae_dec;
+            std::ofstream stream_rgb_file;
+            LiveWebmWriter live_webm_writer;
+            bool stream_vae_enabled = stream_vae && is_dpb && start_win == 0 && reroll_wins.empty() && !stream_rgb_path.empty() && !want_dwd;
+            bool stream_vae_tried = false;
+            auto run_stream_vae_step = [&](int committed_latents) -> bool
+            {
+                if (!stream_vae_enabled)
+                    return true;
+                if (!stream_vae_tried)
+                {
+                    stream_vae_tried = true;
+                    if (!stream_vae_dec.init(error, models, latent_w, latent_h, latent_frames))
+                    {
+                        stream_vae_enabled = false;
+                        error.clear();
+                        return true;
+                    }
+                    stream_rgb_file.open(std::filesystem::u8path(stream_rgb_path), std::ios::binary | std::ios::trunc);
+                    if (!stream_rgb_file)
+                    {
+                        std::fprintf(stderr, "[StreamVAE] Cannot open temp stream file %s; falling back\n", stream_rgb_path.c_str());
+                        models.release_sidecar_vae();
+                        stream_vae_enabled = false;
+                        return true;
+                    }
+                    if (!live_webm_path.empty())
+                    {
+                        const int lw_status = live_webm_writer.open(std::filesystem::u8path(live_webm_path), width, height);
+                        if (lw_status != VideoOk)
+                        {
+                            std::fprintf(stderr, "[LiveWebM] Warning: cannot open %s (status=%d); continuing without live WebM\n",
+                                live_webm_path.c_str(), lw_status);
+                        }
+                        else
+                        {
+                            std::fprintf(stderr, "[LiveWebM] Streaming zero-FFmpeg VP9 clusters -> %s (%dx%d @ %dfps)\n",
+                                live_webm_path.c_str(), width, height, kVideoFps);
                         }
                     }
                 }
+                int frames_before = live_webm_writer.written_frames();
+                const auto write_raw = [&](std::string& fe, const ncnn::Mat& f) -> bool
+                {
+                    const size_t bytes = size_t(f.w) * f.h * 3;
+                    stream_rgb_file.write(static_cast<const char*>(f.data), std::streamsize(bytes));
+                    if (!stream_rgb_file)
+                    {
+                        fe = "failed writing streaming VAE RGB frame";
+                        return false;
+                    }
+                    if (live_webm_writer.is_open())
+                    {
+                        const int ws = live_webm_writer.write_frame(f);
+                        if (ws != VideoOk)
+                            std::fprintf(stderr, "[LiveWebM] Warning: frame encode error (%d)\n", ws);
+                    }
+                    return true;
+                };
+                if (!stream_vae_dec.decode_ready(error, video, video_start, committed_latents, write_raw, preview_dir))
+                    return false;
+                if (live_webm_writer.is_open() && live_webm_writer.written_frames() > frames_before)
+                {
+                    const int fs = live_webm_writer.flush_cluster();
+                    if (fs == VideoOk)
+                    {
+                        std::fprintf(stderr, "[LiveWebM] Flushed cluster #%d (%d frames, %.1f KB committed)\n",
+                            live_webm_writer.clusters(), live_webm_writer.written_frames(),
+                            double(live_webm_writer.committed_bytes()) / 1024.0);
+                    }
+                }
+                return true;
             };
 
             // Sequential clean-history pass (pin/dpb): Window w freezes overlap from Window w-1 at t=0.999/1.0
@@ -1723,38 +1871,41 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
             // In DPB mode, Window w>=1 also injects compact LTP anchor(s) via bounded ref2va RoPE.
             for (int w = start_win; w < num_win; w++)
             {
+                const bool is_reroll = (!reroll_wins.empty() && w <= done_w_ckpt);
+                if (is_reroll && !is_reroll_target(w))
+                    continue;
                 if (auto* cache = models.reference_cache())
                     cache->clear();
                 const auto win_start_t = Clock::now();
                 const int t0 = win_starts[w];
                 const int a0 = audio_starts[w];
-                const int ov_l = (w == 0) ? 0 : (win_starts[w - 1] + win_lat - t0);
-                const int a_ov_l = (w == 0) ? 0 : std::max(0, audio_starts[w - 1] + win_audio - a0);
+                const int commit_ov_l = (w == 0) ? 0 : (win_starts[w - 1] + win_lat - t0);
+                const int commit_a_ov_l = (w == 0) ? 0 : std::max(0, audio_starts[w - 1] + win_audio - a0);
                 const int b_idx = beat_for_win(w);
                 const bool beat_changed = (b_idx != prev_beat);
+                const bool idr_cut = is_dpb && (dpb_idr_beat || is_reroll) && w > 0 && (beat_changed || is_reroll);
+                const int ov_l = idr_cut ? 0 : commit_ov_l;
+                const int a_ov_l = idr_cut ? 0 : commit_a_ov_l;
                 if (beat_changed)
                     beat_start_win = w;
-                // A3 Scene-LTP refresh policy:
-                //   1) On beat transition: capture current scene before starting the new beat.
-                //   2) 1 GOP after beat start (post-action lock): capture completed action state and lock for rest of beat.
-                // Sample latent frame (win_lat - 2) rather than trailing extrapolated boundary frame (win_lat - 1).
-                const bool post_action_lock = (!beat_changed && w == beat_start_win + 1);
-                if (dpb_refresh_beat && is_dpb && w > 0 && (beat_changed || post_action_lock) && ltp_rows > 0)
+                // AV1 GOLDEN_FRAME rolling LTP refresh policy (prevents stale frame-0 rubber-band pull-back):
+                // Refresh Scene-LTP on beat transitions AND periodically every GF_INTERVAL = 2 GOPs from the recent
+                // frontier frame (win_lat - 2). Skip pre-window refresh on IDR cuts (refreshed after IDR window finishes).
+                const bool can_roll_ltp = dual_ltp || clip.dpb_id_latent.empty();
+                const bool gf_refresh = !idr_cut && can_roll_ltp && (beat_changed || (w % 2 == 0));
+                if (is_dpb && w > 0 && gf_refresh && ltp_rows > 0)
                 {
                     const int src_f = std::max(0, win_starts[w - 1] + std::max(0, win_lat - 2));
                     if (!refresh_dpb_scene_ltp(src_f))
                         return false;
-                    if (beat_changed)
-                        std::fprintf(stderr, "[DPB] Beat %d->%d transition: refreshed Slot-1 Scene-LTP from latent frame %d (Slot-0 ID-LTP preserved)\n",
-                            prev_beat + 1, b_idx + 1, src_f);
-                    else
-                        std::fprintf(stderr, "[DPB] Beat %d post-action lock (win %d): locked Slot-1 Scene-LTP from latent frame %d\n",
-                            b_idx + 1, w + 1, src_f);
+                    std::fprintf(stderr, "[DPB] AV1 GOLDEN_FRAME refresh (win %d%s): updated %s from latent frame %d\n",
+                        w + 1, beat_changed ? ", beat-cut" : "", dual_ltp ? "Slot-1 Scene-LTP" : "Slot-0 LTP", src_f);
                 }
                 prev_beat = b_idx;
                 const ncnn::Mat& beat_text = text_for_beat(b_idx);
                 const bool use_win0_cond = (w == 0 && !md_win0_conditions.empty());
-                GaussianNoise win_lcm_noise(seed + 0x9e3779b97f4a7c15ULL + uint64_t(w) * 1315423911ULL);
+                const uint64_t reroll_salt = is_reroll ? 0x517cc1b727220a95ULL : 0ULL;
+                GaussianNoise win_lcm_noise(seed + 0x9e3779b97f4a7c15ULL + uint64_t(w) * 1315423911ULL + reroll_salt);
                 std::vector<float> win_old_v_denoised, win_old_a_denoised;
                 auto step_update = [&](float* v_dst, const float* v_vel, size_t v_cnt, float* a_dst, const float* a_vel,
                                        size_t a_cnt, int step_idx)
@@ -1837,22 +1988,71 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                         return false;
                     if (is_dpb && !checkpoint_dir.empty())
                         save_dpb_checkpoint(checkpoint_dir, w, num_win, width, height, workload.frames, seed, video, audio, ltp_patch);
+                    if (!run_stream_vae_step(win_lat))
+                        return false;
                     continue;
                 }
 
+                // Always preserve Slot-0 ID-LTP memory across IDR scene cuts (even without --dpb-id-image!):
+                // on idr_cut in dual-slot mode, duplicate Slot-0 (ID-LTP) into Slot-1 so the new scene inherits
+                // the exact character faces/outfits from win 0 without leaking the previous scene's Slot-1 layout.
                 const bool use_dpb_ltp = is_dpb && w > 0 && ltp_rows > 0;
                 auto& transformer = use_dpb_ltp ? *dpb_transformers[b_idx] : *beat_transformers[b_idx];
                 ncnn::Mat& active_win_video = use_dpb_ltp ? dpb_video : win_video;
                 const int active_v_base = use_dpb_ltp ? ltp_rows : 0;
 
                 if (use_dpb_ltp)
-                    std::memcpy(active_win_video.row(0), ltp_patch.data, size_t(ltp_rows) * video.w * sizeof(float));
-                std::memcpy(active_win_video.row(active_v_base), video.row(video_start + t0 * hw_tok),
-                    size_t(win_lat) * hw_tok * video.w * sizeof(float));
-                std::memcpy(win_audio_mat.row(0), audio.row(audio_start + a0),
-                    size_t(win_audio) * audio.w * sizeof(float));
-                std::memcpy(win_audio_mat.row(win_audio), audio.row(audio_start + audio_frames + a0),
-                    size_t(win_audio) * audio.w * sizeof(float));
+                {
+                    if (idr_cut && dual_ltp && slot_rows > 0)
+                    {
+                        std::memcpy(active_win_video.row(0), ltp_patch.data, size_t(slot_rows) * video.w * sizeof(float));
+                        std::memcpy(active_win_video.row(slot_rows), ltp_patch.data, size_t(slot_rows) * video.w * sizeof(float));
+                    }
+                    else
+                    {
+                        std::memcpy(active_win_video.row(0), ltp_patch.data, size_t(ltp_rows) * video.w * sizeof(float));
+                    }
+                }
+                if (idr_cut)
+                {
+                    // H.265/AV1 IDR Clean Scene Cut: fresh Gaussian noise for entire window (ov_l=0, zero morphing!)
+                    win_lcm_noise.fill(active_win_video.row(active_v_base), size_t(win_lat) * hw_tok * video.w);
+                    if (has_drive_audio)
+                    {
+                        std::memcpy(win_audio_mat.row(0), audio.row(audio_start + a0),
+                            size_t(win_audio) * audio.w * sizeof(float));
+                        std::memcpy(win_audio_mat.row(win_audio), audio.row(audio_start + audio_frames + a0),
+                            size_t(win_audio) * audio.w * sizeof(float));
+                    }
+                    else
+                    {
+                        win_lcm_noise.fill(win_audio_mat.row(0), size_t(2 * win_audio) * audio.w);
+                    }
+                    std::fprintf(stderr, "[DPB] H.265/AV1 IDR Clean Scene Cut (win %d, beat %d/%d): flushed STR overlap\n",
+                        w + 1, b_idx + 1, beat_count);
+                }
+                else
+                {
+                    std::memcpy(active_win_video.row(active_v_base), video.row(video_start + t0 * hw_tok),
+                        size_t(win_lat) * hw_tok * video.w * sizeof(float));
+                    // Diffusion Forcing history noise augmentation (sigma_hist = 0.03) on temporary STR pinned prefix only:
+                    // absorbs tiny autoregressive imperfections without modifying the committed global video buffer.
+                    if (is_dpb && w > 0 && ov_l > 0)
+                    {
+                        constexpr float kHistSigma = 0.03f;
+                        constexpr float kHistKeep = 1.f - kHistSigma;
+                        const size_t str_cnt = size_t(ov_l) * hw_tok * video.w;
+                        float* str_dst = active_win_video.row(active_v_base);
+                        std::vector<float> str_eps(str_cnt);
+                        win_lcm_noise.fill(str_eps.data(), str_cnt);
+                        for (size_t k = 0; k < str_cnt; k++)
+                            str_dst[k] = kHistKeep * str_dst[k] + kHistSigma * str_eps[k];
+                    }
+                    std::memcpy(win_audio_mat.row(0), audio.row(audio_start + a0),
+                        size_t(win_audio) * audio.w * sizeof(float));
+                    std::memcpy(win_audio_mat.row(win_audio), audio.row(audio_start + audio_frames + a0),
+                        size_t(win_audio) * audio.w * sizeof(float));
+                }
 
                 auto update_win_audio = [&](const ncnn::Mat& a_vel_w, int step_idx) -> bool
                 {
@@ -1866,7 +2066,7 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                             lcm_step(win_audio_mat.row(ch * win_audio + a_ov_l), a_vel_w.row(a_off + ch * win_audio + a_ov_l),
                                 size_t(new_a_rows) * audio.w, audio_sigmas[step_idx], audio_sigmas[step_idx + 1], win_lcm_noise);
                     }
-                    else if (is_dpb && w == 0 && sampler == Sampler::ResMultistep)
+                    else if (is_dpb && sampler == Sampler::ResMultistep)
                     {
                         const float a_prev = step_idx > start_step ? audio_sigmas[step_idx - 1] : 0.f;
                         ncnn::Mat a_pack(audio.w, 2 * new_a_rows), av_pack(audio.w, 2 * new_a_rows);
@@ -1899,8 +2099,10 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
 
                 int win_refine_start = start_step;
                 const int new_lat = win_lat - ov_l;
+                // Cap half-FPS I-anchor warp to at most 2 steps on DPB windows so at least 6/8 full-FPS 2nd-order steps
+                // always refine high-frequency details and prevent 16x16 patch seam accumulation across chained GOPs.
                 const int win_gop_steps = (is_dpb && codec_gop > 0 && new_lat >= 5 && (seq_end - start_step) >= 3)
-                    ? std::min(codec_gop, seq_end - start_step - 2)
+                    ? std::min(std::min(codec_gop, 2), seq_end - start_step - 2)
                     : 0;
                 if (win_gop_steps > 0)
                 {
@@ -1957,6 +2159,7 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
 
                     const int new_wa_rows = new_wa * hw_tok;
                     const size_t new_wa_cnt = size_t(new_wa_rows) * video.w;
+                    std::vector<float> wg_old_v_denoised;
                     for (int i = start_step; i < start_step + win_gop_steps; i++)
                     {
                         const float video_time = 1.f - video_sigmas[i], audio_time = 1.f - audio_sigmas[i];
@@ -1979,9 +2182,12 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
 
                         if (sampler == Sampler::Lcm)
                             lcm_step(v_dst_new, v_vel_new, new_wa_cnt, video_sigmas[i], video_sigmas[i + 1], win_lcm_noise);
+                        else if (sampler == Sampler::ResMultistep)
+                        {
+                            const float v_prev = i > start_step ? video_sigmas[i - 1] : 0.f;
+                            res_multistep_step(v_dst_new, v_vel_new, new_wa_cnt, video_sigmas[i], video_sigmas[i + 1], v_prev, wg_old_v_denoised);
+                        }
                         else
-                            // Use first-order convex Euler on autoregressive DPB continuation windows (w >= 1)
-                            // to prevent 2nd-order res_multistep high-pass contrast/shadow overshoot compounding across GOPs.
                             euler_step(v_dst_new, v_vel_new, new_wa_cnt, video_sigmas[i], video_sigmas[i + 1]);
                         if (!update_win_audio(a_vel_w, i))
                             return false;
@@ -2068,7 +2274,7 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                         lcm_step(active_win_video.row(active_v_base + ov_l * hw_tok), v_vel_w.row(v_off + ov_l * hw_tok),
                             size_t(new_v_rows) * video.w, video_sigmas[i], video_sigmas[i + 1], win_lcm_noise);
                     }
-                    else if (is_dpb && w == 0 && sampler == Sampler::ResMultistep)
+                    else if (is_dpb && sampler == Sampler::ResMultistep)
                     {
                         const float v_prev = i > win_refine_start ? video_sigmas[i - 1] : 0.f;
                         res_multistep_step(active_win_video.row(active_v_base + ov_l * hw_tok), v_vel_w.row(v_off + ov_l * hw_tok),
@@ -2076,7 +2282,6 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                     }
                     else
                     {
-                        // Autoregressive continuation windows (w >= 1) use convex Euler to prevent 2nd-order contrast burn-in.
                         euler_step(active_win_video.row(active_v_base + ov_l * hw_tok), v_vel_w.row(v_off + ov_l * hw_tok),
                             size_t(new_v_rows) * video.w, video_sigmas[i], video_sigmas[i + 1]);
                     }
@@ -2094,25 +2299,32 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                     }
                 }
 
-                // Commit newly denoised video/audio frames into the global buffer.
-                std::memcpy(video.row(video_start + (t0 + ov_l) * hw_tok), active_win_video.row(active_v_base + ov_l * hw_tok),
-                    size_t(win_lat - ov_l) * hw_tok * video.w * sizeof(float));
+                // Commit newly denoised video/audio frames into the global buffer (never overwriting committed prev-win frames).
+                std::memcpy(video.row(video_start + (t0 + commit_ov_l) * hw_tok),
+                    active_win_video.row(active_v_base + commit_ov_l * hw_tok),
+                    size_t(win_lat - commit_ov_l) * hw_tok * video.w * sizeof(float));
                 if (is_dpb)
                 {
                     if (w == 0 || beat_changed)
-                        record_latent_moments(video_start + (t0 + ov_l) * hw_tok, (win_lat - ov_l) * hw_tok);
+                        record_latent_moments(video_start + (t0 + commit_ov_l) * hw_tok, (win_lat - commit_ov_l) * hw_tok);
                     else
-                        anchor_latent_moments(video_start + (t0 + ov_l) * hw_tok, win_lat - ov_l);
+                        anchor_latent_moments(video_start + (t0 + commit_ov_l) * hw_tok, win_lat - commit_ov_l);
+                    if (idr_cut && can_roll_ltp && ltp_rows > 0)
+                    {
+                        const int idr_anchor_f = std::max(0, t0 + std::max(commit_ov_l, win_lat - 2));
+                        if (!refresh_dpb_scene_ltp(idr_anchor_f))
+                            return false;
+                    }
                 }
                 if (!has_drive_audio)
                 {
                 for (int ch = 0; ch < 2; ch++)
                 {
-                    const int dst_base = audio_start + ch * audio_frames + a0 + a_ov_l;
-                    std::memcpy(audio.row(dst_base), win_audio_mat.row(ch * win_audio + a_ov_l),
-                        size_t(win_audio - a_ov_l) * audio.w * sizeof(float));
+                    const int dst_base = audio_start + ch * audio_frames + a0 + commit_a_ov_l;
+                    std::memcpy(audio.row(dst_base), win_audio_mat.row(ch * win_audio + commit_a_ov_l),
+                        size_t(win_audio - commit_a_ov_l) * audio.w * sizeof(float));
                     // 75ms (3 audio latents) linear seam crossfade to prevent clicks.
-                    if (a_ov_l >= 3 && win_audio - a_ov_l >= 3)
+                    if (commit_a_ov_l >= 3 && win_audio - commit_a_ov_l >= 3)
                     {
                         for (int f = 0; f < 3; f++)
                         {
@@ -2132,8 +2344,38 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                     return false;
                 if (is_dpb && !checkpoint_dir.empty())
                 {
-                    if (save_dpb_checkpoint(checkpoint_dir, w, num_win, width, height, workload.frames, seed, video, audio, ltp_patch))
-                        std::fprintf(stderr, "[DPB] Checkpoint saved: win %d/%d\n", w + 1, num_win);
+                    const int save_w = std::max(w, done_w_ckpt);
+                    if (save_dpb_checkpoint(checkpoint_dir, save_w, num_win, width, height, workload.frames, seed, video, audio, ltp_patch))
+                        std::fprintf(stderr, "[DPB] Checkpoint saved: win %d/%d%s\n", w + 1, num_win, is_reroll ? " (re-rolled)" : "");
+                }
+                const int committed_lat = (w + 1 == num_win) ? latent_frames : (t0 + win_lat);
+                if (!run_stream_vae_step(committed_lat))
+                    return false;
+            }
+            if (stream_vae_enabled)
+            {
+                if (live_webm_writer.is_open())
+                {
+                    live_webm_writer.finish();
+                    std::fprintf(stderr, "[LiveWebM] Stream completed (%d clusters, %d frames, %.1f KB)\n",
+                        live_webm_writer.clusters(), live_webm_writer.written_frames(),
+                        double(live_webm_writer.committed_bytes()) / 1024.0);
+                }
+                stream_rgb_file.close();
+                models.release_sidecar_vae();
+                if (stream_vae_dec.complete())
+                {
+                    clip.streamed_rgb_path = stream_rgb_path;
+                    clip.streamed_rgb_w = width;
+                    clip.streamed_rgb_h = height;
+                    clip.streamed_rgb_frames = stream_vae_dec.decoded_frames();
+                    std::fprintf(stderr, "[StreamVAE] Completed all %d/%d chunks live during DiT (%d frames -> %s)\n",
+                        stream_vae_dec.next_chunk(), stream_vae_dec.total_chunks(), clip.streamed_rgb_frames, stream_rgb_path.c_str());
+                }
+                else
+                {
+                    std::error_code ec;
+                    std::filesystem::remove(std::filesystem::u8path(stream_rgb_path), ec);
                 }
             }
 
@@ -3052,6 +3294,15 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
                                 break;
                             pos = sep + 2;
                         }
+                        if (!clip.md_prompts.empty())
+                        {
+                            // In multi-beat mode each beat is encoded individually; don't size Text Encoder
+                            // workspace or encode the full concatenated 24-beat string (~4,500+ tokens).
+                            prompt = clip.md_prompts[0];
+                            workload.text_rows = 0;
+                            for (const auto& bp : clip.md_prompts)
+                                workload.text_rows = std::max(workload.text_rows, (int)bp.ids.size());
+                        }
                     }
                 }
                 for (const auto& block : prompt.blocks)
@@ -3249,7 +3500,11 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
             if (!sample_clip(error, models, component, item.banks[clip.bank].data, item.video_sigmas, item.audio_sigmas,
                     request.seed, item.joined, request.draft_scale, request.draft_steps, request.latent_upscaler,
                     request.sparse_attn, request.codec_skip, request.codec_gop, request.dpb_refresh_beat,
-                    request.checkpoint_dir, request.preview_dir, sampler, clip, ref_lora_ptr))
+                    request.dpb_idr_beat, request.checkpoint_dir, request.preview_dir, sampler, clip, ref_lora_ptr,
+                    request.stream_vae && request.latent_upscaler.empty() && item.clip_count == 1,
+                    request.output + ".stream.rgb",
+                    request.live_webm,
+                    request.reroll_wins))
                 return false;
         }
     }
@@ -3343,7 +3598,26 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
                 }
                 return video_ok(muxer.write_video(frame), frame_error);
             };
-            if (!clip.dwd_hidden.empty() && lora && lora->has_dwd())
+            if (!clip.streamed_rgb_path.empty())
+            {
+                clip.video.release();
+                if (!use_vsr)
+                {
+                    std::ifstream rf(std::filesystem::u8path(clip.streamed_rgb_path), std::ios::binary);
+                    ncnn::Mat f(clip.streamed_rgb_w, clip.streamed_rgb_h, (size_t)3, 3);
+                    const size_t bytes = size_t(f.w) * f.h * 3;
+                    for (int k = 0; k < clip.streamed_rgb_frames; k++)
+                    {
+                        rf.read(static_cast<char*>(f.data), std::streamsize(bytes));
+                        if (!rf || !write_frame(error, f))
+                            return false;
+                    }
+                    rf.close();
+                    std::error_code ec;
+                    std::filesystem::remove(std::filesystem::u8path(clip.streamed_rgb_path), ec);
+                }
+            }
+            else if (!clip.dwd_hidden.empty() && lora && lora->has_dwd())
             {
                 clip.video.release();
                 if (!decode_dwd_video(error, models, *lora, clip.dwd_hidden, clip.dwd_time, clip.dwd_lw, clip.dwd_lh,
@@ -3370,7 +3644,54 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
             // Chunked RelayVSR 2x: for long videos (>481 frames / >20s), process in 361-frame (15s, 25-keyframe)
             // chunks sharing 1 boundary keyframe so Wan Transformer VRAM stays strictly O(1) even for 2-3 min videos.
             constexpr size_t kVsrChunkFrames = 361;
-            if (lq_frames.size() <= 481)
+            const std::string& streamed_vsr_path = (item.clip_count == 1) ? clips[item.clip_offset].streamed_rgb_path : std::string();
+            if (!streamed_vsr_path.empty())
+            {
+                const auto& sc = clips[item.clip_offset];
+                std::ifstream rf(std::filesystem::u8path(streamed_vsr_path), std::ios::binary);
+                const size_t total_lq = size_t(sc.streamed_rgb_frames);
+                const size_t fbytes = size_t(sc.streamed_rgb_w) * sc.streamed_rgb_h * 3;
+                size_t chunk_idx = 0;
+                for (size_t pos = 0; pos < total_lq; )
+                {
+                    const size_t end = std::min(total_lq, pos + kVsrChunkFrames);
+                    std::vector<ncnn::Mat> sub_frames;
+                    sub_frames.reserve(end - pos);
+                    rf.seekg(std::streamoff(pos * fbytes), std::ios::beg);
+                    for (size_t k = pos; k < end; k++)
+                    {
+                        ncnn::Mat f(sc.streamed_rgb_w, sc.streamed_rgb_h, (size_t)3, 3);
+                        rf.read(static_cast<char*>(f.data), std::streamsize(fbytes));
+                        if (!rf)
+                        {
+                            error = "failed reading streamed LQ RGB frame for RelayVSR";
+                            return false;
+                        }
+                        sub_frames.push_back(std::move(f));
+                    }
+                    bool drop_first = (pos > 0);
+                    const auto write_hr = [&](std::string& frame_error, const ncnn::Mat& hr_frame)
+                    {
+                        if (drop_first)
+                        {
+                            drop_first = false;
+                            return true;
+                        }
+                        return video_ok(muxer.write_video(hr_frame), frame_error);
+                    };
+                    std::fprintf(stderr, "[RelayVSR Stream] Chunk %zu: frames [%zu..%zu) / %zu\n",
+                        ++chunk_idx, pos, end, total_lq);
+                    if (!run_relay_vsr_2x(error, models.device(), vsr_cfg, sub_frames, write_hr))
+                        return false;
+                    if (end >= total_lq)
+                        break;
+                    pos = end - 1;
+                }
+                rf.close();
+                std::error_code ec;
+                std::filesystem::remove(std::filesystem::u8path(streamed_vsr_path), ec);
+            }
+            else if (lq_frames.size() <= 481)
             {
                 const auto write_hr = [&](std::string& frame_error, const ncnn::Mat& hr_frame)
                 {

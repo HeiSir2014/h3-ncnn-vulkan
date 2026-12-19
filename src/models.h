@@ -35,6 +35,8 @@ public:
     const AttentionKernels* attention() const { return attention_.get(); }
     AttentionKernels* attention_mut() const { return attention_.get(); }
     ncnn::Net* prepare(std::string& error, Component component);
+    ncnn::Net* prepare_sidecar_vae(std::string& error);
+    void release_sidecar_vae();
     void release();
     void set_lora(const Lora* lora) { lora_ = lora; }
     const Lora* lora() const { return lora_; }
@@ -58,6 +60,7 @@ private:
     struct MappedWeights;
     std::unique_ptr<MappedWeights> mapped_weights_;
     std::unique_ptr<ncnn::Net> net_;
+    std::unique_ptr<ncnn::Net> sidecar_vae_net_;
 };
 
 struct ModelInput

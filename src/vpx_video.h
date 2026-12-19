@@ -68,7 +68,7 @@ public:
             vpx_codec_destroy(&codec_);
     }
 
-    int open(int width, int height, bool lossless)
+    int open(int width, int height, bool lossless, bool realtime = false)
     {
         auto* iface = vpx_codec_vp9_cx();
         vpx_codec_enc_cfg_t config {};
@@ -78,7 +78,7 @@ public:
         config.g_h = height;
         config.g_profile = lossless ? 1 : 0;
         config.g_timebase = { 1, kVideoFps };
-        config.g_threads = 4;
+        config.g_threads = realtime ? 2 : 4;
         config.g_lag_in_frames = 0;
         config.kf_min_dist = 0;
         config.kf_max_dist = 48;
@@ -88,30 +88,34 @@ public:
         if (vpx_codec_enc_init(&codec_, iface, &config, 0) != VPX_CODEC_OK)
             return VideoEncodingFailed;
         initialized_ = true;
-        if (vpx_codec_control(&codec_, VP8E_SET_CPUUSED, 5) != VPX_CODEC_OK
+        if (vpx_codec_control(&codec_, VP8E_SET_CPUUSED, realtime ? 8 : 5) != VPX_CODEC_OK
             || vpx_codec_control(&codec_, VP9E_SET_ROW_MT, 1u) != VPX_CODEC_OK
             || vpx_codec_control(&codec_, VP8E_SET_ENABLEAUTOALTREF, 0u) != VPX_CODEC_OK
             || vpx_codec_control(&codec_, VP9E_SET_COLOR_SPACE, lossless ? VPX_CS_SRGB : VPX_CS_BT_709) != VPX_CODEC_OK
             || vpx_codec_control(&codec_, VP9E_SET_COLOR_RANGE, lossless ? 1 : 0) != VPX_CODEC_OK)
             return VideoEncodingFailed;
         const auto quality = lossless ? vpx_codec_control(&codec_, VP9E_SET_LOSSLESS, 1u)
-                                      : vpx_codec_control(&codec_, VP8E_SET_CQ_LEVEL, 30u);
+                                      : vpx_codec_control(&codec_, VP8E_SET_CQ_LEVEL, realtime ? 32u : 30u);
         if (quality != VPX_CODEC_OK)
             return VideoEncodingFailed;
         image_.reset(vpx_img_alloc(nullptr, lossless ? VPX_IMG_FMT_I444 : VPX_IMG_FMT_I420, width, height, 32));
         if (!image_)
             return VideoAllocationFailed;
         lossless_ = lossless;
+        realtime_ = realtime;
         return VideoOk;
     }
 
-    template <class Write> int encode(const ncnn::Mat& rgb, int pts, const Write& write)
+    template <class Write>
+    int encode(const ncnn::Mat& rgb, int pts, const Write& write, bool force_key = false)
     {
         if (rgb.dims != 2 || rgb.w != static_cast<int>(image_->d_w) || rgb.h != static_cast<int>(image_->d_h)
             || rgb.elemsize != 3 || rgb.elempack != 3 || rgb.empty())
             return VideoInvalidFrame;
         fill_vpx_image(*image_, static_cast<const uint8_t*>(rgb.data), rgb.w, rgb.h, lossless_);
-        if (vpx_codec_encode(&codec_, image_.get(), pts, 1, 0, VPX_DL_GOOD_QUALITY) != VPX_CODEC_OK)
+        const vpx_enc_frame_flags_t flags = force_key ? VPX_EFLAG_FORCE_KF : 0;
+        const unsigned long deadline = realtime_ ? VPX_DL_REALTIME : VPX_DL_GOOD_QUALITY;
+        if (vpx_codec_encode(&codec_, image_.get(), pts, 1, flags, deadline) != VPX_CODEC_OK)
             return VideoEncodingFailed;
 
         vpx_codec_iter_t it = nullptr;
@@ -137,6 +141,7 @@ private:
     std::unique_ptr<vpx_image_t, decltype(&vpx_img_free)> image_ { nullptr, vpx_img_free };
     bool initialized_ = false;
     bool lossless_ = false;
+    bool realtime_ = false;
 };
 
 struct VpxVideoDecoder

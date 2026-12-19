@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "vae.h"
+#include "image_io.h"
 #include "vae_tiles.h"
 
 #include <algorithm>
@@ -7,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 
 namespace h3
 {
@@ -168,6 +170,148 @@ bool decode_video(std::string& error, H3ModelSet& models, ncnn::Mat& video, cons
         std::fprintf(stderr, "video VAE %d/%d\n", i + 1, chunks);
     }
     std::fprintf(stderr, "video VAE breakdown: load %.2f s, gpu %.2f s, encode %.2f s\n", vae_load_s, vae_gpu_s, vae_enc_s);
+    return true;
+}
+
+bool StreamingVideoVae::init(std::string& error, H3ModelSet& models, int latent_w, int latent_h, int total_latents)
+{
+    net_ = models.prepare_sidecar_vae(error);
+    if (!net_)
+        return false;
+    latent_w_ = latent_w;
+    latent_h_ = latent_h;
+    total_latents_ = total_latents;
+    width_ = latent_w * kSpatialScale;
+    height_ = latent_h * kSpatialScale;
+    total_chunks_ = (total_latents - kVaeTailLatents) / kVaeClipLatents;
+    next_chunk_ = 0;
+    decoded_frames_ = 0;
+    gpu_s_ = 0.0;
+    enc_s_ = 0.0;
+    previous_.release();
+    frame_.create(width_, height_, (size_t)3, 3);
+    if (frame_.empty() || total_chunks_ <= 0)
+    {
+        net_ = nullptr;
+        return false;
+    }
+    workspace_ = make_reusable_workspace(models.device());
+    return true;
+}
+
+bool StreamingVideoVae::decode_ready(std::string& error, const ncnn::Mat& video_patch, int video_start,
+    int committed_latents, const WriteFrame& write_frame, const std::string& preview_dir)
+{
+    if (!net_)
+        return true;
+    using Clock = std::chrono::steady_clock;
+    const auto horizontal = split_tiles(latent_w_), vertical = split_tiles(latent_h_);
+    const int tail_start = kVaeClipLatents * kVaeTemporalScale + kVaeHeadPadding;
+    const int clip_length = (kVaeClipLatents + kVaeTailLatents) * kVaeTemporalScale;
+    const int slice_lat = kVaeClipLatents + kVaeTailLatents;
+    const int w_tok = latent_w_ / 2, h_tok = latent_h_ / 2, hw_tok = w_tok * h_tok;
+
+    while (next_chunk_ < total_chunks_)
+    {
+        const int lat_begin = next_chunk_ * kVaeClipLatents;
+        const int lat_end = lat_begin + slice_lat;
+        const bool is_final = (next_chunk_ + 1 == total_chunks_);
+        if (is_final ? (committed_latents < total_latents_) : (committed_latents < lat_end))
+            break;
+
+        // Deep-copy & unpatchify ONLY this 6-latent-frame slice so global DPB video latents are NEVER mutated!
+        ncnn::Mat local_slice(latent_w_, latent_h_, slice_lat, kVideoLatentChannels);
+        if (local_slice.empty())
+        {
+            error = "cannot allocate streaming VAE latent slice";
+            return false;
+        }
+        for (int f = 0; f < slice_lat; f++)
+        {
+            const int src_f = std::min(lat_begin + f, total_latents_ - 1);
+            for (int ty = 0; ty < h_tok; ty++)
+            {
+                for (int tx = 0; tx < w_tok; tx++)
+                {
+                    const float* row = video_patch.row(video_start + src_f * hw_tok + ty * w_tok + tx);
+                    for (int c = 0; c < kVideoLatentChannels; c++)
+                    {
+                        float* plane = local_slice.channel(c).depth(f);
+                        const float sc = kVideoLatentStd[c], mn = kVideoLatentMean[c];
+                        plane[(ty * 2 + 0) * latent_w_ + tx * 2 + 0] = row[c * 4 + 0] * sc + mn;
+                        plane[(ty * 2 + 0) * latent_w_ + tx * 2 + 1] = row[c * 4 + 1] * sc + mn;
+                        plane[(ty * 2 + 1) * latent_w_ + tx * 2 + 0] = row[c * 4 + 2] * sc + mn;
+                        plane[(ty * 2 + 1) * latent_w_ + tx * 2 + 1] = row[c * 4 + 3] * sc + mn;
+                    }
+                }
+            }
+        }
+
+        std::vector<ncnn::Mat> tiles;
+        const auto t_gpu = Clock::now();
+        for (const auto& y : vertical)
+            for (const auto& x : horizontal)
+            {
+                ncnn::Mat tile = decode_video_tile(error, *net_, local_slice, 0, x, y, workspace_.get());
+                if (tile.empty())
+                    return false;
+                tiles.push_back(tile);
+            }
+        gpu_s_ += std::chrono::duration<double>(Clock::now() - t_gpu).count();
+
+        ncnn::Mat clip(width_, height_, clip_length, 3);
+        if (clip.empty())
+        {
+            error = "cannot allocate streaming decoded video clip";
+            return false;
+        }
+        copy_tiles(clip, horizontal, vertical, tiles, kSpatialScale);
+        const int count = kVaeClipFrames + (is_final ? kVaeTailFrames : 0);
+        for (int t = 0; t < count; t++)
+        {
+            const int offset = t < kVaeClipFrames ? t + kVaeHeadPadding : tail_start + t - kVaeClipFrames;
+            for (int c = 0; c < 3; c++)
+            {
+                const float* current = clip.channel(c).depth(offset);
+                const float* old = next_chunk_ > 0 && t < kVaeTailFrames
+                    ? static_cast<const float*>(previous_.channel(c).depth(tail_start + t))
+                    : nullptr;
+                const float weight = (float)t / kVaeTailFrames;
+                auto* dest = static_cast<unsigned char*>(frame_.data);
+                for (int p = 0; p < width_ * height_; p++)
+                {
+                    const float value = old ? old[p] * (1.f - weight) + current[p] * weight : current[p];
+                    const float rgb = value * kPixelStd[c] + kPixelMean[c];
+                    if (!std::isfinite(rgb))
+                    {
+                        error = "non-finite streaming video decoder output";
+                        return false;
+                    }
+                    dest[p * 3 + c] = (unsigned char)std::lround(std::clamp(rgb, 0.f, 1.f) * 255.f);
+                }
+            }
+            const auto t_enc = Clock::now();
+            if (!write_frame(error, frame_))
+                return false;
+            enc_s_ += std::chrono::duration<double>(Clock::now() - t_enc).count();
+            decoded_frames_++;
+        }
+        previous_ = clip;
+        next_chunk_++;
+        std::fprintf(stderr, "[StreamVAE] chunk %d/%d decoded live (%d frames, gpu=%.1fs)\n",
+            next_chunk_, total_chunks_, decoded_frames_, gpu_s_);
+
+        if (!preview_dir.empty())
+        {
+            std::error_code ec;
+            std::filesystem::create_directories(preview_dir, ec);
+            const auto tmp_p = std::filesystem::path(preview_dir) / "latest.tmp.png";
+            const auto lat_p = std::filesystem::path(preview_dir) / "latest.png";
+            std::string pe;
+            if (save_rgb_png(pe, tmp_p.string(), static_cast<const unsigned char*>(frame_.data), width_, height_))
+                std::filesystem::rename(tmp_p, lat_p, ec);
+        }
+    }
     return true;
 }
 }

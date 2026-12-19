@@ -30,6 +30,7 @@ add_executable(h3-ncnn-vulkan
     vision.cpp
     image_io.cpp
     video_io.cpp
+    live_webm.cpp
     webm_video.cpp
     matroska_input.cpp
     audio_io.cpp

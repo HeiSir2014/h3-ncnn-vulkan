@@ -73,10 +73,14 @@ struct GenerateRequest
     int md_overlap = 22;
     std::string md_blend = "pin"; // pin (default, autoregressive clean-history), dpb, warmup, or average
     bool dpb_refresh_beat = false; // refresh DPB Scene-LTP anchor on beat ("||") transitions (Dual-Slot LTP)
+    bool dpb_idr_beat = false;     // H.265/AV1 IDR clean scene cut on beat ("||") transitions (flush STR ov_l=0)
     std::string dpb_id_image;      // optional prop-free portrait/character anchor locked into DPB Slot-0 (ID-LTP)
     std::string drive_audio;       // optional WAV/WebM audio track pinned at t=1.0 to drive exact lip-sync & gestures
     std::string checkpoint_dir;    // optional directory for DPB GOP-level latent checkpoint / resume
+    std::vector<int> reroll_wins;  // optional 1-based DPB window indices to re-roll in-place from checkpoint
     std::string preview_dir;      // optional directory for 0-VAE live denoising preview PNGs
+    bool stream_vae = false;       // decode Video VAE progressively per DPB GOP alongside resident DiT
+    std::string live_webm;         // optional zero-FFmpeg live WebM Cluster stream path (implies --stream-vae)
     std::string sampler = "res_multistep"; // res_multistep (default), euler, lcm
     std::vector<float> manual_sigmas; // optional ManualSigmas (overrides scheduler & steps)
     std::string vsr_wan_path;      // optional RelayVSR 2x Wan int8_convrot .safetensors

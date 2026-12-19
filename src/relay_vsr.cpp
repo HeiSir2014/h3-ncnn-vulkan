@@ -1043,30 +1043,38 @@ bool run_wan_keyframes(std::string& error, VsrEngine& eng, const std::string& wa
         eng.record_gemm_i8(cmd, vk_act_i8, vk_act_sc, sa_o.w_i8, sa_o.w_sc, sa_o.bias, vk_norm, S_total, D, D, sa_o.has_bias, 0);
         eng.record_elem(cmd, vk_hidden, vk_norm, vk_e_blk[2], S_total, D, 1); // x += o * e[2]
 
-        // Cross-Attention: norm3(x)
-        eng.record_ln_mod(cmd, vk_hidden, vk_n3w, vk_n3b, eng.dummy_f32, eng.dummy_f32, vk_norm, S_total, D, kEps, 1);
-        eng.record_convrot_quant(cmd, vk_norm, S_total, D, vk_act_i8, vk_act_sc);
-        eng.record_gemm_i8(cmd, vk_act_i8, vk_act_sc, ca_q.w_i8, ca_q.w_sc, ca_q.bias, vk_q, S_total, D, D, ca_q.has_bias, 0);
-        eng.record_gemm_i8(cmd, vk_ctx_i8, vk_ctx_sc, ca_k.w_i8, ca_k.w_sc, ca_k.bias, vk_ck, 512, D, D, ca_k.has_bias, 0);
-        eng.record_gemm_i8(cmd, vk_ctx_i8, vk_ctx_sc, ca_v.w_i8, ca_v.w_sc, ca_v.bias, vk_cv, 512, D, D, ca_v.has_bias, 0);
-        eng.record_ln_mod(cmd, vk_q, vk_cqn, eng.dummy_f32, eng.dummy_f32, eng.dummy_f32, vk_qn, S_total, D, kEps, 2);
-        eng.record_ln_mod(cmd, vk_ck, vk_ckn, eng.dummy_f32, eng.dummy_f32, eng.dummy_f32, vk_ckn, 512, D, kEps, 2);
-        eng.record_cross_attn(cmd, vk_qn, vk_ckn, vk_cv, vk_ao, S_total, 512, NH, HD);
-        eng.record_convrot_quant(cmd, vk_ao, S_total, D, vk_act_i8, vk_act_sc);
-        eng.record_gemm_i8(cmd, vk_act_i8, vk_act_sc, ca_o.w_i8, ca_o.w_sc, ca_o.bias, vk_norm, S_total, D, D, ca_o.has_bias, 0);
-        eng.record_elem(cmd, vk_hidden, vk_norm, eng.dummy_f32, S_total, D, 0); // x += o
-
-        // FFN: modulate(x, norm2, e[3], e[4]) -> Linear(3072->14336) + GELU-tanh -> Linear(14336->3072)
-        eng.record_ln_mod(cmd, vk_hidden, eng.dummy_f32, eng.dummy_f32, vk_e_blk[3], vk_e_blk[4], vk_norm, S_total, D, kEps, 0);
-        eng.record_convrot_quant(cmd, vk_norm, S_total, D, vk_act_i8, vk_act_sc);
-        eng.record_gemm_i8(cmd, vk_act_i8, vk_act_sc, ffn0.w_i8, ffn0.w_sc, ffn0.bias, vk_ffn, S_total, FFN, D, ffn0.has_bias, 1); // GELU-tanh
-        eng.record_convrot_quant(cmd, vk_ffn, S_total, FFN, vk_act_i8, vk_act_sc);
-        eng.record_gemm_i8(cmd, vk_act_i8, vk_act_sc, ffn2.w_i8, ffn2.w_sc, ffn2.bias, vk_norm, S_total, D, FFN, ffn2.has_bias, 0);
-        eng.record_elem(cmd, vk_hidden, vk_norm, vk_e_blk[5], S_total, D, 1); // x += ffn * e[5]
-
+        // Submit Self-Attention before Cross-Attention + FFN so each GPU submission stays well under Windows 2s WDDM TDR.
         if (cmd.submit_and_wait() != 0)
         {
-            error = "RelayVSR Wan block " + std::to_string(bi) + " failed";
+            error = "RelayVSR Wan block " + std::to_string(bi) + " self-attn failed";
+            return false;
+        }
+
+        ncnn::VkCompute cmd2(eng.vkdev);
+        // Cross-Attention: norm3(x)
+        eng.record_ln_mod(cmd2, vk_hidden, vk_n3w, vk_n3b, eng.dummy_f32, eng.dummy_f32, vk_norm, S_total, D, kEps, 1);
+        eng.record_convrot_quant(cmd2, vk_norm, S_total, D, vk_act_i8, vk_act_sc);
+        eng.record_gemm_i8(cmd2, vk_act_i8, vk_act_sc, ca_q.w_i8, ca_q.w_sc, ca_q.bias, vk_q, S_total, D, D, ca_q.has_bias, 0);
+        eng.record_gemm_i8(cmd2, vk_ctx_i8, vk_ctx_sc, ca_k.w_i8, ca_k.w_sc, ca_k.bias, vk_ck, 512, D, D, ca_k.has_bias, 0);
+        eng.record_gemm_i8(cmd2, vk_ctx_i8, vk_ctx_sc, ca_v.w_i8, ca_v.w_sc, ca_v.bias, vk_cv, 512, D, D, ca_v.has_bias, 0);
+        eng.record_ln_mod(cmd2, vk_q, vk_cqn, eng.dummy_f32, eng.dummy_f32, eng.dummy_f32, vk_qn, S_total, D, kEps, 2);
+        eng.record_ln_mod(cmd2, vk_ck, vk_ckn, eng.dummy_f32, eng.dummy_f32, eng.dummy_f32, vk_ckn, 512, D, kEps, 2);
+        eng.record_cross_attn(cmd2, vk_qn, vk_ckn, vk_cv, vk_ao, S_total, 512, NH, HD);
+        eng.record_convrot_quant(cmd2, vk_ao, S_total, D, vk_act_i8, vk_act_sc);
+        eng.record_gemm_i8(cmd2, vk_act_i8, vk_act_sc, ca_o.w_i8, ca_o.w_sc, ca_o.bias, vk_norm, S_total, D, D, ca_o.has_bias, 0);
+        eng.record_elem(cmd2, vk_hidden, vk_norm, eng.dummy_f32, S_total, D, 0); // x += o
+
+        // FFN: modulate(x, norm2, e[3], e[4]) -> Linear(3072->14336) + GELU-tanh -> Linear(14336->3072)
+        eng.record_ln_mod(cmd2, vk_hidden, eng.dummy_f32, eng.dummy_f32, vk_e_blk[3], vk_e_blk[4], vk_norm, S_total, D, kEps, 0);
+        eng.record_convrot_quant(cmd2, vk_norm, S_total, D, vk_act_i8, vk_act_sc);
+        eng.record_gemm_i8(cmd2, vk_act_i8, vk_act_sc, ffn0.w_i8, ffn0.w_sc, ffn0.bias, vk_ffn, S_total, FFN, D, ffn0.has_bias, 1); // GELU-tanh
+        eng.record_convrot_quant(cmd2, vk_ffn, S_total, FFN, vk_act_i8, vk_act_sc);
+        eng.record_gemm_i8(cmd2, vk_act_i8, vk_act_sc, ffn2.w_i8, ffn2.w_sc, ffn2.bias, vk_norm, S_total, D, FFN, ffn2.has_bias, 0);
+        eng.record_elem(cmd2, vk_hidden, vk_norm, vk_e_blk[5], S_total, D, 1); // x += ffn * e[5]
+
+        if (cmd2.submit_and_wait() != 0)
+        {
+            error = "RelayVSR Wan block " + std::to_string(bi) + " ffn failed";
             return false;
         }
     }
