@@ -43,6 +43,8 @@ namespace
 {
 using Clock = std::chrono::steady_clock;
 
+constexpr float kDpbPrefixNoiseAug = 0.08f;
+
 struct BeatSpec
 {
     float seconds = 0.f;
@@ -1775,7 +1777,7 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                     }
                     gain[c] = g;
                     shift[c] = ref_ch_mean[c] - cur_mean[c];
-                    // HEVC SAO-style one-sided HF cap: never amplify HF, only damp excess overshoot above 1.02x ref
+                    // HEVC SAO-style one-sided HF cap: never amplify latent HF (avoids 32x32 patch ringing), only damp overshoot > 1.02x ref
                     const float hf_limit = kHfCap * ref_hf_std[c];
                     hf_gain[c] = (cur_hf_std[c] > hf_limit) ? std::max(0.90f, hf_limit / cur_hf_std[c]) : 1.f;
                 }
@@ -1901,10 +1903,10 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                 const int a_ov_l = idr_cut ? 0 : commit_a_ov_l;
                 if (beat_changed)
                     beat_start_win = w;
-                // AV1 GOLDEN_FRAME rolling LTP refresh policy (prevents stale frame-0 rubber-band pull-back):
-                // Refresh Scene-LTP on beat transitions AND periodically every GF_INTERVAL = 2 GOPs from the recent
-                // frontier frame (win_lat - 2). Skip pre-window refresh on IDR cuts (refreshed after IDR window finishes).
-                const bool can_roll_ltp = dual_ltp || clip.dpb_id_latent.empty();
+                // AV1 GOLDEN_FRAME rolling LTP refresh policy (Dual-Slot only):
+                // Slot-0 (ID/First-Image/Frame-0 anchor) must remain immutable so long takes never degrade into
+                // a generational-loss photocopy loop; only Slot-1 Scene-LTP rolls in Dual-Slot mode.
+                const bool can_roll_ltp = dual_ltp;
                 const bool gf_refresh = !idr_cut && can_roll_ltp && (beat_changed || (w % 2 == 0));
                 if (is_dpb && w > 0 && gf_refresh && ltp_rows > 0)
                 {
@@ -1965,11 +1967,12 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                     for (int i = start_step; i < seq_end; i++)
                     {
                         const float video_time = 1.f - video_sigmas[i], audio_time = 1.f - audio_sigmas[i];
+                        const float bank_pin_t = is_dpb ? pinned_video_timestep(kDpbPrefixNoiseAug, video_sigmas[i]) : -1.f;
                         const bool capture_dwd = (!is_warmup) && (i + 1 == total_steps) && want_dwd;
                         ncnn::Mat v_vel_w, a_vel_w, hidden_w;
                         if (!win0_transformer.predict(error, win0_video, win_audio_mat, beat_text, i, video_time, audio_time,
                                 v_vel_w, a_vel_w, capture_dwd ? &hidden_w : nullptr, 0,
-                                has_drive_audio ? win_audio : 0, has_drive_audio))
+                                has_drive_audio ? win_audio : 0, is_dpb || has_drive_audio, bank_pin_t))
                             return false;
                         const int v_off = v_vel_w.h - win_lat * hw_tok;
                         step_update(win0_video.row(video_start), v_vel_w.row(v_off),
@@ -2026,6 +2029,8 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                         std::memcpy(active_win_video.row(0), ltp_patch.data, size_t(ltp_rows) * video.w * sizeof(float));
                     }
                 }
+                std::vector<float> str_clean, str_eps;
+                const bool use_str_aug = is_dpb && w > 0 && ov_l > 0 && !idr_cut;
                 if (idr_cut)
                 {
                     // H.265/AV1 IDR Clean Scene Cut: fresh Gaussian noise for entire window (ov_l=0, zero morphing!)
@@ -2048,24 +2053,34 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                 {
                     std::memcpy(active_win_video.row(active_v_base), video.row(video_start + t0 * hw_tok),
                         size_t(win_lat) * hw_tok * video.w * sizeof(float));
-                    // Diffusion Forcing history noise augmentation (sigma_hist = 0.03) on temporary STR pinned prefix only:
-                    // absorbs tiny autoregressive imperfections without modifying the committed global video buffer.
-                    if (is_dpb && w > 0 && ov_l > 0)
+                    // Asymmetric Diffusion Forcing prefix noise augmentation (tela-matched):
+                    // Preserve clean STR prefix + fixed per-window Gaussian noise; each step applies
+                    // x_pin = t_pin * clean + (1 - t_pin) * eps AND matches DiT AdaLN timestep = t_pin,
+                    // while Slot-0 LTP remains razor-sharp at t = kConditionTime (0.999).
+                    if (use_str_aug)
                     {
-                        constexpr float kHistSigma = 0.03f;
-                        constexpr float kHistKeep = 1.f - kHistSigma;
                         const size_t str_cnt = size_t(ov_l) * hw_tok * video.w;
-                        float* str_dst = active_win_video.row(active_v_base);
-                        std::vector<float> str_eps(str_cnt);
+                        str_clean.assign(active_win_video.row(active_v_base), active_win_video.row(active_v_base) + str_cnt);
+                        str_eps.resize(str_cnt);
                         win_lcm_noise.fill(str_eps.data(), str_cnt);
-                        for (size_t k = 0; k < str_cnt; k++)
-                            str_dst[k] = kHistKeep * str_dst[k] + kHistSigma * str_eps[k];
                     }
                     std::memcpy(win_audio_mat.row(0), audio.row(audio_start + a0),
                         size_t(win_audio) * audio.w * sizeof(float));
                     std::memcpy(win_audio_mat.row(win_audio), audio.row(audio_start + audio_frames + a0),
                         size_t(win_audio) * audio.w * sizeof(float));
                 }
+                auto apply_str_prefix_aug = [&](float* dst, float sigma_v) -> float
+                {
+                    const float pin_t = is_dpb ? pinned_video_timestep(kDpbPrefixNoiseAug, sigma_v) : -1.f;
+                    if (use_str_aug && dst)
+                    {
+                        const float s_pin = 1.f - pin_t;
+                        const size_t str_cnt = str_clean.size();
+                        for (size_t k = 0; k < str_cnt; k++)
+                            dst[k] = pin_t * str_clean[k] + s_pin * str_eps[k];
+                    }
+                    return pin_t;
+                };
 
                 auto update_win_audio = [&](const ncnn::Mat& a_vel_w, int step_idx) -> bool
                 {
@@ -2176,10 +2191,11 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                     for (int i = start_step; i < start_step + win_gop_steps; i++)
                     {
                         const float video_time = 1.f - video_sigmas[i], audio_time = 1.f - audio_sigmas[i];
+                        const float pin_t = apply_str_prefix_aug(wg_video.row(active_v_base), video_sigmas[i]);
                         ncnn::Mat wg_v_vel, a_vel_w;
                         if (!transformer.predict_packed(error, wg_layout, wg_video, win_audio_mat, beat_text, i,
                                 video_time, audio_time, wg_v_vel, a_vel_w, ov_l * hw_tok,
-                                has_drive_audio ? win_audio : a_ov_l, true))
+                                has_drive_audio ? win_audio : a_ov_l, true, pin_t))
                             return false;
                         const int v_off = wg_v_vel.h - wa_rows;
                         const float* v_vel_new = wg_v_vel.row(v_off + ov_l * hw_tok);
@@ -2254,6 +2270,7 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                 for (int i = win_refine_start; i < seq_end; i++)
                 {
                     const float video_time = 1.f - video_sigmas[i], audio_time = 1.f - audio_sigmas[i];
+                    const float pin_t = apply_str_prefix_aug(active_win_video.row(active_v_base), video_sigmas[i]);
                     const bool capture_dwd = (!is_warmup) && (i + 1 == total_steps) && want_dwd;
                     const bool is_refresh = (i == gop_refresh_step);
                     const bool use_ctu_step = gop_ctu.active && (i >= win_refine_start + 2) && (i + 1 < seq_end) && !is_refresh && !capture_dwd;
@@ -2264,7 +2281,7 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                         if (!gop_ctu.pack_video(active_win_video, packed_v)
                             || !transformer.predict_packed(error, gop_ctu.layout, packed_v, win_audio_mat, beat_text, i,
                                 video_time, audio_time, packed_v_vel, a_vel_w, ov_l * hw_tok,
-                                has_drive_audio ? win_audio : a_ov_l, true)
+                                has_drive_audio ? win_audio : a_ov_l, true, pin_t)
                             || !gop_ctu.unpack_velocity(packed_v_vel, v_vel_w))
                             return false;
                     }
@@ -2272,7 +2289,7 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                     {
                         if (!transformer.predict(error, active_win_video, win_audio_mat, beat_text, i, video_time, audio_time,
                                 v_vel_w, a_vel_w, capture_dwd ? &hidden_w : nullptr, ov_l * hw_tok,
-                                has_drive_audio ? win_audio : a_ov_l, true))
+                                has_drive_audio ? win_audio : a_ov_l, true, pin_t))
                             return false;
                         if (gop_can_ctu && (i == win_refine_start + 1 || is_refresh))
                             gop_ctu.build(transformer.layout(), active_win_video, v_vel_w, video_sigmas[i],
@@ -2695,8 +2712,9 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                             x0_ptr[k] = x_ptr[k] + sigma * v_vel[k];
 
                         ncnn::Mat c_x0 = unpatchify_video(c_x0_patch, 0, c_lw, c_lh, latent_frames);
-                        ncnn::Mat full_x0;
-                        if (c_x0.empty() || !spectral_expand_and_align(c_x0, spectral_eps_dct, full_x0, 0.f, spectral_plan->grow_ratio))
+                        // Spatial bilinear resize avoids zero-padded 2D-DCT Gibbs ringing (double-edge halos) on clean x0_hat.
+                        ncnn::Mat full_x0 = c_x0.empty() ? ncnn::Mat() : resize_video_latent(c_x0, latent_w, latent_h);
+                        if (full_x0.empty())
                         {
                             error = "cannot expand spectral LCM x0 latent";
                             return false;
@@ -3087,7 +3105,7 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
         std::vector<float> video_sigmas;
         std::vector<float> audio_sigmas;
         SpectralPlan spectral_plan;
-        std::array<Bank, 4> banks;
+        std::array<Bank, 8> banks;
     };
 
     constexpr float default_video_shift = 12.f;
@@ -3282,6 +3300,7 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
             workload.pi_modulations = item.pi_steps != 0;
             bool has_video = bake_only && (config.bake_modulations & 1);
             bool has_audio = bake_only && (config.bake_modulations & 2);
+            bool has_dpb_pin_aug = false;
             if (!bake_only)
             {
                 if (item.joined)
@@ -3379,6 +3398,7 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
                     {
                         has_video = true;
                         has_audio = true;
+                        has_dpb_pin_aug = (clip.md_blend == "dpb");
                     }
                     if (clip_request.prompt.find("||") != std::string::npos)
                     {
@@ -3496,18 +3516,21 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
                     item.width / kSpatialScale, item.height / kSpatialScale,
                     item.steps - 1, is_lcm, item.video_sigmas);
             }
-            clip.bank = int(has_video) + 2 * int(has_audio);
+            clip.bank = int(has_video) + 2 * int(has_audio) + 4 * int(has_dpb_pin_aug);
             auto& bank = item.banks[clip.bank];
             if (bank.schedule.empty())
             {
                 for (int step = 0; step + 1 < item.steps; step++)
+                {
+                    const float pin_t = has_dpb_pin_aug ? pinned_video_timestep(kDpbPrefixNoiseAug, item.video_sigmas[step]) : -1.f;
                     bank.schedule.push_back(
-                        modulation_times(1.f - item.video_sigmas[step], 1.f - item.audio_sigmas[step], has_video, has_audio));
+                        modulation_times(1.f - item.video_sigmas[step], 1.f - item.audio_sigmas[step], has_video, has_audio, pin_t));
+                }
 
                 const bool spectral_shifted = item.spectral_plan.active && (request.sampler != "lcm");
-                const bool base_schedule = !spectral_shifted && !item.pi_steps && video_shift == default_video_shift
+                const bool base_schedule = !has_dpb_pin_aug && !spectral_shifted && !item.pi_steps && video_shift == default_video_shift
                     && (!lora || (!lora->simple_schedule() && lora->modulation_key().empty()));
-                const bool pi_schedule = !spectral_shifted && (item.pi_steps == 2 || item.pi_steps == 4) && item.steps == item.pi_steps + 1
+                const bool pi_schedule = !has_dpb_pin_aug && !spectral_shifted && (item.pi_steps == 2 || item.pi_steps == 4) && item.steps == item.pi_steps + 1
                     && video_shift == default_video_shift && !has_audio;
                 bank.preset = base_schedule || pi_schedule ? clip.bank : -1;
                 if (!bank.data.prepare(error, models, reference, bank.schedule, bank.preset,

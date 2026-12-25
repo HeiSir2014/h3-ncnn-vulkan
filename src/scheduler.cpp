@@ -51,11 +51,24 @@ void GaussianNoise::fill(float* values, size_t count)
     }
 }
 
-std::vector<float> modulation_times(float video, float audio, bool reference_video, bool reference_audio)
+float pinned_video_timestep(float prefix_noise_aug, float sigma_v)
+{
+    const float sv = std::max(sigma_v, 1e-6f);
+    const float t_v = 1.f - sv;
+    if (!(prefix_noise_aug > 0.f))
+        return std::max(t_v, kConditionTime);
+    const float sigma_pin = std::min(prefix_noise_aug, sv);
+    return std::max(t_v, std::min(kConditionTime, 1.f - sigma_pin));
+}
+
+std::vector<float> modulation_times(float video, float audio, bool reference_video, bool reference_audio,
+    float pin_video_time)
 {
     std::vector<float> times = { video, audio };
     if (reference_video)
         times.push_back(std::max(video, kConditionTime));
+    if (pin_video_time >= 0.f)
+        times.push_back(pin_video_time);
     if (reference_audio)
         times.push_back(1.f);
     std::sort(times.begin(), times.end());

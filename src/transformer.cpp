@@ -73,14 +73,18 @@ Transformer::Transformer(H3ModelSet& models, Component component, const Transfor
 
 bool Transformer::predict(std::string& error, const ncnn::Mat& video, const ncnn::Mat& audio, const ncnn::Mat& text,
     int step, float video_time, float audio_time, ncnn::Mat& video_velocity, ncnn::Mat& audio_velocity,
-    ncnn::Mat* final_hidden, int pin_video_rows, int pin_audio_frames, bool bank_has_pin)
+    ncnn::Mat* final_hidden, int pin_video_rows, int pin_audio_frames, bool bank_has_pin, float pin_video_time)
 {
     const int count = (int)layout_.tags.size();
     const int audio_start = layout_.text_rows + layout_.video_rows;
-    const int clean_video_rows = layout_.condition_video_rows + std::max(0, pin_video_rows);
+    const int pin_v = std::max(0, pin_video_rows);
+    const int clean_video_rows = layout_.condition_video_rows + pin_v;
+    const float cond_t = std::max(video_time, kConditionTime);
+    const float str_t = (pin_video_time >= 0.f) ? pin_video_time : cond_t;
     std::vector<float> row_times(count, video_time);
-    std::fill_n(
-        row_times.begin() + layout_.text_rows, clean_video_rows, std::max(video_time, kConditionTime));
+    std::fill_n(row_times.begin() + layout_.text_rows, layout_.condition_video_rows, cond_t);
+    if (pin_v > 0)
+        std::fill_n(row_times.begin() + layout_.text_rows + layout_.condition_video_rows, pin_v, str_t);
     std::fill(row_times.begin() + audio_start, row_times.end(), audio_time);
     std::fill_n(row_times.begin() + audio_start, layout_.condition_audio_rows, 1.f);
     if (pin_audio_frames > 0)
@@ -92,7 +96,7 @@ bool Transformer::predict(std::string& error, const ncnn::Mat& video, const ncnn
         std::fill_n(row_times.begin() + gen_audio_start + gen_audio_per_ch, pin_a, 1.f);
     }
     const auto times = modulation_times(video_time, audio_time, clean_video_rows != 0 || bank_has_pin,
-        layout_.condition_audio_rows != 0 || pin_audio_frames > 0 || bank_has_pin);
+        layout_.condition_audio_rows != 0 || pin_audio_frames > 0 || bank_has_pin, pin_video_time);
     const int time_count = (int)times.size();
     ncnn::Mat selector(time_count, count), adaln(time_count * 3, count);
     if (selector.empty() || adaln.empty() || cos_.empty() || sin_.empty())
@@ -180,13 +184,14 @@ bool Transformer::predict(std::string& error, const ncnn::Mat& video, const ncnn
     const auto* net = models_.prepare(error, component_);
     if (auto* rt = models_.attention_runtime())
     {
-        rt->sparse_text_rows = layout_.text_rows + layout_.condition_video_rows;
-        rt->sparse_video_rows = std::max(0, layout_.video_rows - layout_.condition_video_rows);
+        const int gen_video_rows = std::max(0, layout_.video_rows - layout_.condition_video_rows);
+        rt->sparse_text_rows = layout_.text_rows + clean_video_rows;
+        rt->sparse_video_rows = std::max(0, layout_.video_rows - clean_video_rows);
         rt->sparse_frame_tokens = layout_.frame_tokens;
         // Keep step 0 100% dense to lock global temporal coherence across all beats,
         // then activate Spark dynamic Top-K (or Radial block-sparse) on refinement steps >= 1.
         rt->sparse_window = (step == 0) ? 0 : sparse_window_;
-        rt->spark_topk = (step == 0 || rt->sparse_video_rows < 6144) ? 0.f : spark_topk_;
+        rt->spark_topk = (step == 0 || gen_video_rows < 6144) ? 0.f : spark_topk_;
     }
     std::vector<const char*> output_names;
     if (final_hidden)
@@ -237,7 +242,8 @@ bool Transformer::predict(std::string& error, const ncnn::Mat& video, const ncnn
 
 bool Transformer::predict_packed(std::string& error, const TransformerLayout& packed_layout, const ncnn::Mat& video,
     const ncnn::Mat& audio, const ncnn::Mat& text, int step, float video_time, float audio_time,
-    ncnn::Mat& video_velocity, ncnn::Mat& audio_velocity, int pin_video_rows, int pin_audio_frames, bool bank_has_pin)
+    ncnn::Mat& video_velocity, ncnn::Mat& audio_velocity, int pin_video_rows, int pin_audio_frames, bool bank_has_pin,
+    float pin_video_time)
 {
     const int count = (int)packed_layout.tags.size();
     ncnn::Mat cos_p(96, count, 1), sin_p(96, count, 1);
@@ -282,9 +288,14 @@ bool Transformer::predict_packed(std::string& error, const TransformerLayout& pa
     }
 
     const int audio_start = packed_layout.text_rows + packed_layout.video_rows;
-    const int clean_video_rows = packed_layout.condition_video_rows + std::max(0, pin_video_rows);
+    const int pin_v = std::max(0, pin_video_rows);
+    const int clean_video_rows = packed_layout.condition_video_rows + pin_v;
+    const float cond_t = std::max(video_time, kConditionTime);
+    const float str_t = (pin_video_time >= 0.f) ? pin_video_time : cond_t;
     std::vector<float> row_times(count, video_time);
-    std::fill_n(row_times.begin() + packed_layout.text_rows, clean_video_rows, std::max(video_time, kConditionTime));
+    std::fill_n(row_times.begin() + packed_layout.text_rows, packed_layout.condition_video_rows, cond_t);
+    if (pin_v > 0)
+        std::fill_n(row_times.begin() + packed_layout.text_rows + packed_layout.condition_video_rows, pin_v, str_t);
     std::fill(row_times.begin() + audio_start, row_times.end(), audio_time);
     std::fill_n(row_times.begin() + audio_start, packed_layout.condition_audio_rows, 1.f);
     if (pin_audio_frames > 0)
@@ -296,7 +307,7 @@ bool Transformer::predict_packed(std::string& error, const TransformerLayout& pa
         std::fill_n(row_times.begin() + gen_audio_start + gen_audio_per_ch, pin_a, 1.f);
     }
     const auto times = modulation_times(video_time, audio_time, clean_video_rows != 0 || bank_has_pin,
-        packed_layout.condition_audio_rows != 0 || pin_audio_frames > 0 || bank_has_pin);
+        packed_layout.condition_audio_rows != 0 || pin_audio_frames > 0 || bank_has_pin, pin_video_time);
     const int time_count = (int)times.size();
     ncnn::Mat selector(time_count, count), adaln(time_count * 3, count);
     if (selector.empty() || adaln.empty())
@@ -323,11 +334,12 @@ bool Transformer::predict_packed(std::string& error, const TransformerLayout& pa
     const auto* net = models_.prepare(error, component_);
     if (auto* rt = models_.attention_runtime())
     {
-        rt->sparse_text_rows = packed_layout.text_rows + packed_layout.condition_video_rows;
-        rt->sparse_video_rows = std::max(0, packed_layout.video_rows - packed_layout.condition_video_rows);
+        const int gen_video_rows = std::max(0, packed_layout.video_rows - packed_layout.condition_video_rows);
+        rt->sparse_text_rows = packed_layout.text_rows + clean_video_rows;
+        rt->sparse_video_rows = std::max(0, packed_layout.video_rows - clean_video_rows);
         rt->sparse_frame_tokens = 0;
         rt->sparse_window = 0; // Packed tokens are irregular for fixed radial windows; Spark routes by content!
-        rt->spark_topk = (step == 0 || rt->sparse_video_rows < 6144) ? 0.f : spark_topk_;
+        rt->spark_topk = (step == 0 || gen_video_rows < 6144) ? 0.f : spark_topk_;
     }
     std::vector<const char*> output_names = { "video_velocity", "audio_velocity" };
     std::vector<ncnn::Mat> outputs;

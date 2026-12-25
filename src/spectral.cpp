@@ -106,7 +106,11 @@ SpectralPlan make_spectral_plan(const std::string& mode, int full_lw, int full_l
 
     const bool speed = (mode == "speed");
     const double scale = speed ? 0.62 : 0.70;
-    const int coarse_steps = speed ? std::max(1, total_steps - 2) : std::max(1, total_steps / 2);
+    // Distilled low-step LCM trajectories commit fine structure early (by sigma ~0.80),
+    // so transition to full resolution earlier (2/6 steps for 'on', 3/6 for 'speed').
+    const int coarse_steps = is_lcm
+        ? (speed ? std::max(1, total_steps / 2) : std::min(2, std::max(1, total_steps / 3)))
+        : (speed ? std::max(1, total_steps - 2) : std::max(1, total_steps / 2));
     if (coarse_steps >= total_steps)
         return plan;
 
