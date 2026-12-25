@@ -3,6 +3,7 @@
 #include "attention_tiles.h"
 #include "h3_config.h"
 #include "quant_gemm.h"
+#include "vk_runtime.h"
 #include "layer/rmsnorm.h"
 
 #include <command.h>
@@ -50,7 +51,7 @@ layout (push_constant) uniform parameter
 } p;
 
 shared float s_x[128];
-shared float s_sq[8];
+shared float s_sq[16]; // supports subgroup_size down to 8 (NVIDIA/AMD/Intel/Mali/Adreno)
 
 void main()
 {
@@ -99,6 +100,181 @@ void main()
     }
 
     buffer_st1(dst_data, h * p.dst_cstep + t * 128 + d, afp(out_val));
+}
+)GLSL";
+
+// Fused RMSNorm(128, gamma) + RoPE(96) + per-16-row symmetric INT8 Quantize for Q:
+// Eliminates intermediate BF16 q_g buffer and separate sage_quant(Q) dispatch!
+// Local size: (128, 1, 1), Grid: (num_q_blocks, G, 1).
+static const char* k_hg_prep_q_i8_shader = R"GLSL(
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifdef HG_SRC_PACK4
+layout (binding = 0) readonly buffer src_blob { sfpvec4 src_data[]; };
+#else
+layout (binding = 0) readonly buffer src_blob { sfp src_data[]; };
+#endif
+layout (binding = 1) readonly buffer gamma_blob { float gamma_data[]; };
+layout (binding = 2) readonly buffer cos_blob { sfp cos_data[]; };
+layout (binding = 3) readonly buffer sin_blob { sfp sin_data[]; };
+layout (binding = 4) writeonly buffer dst_i8_blob { uvec4 dst_i8_data[]; };
+layout (binding = 5) writeonly buffer scale_blob { float scale_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int T;
+    int G;
+    int num_q_blocks;
+    int dst_cstep_v4;
+    int cos_w;
+    float eps;
+} p;
+
+shared float s_q[16 * 128];
+shared float s_row[128];
+shared float s_sq[16]; // supports subgroup_size down to 8 (NVIDIA/AMD/Intel/Mali/Adreno)
+
+void main()
+{
+    const int d = int(gl_LocalInvocationID.x);
+    const int blk = int(gl_WorkGroupID.x);
+    const int h = int(gl_WorkGroupID.y);
+    if (blk >= p.num_q_blocks || h >= p.G)
+        return;
+
+    const float gamma = gamma_data[d];
+    const int col = h * 128 + d;
+    float local_max = 0.0;
+
+    for (int r = 0; r < 16; r++)
+    {
+        const int t = blk * 16 + r;
+        float out_val = 0.0;
+        if (t < p.T)
+        {
+#ifdef HG_SRC_PACK4
+            const int tb = t >> 2;
+            const int lane4 = t & 3;
+            const vec4 v4 = vec4(buffer_ld4(src_data, tb * (p.G * 128) + col));
+            const float x = (lane4 == 0) ? v4.x : ((lane4 == 1) ? v4.y : ((lane4 == 2) ? v4.z : v4.w));
+#else
+            const float x = float(buffer_ld1(src_data, t * (p.G * 128) + col));
+#endif
+            const float sq = subgroupAdd(x * x);
+            if (gl_SubgroupInvocationID == 0)
+                s_sq[gl_SubgroupID] = sq;
+            barrier();
+
+            float sum_sq = 0.0;
+            for (uint i = 0; i < gl_NumSubgroups; ++i)
+                sum_sq += s_sq[i];
+            const float inv_rms = inversesqrt(sum_sq * (1.0 / 128.0) + p.eps);
+            s_row[d] = x * inv_rms * gamma;
+            barrier();
+
+            out_val = s_row[d];
+            if (d < 48)
+            {
+                const float c = float(buffer_ld1(cos_data, t * p.cos_w + d));
+                const float s = float(buffer_ld1(sin_data, t * p.cos_w + d));
+                out_val = s_row[d] * c - s_row[d + 48] * s;
+            }
+            else if (d < 96)
+            {
+                const int dp = d - 48;
+                const int c_col = (p.cos_w == 96) ? d : dp;
+                const float c = float(buffer_ld1(cos_data, t * p.cos_w + c_col));
+                const float s = float(buffer_ld1(sin_data, t * p.cos_w + c_col));
+                out_val = s_row[d] * c + s_row[dp] * s;
+            }
+            local_max = max(local_max, abs(out_val));
+        }
+        s_q[r * 128 + d] = out_val;
+    }
+
+    const float sg_m = subgroupMax(local_max);
+    if (gl_SubgroupInvocationID == 0)
+        s_sq[gl_SubgroupID] = sg_m;
+    barrier();
+
+    float block_max = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; ++i)
+        block_max = max(block_max, s_sq[i]);
+    const float safe_max = max(block_max, 1e-6);
+    const float inv_max = 1.0 / safe_max;
+    if (d == 0)
+        scale_data[h * p.num_q_blocks + blk] = safe_max * (1.0 / 127.0);
+
+    const int local_row = d >> 3;
+    const int chunk = d & 7;
+    const int gm = blk * 16 + local_row;
+    uvec4 packed = uvec4(0u);
+    if (gm < p.T)
+    {
+        const int b = local_row * 128 + chunk * 16;
+        packed.x = packSnorm4x8(vec4(s_q[b + 0],  s_q[b + 1],  s_q[b + 2],  s_q[b + 3])  * inv_max);
+        packed.y = packSnorm4x8(vec4(s_q[b + 4],  s_q[b + 5],  s_q[b + 6],  s_q[b + 7])  * inv_max);
+        packed.z = packSnorm4x8(vec4(s_q[b + 8],  s_q[b + 9],  s_q[b + 10], s_q[b + 11]) * inv_max);
+        packed.w = packSnorm4x8(vec4(s_q[b + 12], s_q[b + 13], s_q[b + 14], s_q[b + 15]) * inv_max);
+    }
+    dst_i8_data[h * p.dst_cstep_v4 + gm * 8 + chunk] = packed;
+}
+)GLSL";
+
+// Fused HeadPermute + BF16->FP16 for V: [G*128, T] (pack1 or pack4) -> [16 uvec4 (128 fp16), T, G]
+// Eliminates intermediate BF16 v_g buffer and separate sage_v_fp16 dispatch!
+// Local size: (128, 1, 1), Grid: (ceil(T/8), G, 1).
+static const char* k_hg_prep_v_f16_shader = R"GLSL(
+#version 450
+
+#ifdef HG_SRC_PACK4
+layout (binding = 0) readonly buffer src_blob { sfpvec4 src_data[]; };
+#else
+layout (binding = 0) readonly buffer src_blob { sfp src_data[]; };
+#endif
+layout (binding = 1) writeonly buffer dst_blob { uvec4 dst_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int T;
+    int G;
+    int dst_cstep_v4;
+} p;
+
+void main()
+{
+    const int tid = int(gl_LocalInvocationID.x);
+    const int local_r = tid >> 4; // 0..7
+    const int chunk = tid & 15;   // 0..15 (each chunk = 8 dims -> 1 uvec4 of 8 fp16)
+    const int t = int(gl_WorkGroupID.x) * 8 + local_r;
+    const int h = int(gl_WorkGroupID.y);
+    if (t >= p.T || h >= p.G)
+        return;
+
+    const int col0 = h * 128 + chunk * 8;
+    float v[8];
+#ifdef HG_SRC_PACK4
+    const int tb = t >> 2;
+    const int lane4 = t & 3;
+    const int row_off = tb * (p.G * 128) + col0;
+    for (int i = 0; i < 8; i++)
+    {
+        const vec4 v4 = vec4(buffer_ld4(src_data, row_off + i));
+        const float x = (lane4 == 0) ? v4.x : ((lane4 == 1) ? v4.y : ((lane4 == 2) ? v4.z : v4.w));
+        v[i] = clamp(x, -65000.0, 65000.0);
+    }
+#else
+    const int row_off = t * (p.G * 128) + col0;
+    for (int i = 0; i < 8; i++)
+        v[i] = clamp(float(buffer_ld1(src_data, row_off + i)), -65000.0, 65000.0);
+#endif
+    dst_data[h * p.dst_cstep_v4 + t * 16 + chunk] = uvec4(
+        packHalf2x16(vec2(v[0], v[1])),
+        packHalf2x16(vec2(v[2], v[3])),
+        packHalf2x16(vec2(v[4], v[5])),
+        packHalf2x16(vec2(v[6], v[7]))
+    );
 }
 )GLSL";
 
@@ -196,27 +372,20 @@ struct HeadGroupContext
     AttentionKernels* kernels = nullptr;
 };
 
-static std::mutex g_hg_pipe_mu;
-static std::unordered_map<std::string, ncnn::Pipeline*> g_hg_pipe_cache;
-
 static int compile_hg_pipeline(const ncnn::VulkanDevice* vkdev, const ncnn::Option& opt, const char* glsl,
     const std::string& defs, int local_x, ncnn::Pipeline*& out_pipe)
 {
     char key_buf[160];
-    std::snprintf(key_buf, sizeof(key_buf), "%p|%p|%d|%d|%d|%d|%d|%s",
-        (const void*)vkdev, (const void*)glsl,
+    std::snprintf(key_buf, sizeof(key_buf), "hg:%p|%d|%d|%d|%d|%d|%s",
+        (const void*)glsl,
         int(opt.use_bf16_storage), int(opt.use_bf16_packed),
         int(opt.use_fp16_storage), int(opt.use_fp16_packed), local_x, defs.c_str());
     const std::string cache_key(key_buf);
 
+    if (auto* cached = vk_pipeline_cache_find(vkdev, cache_key))
     {
-        std::lock_guard<std::mutex> lock(g_hg_pipe_mu);
-        auto it = g_hg_pipe_cache.find(cache_key);
-        if (it != g_hg_pipe_cache.end())
-        {
-            out_pipe = it->second;
-            return 0;
-        }
+        out_pipe = cached;
+        return 0;
     }
 
     std::string full_src(glsl);
@@ -232,23 +401,12 @@ static int compile_hg_pipeline(const ncnn::VulkanDevice* vkdev, const ncnn::Opti
     if (ncnn::compile_spirv_module(full_src.c_str(), opt, spirv) != 0)
         return -1;
 
-    auto* pipe = new ncnn::Pipeline(vkdev);
+    auto pipe = std::make_unique<ncnn::Pipeline>(vkdev);
     pipe->set_local_size_xyz(local_x, 1, 1);
     if (pipe->create(spirv.data(), spirv.size() * 4, std::vector<ncnn::vk_specialization_type>()) != 0)
-    {
-        delete pipe;
         return -1;
-    }
-    {
-        std::lock_guard<std::mutex> lock(g_hg_pipe_mu);
-        auto [it, inserted] = g_hg_pipe_cache.emplace(cache_key, pipe);
-        if (!inserted)
-        {
-            delete pipe;
-            pipe = it->second;
-        }
-    }
-    out_pipe = pipe;
+
+    out_pipe = vk_pipeline_cache_store(vkdev, cache_key, std::move(pipe));
     return 0;
 }
 
@@ -298,10 +456,19 @@ public:
         v_gemm_ = static_cast<const qwenimage::QuantGemm*>(layers[v_gemm_idx_]);
         q_norm_ = static_cast<const ncnn::RMSNorm*>(layers[q_norm_idx_]);
         k_norm_ = static_cast<const ncnn::RMSNorm*>(layers[k_norm_idx_]);
+        shared_qkv_act_ = q_gemm_->shares_smooth_with(*k_gemm_) && q_gemm_->shares_smooth_with(*v_gemm_);
 
         if (compile_hg_pipeline(vkdev, opt, k_hg_prep_qk_shader, "", 128, pipe_qk_p1_) != 0)
             return -1;
         if (compile_hg_pipeline(vkdev, opt, k_hg_prep_qk_shader, "#define HG_SRC_PACK4 1\n", 128, pipe_qk_p4_) != 0)
+            return -1;
+        if (compile_hg_pipeline(vkdev, opt, k_hg_prep_q_i8_shader, "", 128, pipe_q_i8_p1_) != 0)
+            return -1;
+        if (compile_hg_pipeline(vkdev, opt, k_hg_prep_q_i8_shader, "#define HG_SRC_PACK4 1\n", 128, pipe_q_i8_p4_) != 0)
+            return -1;
+        if (compile_hg_pipeline(vkdev, opt, k_hg_prep_v_f16_shader, "", 128, pipe_v_f16_p1_) != 0)
+            return -1;
+        if (compile_hg_pipeline(vkdev, opt, k_hg_prep_v_f16_shader, "#define HG_SRC_PACK4 1\n", 128, pipe_v_f16_p4_) != 0)
             return -1;
         if (compile_hg_pipeline(vkdev, opt, k_hg_prep_v_shader, "", 128, pipe_v_p1_) != 0)
             return -1;
@@ -331,9 +498,13 @@ public:
 
     int destroy_pipeline(const ncnn::Option&) override
     {
-        // Pipelines are owned by g_hg_pipe_cache and freed in clear_headgroup_pipeline_cache().
+        // Pipelines are owned by the per-device vk_runtime pipeline cache.
         pipe_qk_p1_ = nullptr;
         pipe_qk_p4_ = nullptr;
+        pipe_q_i8_p1_ = nullptr;
+        pipe_q_i8_p4_ = nullptr;
+        pipe_v_f16_p1_ = nullptr;
+        pipe_v_f16_p4_ = nullptr;
         pipe_v_p1_ = nullptr;
         pipe_v_p4_ = nullptr;
         pipe_out_p1_ = nullptr;
@@ -382,27 +553,50 @@ public:
         if (out[0].empty())
             return -100;
 
-        // Pre-quantize x once per Q/K/V when T <= 18000 (3 quant_act calls total, zero overhead);
-        // for ultra-long sequences (T > 18000), reuse a single act_i8 buffer to avoid WDDM VRAM spillover.
-        const bool cache_all_act = (T <= 18000);
+        // Pre-quantize x: if Q/K/V share identical smooth factors (unit or shared-smooth), quantize ONCE!
+        // Otherwise cache all 3 when T <= 18000 to avoid re-quantizing per head group.
+        const bool cache_all_act = shared_qkv_act_ || (T <= 18000);
         ncnn::VkMat act_q, scale_q, act_k, scale_k, act_v, scale_v;
-        if (cache_all_act)
+        if (shared_qkv_act_)
+        {
+            if (q_gemm_->quantize_activation(x, act_q, scale_q, cmd, opt) != 0) return -1;
+            act_k = act_q; scale_k = scale_q;
+            act_v = act_q; scale_v = scale_q;
+        }
+        else if (cache_all_act)
         {
             if (q_gemm_->quantize_activation(x, act_q, scale_q, cmd, opt) != 0) return -1;
             if (k_gemm_->quantize_activation(x, act_k, scale_k, cmd, opt) != 0) return -1;
             if (v_gemm_->quantize_activation(x, act_v, scale_v, cmd, opt) != 0) return -1;
         }
 
+        const bool use_sage_prequant = (ctx_.kernels->sage_i8 != nullptr) && (sfp_elemsize == 2);
+        const int num_q_blocks = (T + 15) / 16;
+        const int T_pad = num_q_blocks * 16;
+
         // Reusable head-group scratch buffers: ONLY G heads live at a time (e.g., 8/56 = 14% of full QKV VRAM!)
-        ncnn::VkMat raw_g, q_g, k_g, v_g, attn_g;
-        q_g.create(kDiTHeadWidth, T, G, sfp_elemsize, 1, opt.workspace_vkallocator);
+        ncnn::VkMat raw_g, q_g, k_g, v_g, attn_g, q_i8, sq, v_f16;
         k_g.create(kDiTHeadWidth, T, G, sfp_elemsize, 1, opt.workspace_vkallocator);
-        v_g.create(kDiTHeadWidth, T, G, sfp_elemsize, 1, opt.workspace_vkallocator);
         attn_g.create(kDiTHeadWidth, T, G, sfp_elemsize, 1, opt.workspace_vkallocator);
-        if (q_g.empty() || k_g.empty() || v_g.empty() || attn_g.empty())
-            return -100;
+        if (use_sage_prequant)
+        {
+            q_i8.create(8, T_pad, G, size_t(16), 1, opt.workspace_vkallocator);
+            sq.create(num_q_blocks, G, size_t(4), 1, opt.workspace_vkallocator);
+            v_f16.create(16, T, G, size_t(16), 1, opt.workspace_vkallocator);
+            if (k_g.empty() || attn_g.empty() || q_i8.empty() || sq.empty() || v_f16.empty())
+                return -100;
+        }
+        else
+        {
+            q_g.create(kDiTHeadWidth, T, G, sfp_elemsize, 1, opt.workspace_vkallocator);
+            v_g.create(kDiTHeadWidth, T, G, sfp_elemsize, 1, opt.workspace_vkallocator);
+            if (q_g.empty() || k_g.empty() || v_g.empty() || attn_g.empty())
+                return -100;
+        }
 
         const ncnn::Pipeline* qk_pipe = (elempack == 4) ? pipe_qk_p4_ : pipe_qk_p1_;
+        const ncnn::Pipeline* q_i8_pipe = (elempack == 4) ? pipe_q_i8_p4_ : pipe_q_i8_p1_;
+        const ncnn::Pipeline* v_f16_pipe = (elempack == 4) ? pipe_v_f16_p4_ : pipe_v_f16_p1_;
         const ncnn::Pipeline* v_pipe = (elempack == 4) ? pipe_v_p4_ : pipe_v_p1_;
         const ncnn::Pipeline* out_pipe = (elempack == 4) ? pipe_out_p4_ : pipe_out_p1_;
 
@@ -410,11 +604,20 @@ public:
         {
             const int n_off = h0 * kDiTHeadWidth;
 
-            // 1. Q slice -> fused RMSNorm + RoPE + Permute -> q_g [128, T, G]
+            // 1. Q slice -> fused RMSNorm + RoPE (+ INT8 Quantize when SageAttention active)
             if (!cache_all_act && q_gemm_->quantize_activation(x, act_q, scale_q, cmd, opt) != 0)
                 return -1;
             if (q_gemm_->forward_slice_quantized(act_q, scale_q, raw_g, T, elempack, n_off, g_cols, cmd, opt) != 0)
                 return -1;
+            if (use_sage_prequant)
+            {
+                std::vector<ncnn::VkMat> b = { raw_g, gamma_q_vk_, cos_blob, sin_blob, q_i8, sq };
+                std::vector<ncnn::vk_constant_type> c(6);
+                c[0].i = T; c[1].i = G; c[2].i = num_q_blocks; c[3].i = int(q_i8.cstep); c[4].i = cos_blob.w; c[5].f = q_norm_->eps;
+                ncnn::VkMat disp; disp.w = num_q_blocks * 128; disp.h = G; disp.c = 1;
+                cmd.record_pipeline(q_i8_pipe, b, c, disp);
+            }
+            else
             {
                 std::vector<ncnn::VkMat> b = { raw_g, gamma_q_vk_, cos_blob, sin_blob, q_g };
                 std::vector<ncnn::vk_constant_type> c(5);
@@ -437,12 +640,21 @@ public:
                 cmd.record_pipeline(qk_pipe, b, c, disp);
             }
 
-            // 3. V slice -> Permute -> v_g [128, T, G]
+            // 3. V slice -> fused Permute (+ BF16->FP16 when SageAttention active)
             if (!cache_all_act && v_gemm_->quantize_activation(x, act_q, scale_q, cmd, opt) != 0)
                 return -1;
             if (v_gemm_->forward_slice_quantized(cache_all_act ? act_v : act_q, cache_all_act ? scale_v : scale_q,
                     raw_g, T, elempack, n_off, g_cols, cmd, opt) != 0)
                 return -1;
+            if (use_sage_prequant)
+            {
+                std::vector<ncnn::VkMat> b = { raw_g, v_f16 };
+                std::vector<ncnn::vk_constant_type> c(3);
+                c[0].i = T; c[1].i = G; c[2].i = int(v_f16.cstep);
+                ncnn::VkMat disp; disp.w = ((T + 7) / 8) * 128; disp.h = G; disp.c = 1;
+                cmd.record_pipeline(v_f16_pipe, b, c, disp);
+            }
+            else
             {
                 std::vector<ncnn::VkMat> b = { raw_g, v_g };
                 std::vector<ncnn::vk_constant_type> c(3);
@@ -452,8 +664,16 @@ public:
             }
 
             // 4. Direct CoopMat FlashAttention on just these G heads -> attn_g [128, T, G]
-            if (run_direct_attention_group(*ctx_.kernels, vkdev, q_g, k_g, v_g, attn_g, G, cmd, opt, scale_) != 0)
-                return -1;
+            if (use_sage_prequant)
+            {
+                if (run_direct_sage_prequant(*ctx_.kernels, vkdev, q_i8, sq, k_g, v_f16, attn_g, T, G, cmd, opt, scale_) != 0)
+                    return -1;
+            }
+            else
+            {
+                if (run_direct_attention_group(*ctx_.kernels, vkdev, q_g, k_g, v_g, attn_g, G, cmd, opt, scale_) != 0)
+                    return -1;
+            }
 
             // 5. Scatter attn_g directly into final output [total_cols, T] at head offset h0
             {
@@ -485,8 +705,13 @@ private:
 
     ncnn::VkMat gamma_q_vk_;
     ncnn::VkMat gamma_k_vk_;
+    bool shared_qkv_act_ = false;
     ncnn::Pipeline* pipe_qk_p1_ = nullptr;
     ncnn::Pipeline* pipe_qk_p4_ = nullptr;
+    ncnn::Pipeline* pipe_q_i8_p1_ = nullptr;
+    ncnn::Pipeline* pipe_q_i8_p4_ = nullptr;
+    ncnn::Pipeline* pipe_v_f16_p1_ = nullptr;
+    ncnn::Pipeline* pipe_v_f16_p4_ = nullptr;
     ncnn::Pipeline* pipe_v_p1_ = nullptr;
     ncnn::Pipeline* pipe_v_p4_ = nullptr;
     ncnn::Pipeline* pipe_out_p1_ = nullptr;
@@ -501,38 +726,26 @@ ncnn::Layer* create_headgroup_attention(void* userdata)
 
 bool device_supports_headgroup_qkv(const ncnn::VulkanDevice* vkdev)
 {
-    if (!vkdev)
-        return false;
-    const char* no_hg = std::getenv("H3_NO_HEADGROUP_QKV");
-    if (no_hg && no_hg[0] == '1')
-        return false;
-    const char* no_cm = std::getenv("H3_QUANT_GEMM_NO_COOPMAT");
-    if (no_cm && no_cm[0] == '1')
-        return false;
-    const auto& info = vkdev->info;
-    return info.support_VK_KHR_cooperative_matrix()
-        && info.support_int8_cooperative_matrix()
-        && info.support_int8_storage()
-        && info.support_int8_arithmetic()
-        && (info.support_subgroup_ops() & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)
-        && info.subgroup_size() == 32;
+    return query_vk_device_caps(vkdev).supports_headgroup_qkv;
 }
 
-static std::vector<std::unique_ptr<HeadGroupContext>> g_hg_contexts;
+static std::mutex g_hg_ctx_mu;
+static std::unordered_map<const ncnn::Net*, std::unique_ptr<HeadGroupContext>> g_hg_contexts;
 
 bool register_headgroup_attention(ncnn::Net& net, AttentionKernels* kernels)
 {
-    std::lock_guard<std::mutex> lock(g_hg_pipe_mu);
-    g_hg_contexts.push_back(std::make_unique<HeadGroupContext>(HeadGroupContext { &net, kernels }));
-    return net.register_custom_layer("H3HeadGroupAttention", create_headgroup_attention, nullptr, g_hg_contexts.back().get()) == 0;
+    std::lock_guard<std::mutex> lock(g_hg_ctx_mu);
+    auto ctx = std::make_unique<HeadGroupContext>(HeadGroupContext { &net, kernels });
+    HeadGroupContext* raw = ctx.get();
+    g_hg_contexts[&net] = std::move(ctx);
+    return net.register_custom_layer("H3HeadGroupAttention", create_headgroup_attention, nullptr, raw) == 0;
 }
 
-void clear_headgroup_pipeline_cache()
+void unregister_headgroup_attention(const ncnn::Net* net)
 {
-    std::lock_guard<std::mutex> lock(g_hg_pipe_mu);
-    for (auto& kv : g_hg_pipe_cache)
-        delete kv.second;
-    g_hg_pipe_cache.clear();
-    g_hg_contexts.clear();
+    if (!net)
+        return;
+    std::lock_guard<std::mutex> lock(g_hg_ctx_mu);
+    g_hg_contexts.erase(net);
 }
 } // namespace h3

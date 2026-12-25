@@ -19,6 +19,7 @@ add_executable(h3-ncnn-vulkan
     safetensors.cpp
     memory_budget.cpp
     runtime.cpp
+    vk_runtime.cpp
     allocation_layout.cpp
     shape_memory.cpp
     condition_tables.cpp
@@ -39,10 +40,12 @@ add_executable(h3-ncnn-vulkan
     attention_tiles.cpp
     headgroup_attention.cpp
     h3_adaln.cpp
+    h3_quant_ffn.cpp
     transformer_tiles.cpp
     transformer.cpp
     quant_gemm.cpp
     codec_pruner.cpp
+    spectral.cpp
     ref_lora.cpp
     taeh3.cpp
     latent_motion.cpp

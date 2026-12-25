@@ -351,6 +351,31 @@ bool fusable_ffn(const std::vector<MemoryNode>& nodes, size_t i)
         && nodes[i + 3].parameters == std::map<int, std::string> { { 0, "2" } }
         && ffn_projection(nodes[i + 4], kDiTWidth, kDiTFfnWidth);
 }
+bool is_quant_ffn_gemm(const MemoryNode& node, int expected_n, int expected_k)
+{
+    if (node.type != "QuantGemm" || node.inputs.size() != 1 || node.outputs.size() != 1)
+        return false;
+    const auto qt = node.parameters.find(0);
+    const auto n = node.parameters.find(1);
+    const auto k = node.parameters.find(2);
+    if (qt == node.parameters.end() || n == node.parameters.end() || k == node.parameters.end())
+        return false;
+    return (qt->second == "5" || qt->second == "6")
+        && n->second == std::to_string(expected_n)
+        && k->second == std::to_string(expected_k);
+}
+
+bool fusable_quant_ffn(const std::vector<MemoryNode>& nodes, size_t i)
+{
+    const auto& slice = nodes[i + 1];
+    return is_quant_ffn_gemm(nodes[i], 2 * kDiTFfnWidth, kDiTWidth)
+        && slice.quoted_parameters.empty() && nodes[i + 3].quoted_parameters.empty()
+        && slice.parameters == std::map<int, std::string> { { -23300, "2,-233,-233" }, { 1, "1" } }
+        && nodes[i + 2].parameters.empty()
+        && nodes[i + 3].parameters == std::map<int, std::string> { { 0, "2" } }
+        && is_quant_ffn_gemm(nodes[i + 4], kDiTWidth, kDiTFfnWidth);
+}
+
 bool is_headgroup_qkv_gemm(const MemoryNode& node)
 {
     if (node.type != "QuantGemm" || node.inputs.size() != 1 || node.outputs.size() != 1)
@@ -670,6 +695,44 @@ void prepare_transformer_graph(std::string& error, MemoryGraph& graph, bool roug
             for (const auto& output : source[i + j].outputs)
                 if (consumers[output] != 1)
                     n = 0;
+        if (n == 5 && headgroup_qkv && fusable_quant_ffn(source, i))
+        {
+            const std::string qffn_name = source[i].name + "_qffn";
+            const std::string x_blob = source[i].inputs[0];
+            const std::string out_blob = source[i + 4].outputs[0];
+
+            auto emit_weight_holder = [&](MemoryNode&& holder, const char* tag) -> size_t
+            {
+                const std::string din = qffn_name + "_" + tag + "_in";
+                const std::string dout = qffn_name + "_" + tag + "_out";
+                append_node(graph, { "Input", din, {}, { din }, {}, {} });
+                holder.inputs = { din };
+                holder.outputs = { dout };
+                const size_t idx = graph.nodes.size();
+                append_node(graph, std::move(holder));
+                return idx;
+            };
+
+            // Preserve exact .bin weight order: fc1, then fc2
+            const size_t fc1_idx = emit_weight_holder(std::move(source[i]), "fc1");
+            const size_t fc2_idx = emit_weight_holder(std::move(source[i + 4]), "fc2");
+
+            append_node(graph, {
+                "H3QuantFFN",
+                qffn_name,
+                { x_blob },
+                { out_blob },
+                {
+                    { 0, std::to_string(fc1_idx) },
+                    { 1, std::to_string(fc2_idx) },
+                    { 2, std::to_string(kDiTFfnWidth) },
+                    { 3, std::to_string(kDiTWidth) },
+                },
+                {}
+            });
+            i += n;
+            continue;
+        }
         if (n == 5 && ffn_rows > 0 && fusable_ffn(source, i))
         {
             const auto& down = source[i + 4];

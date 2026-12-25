@@ -16,12 +16,13 @@
 namespace h3
 {
 Transformer::Transformer(H3ModelSet& models, Component component, const TransformerLayout& layout,
-    ModulationBank& bank, int sparse_window, const RefRowLoRA* ref_lora)
+    ModulationBank& bank, int sparse_window, const RefRowLoRA* ref_lora, float spark_topk)
     : models_(models)
     , component_(component)
     , bank_(bank)
     , layout_(layout)
     , sparse_window_(sparse_window)
+    , spark_topk_(spark_topk)
     , ref_lora_(ref_lora)
 {
     const int count = (int)layout.positions.size();
@@ -177,14 +178,15 @@ bool Transformer::predict(std::string& error, const ncnn::Mat& video, const ncnn
     if (!bank_.bind(error, step, inputs))
         return false;
     const auto* net = models_.prepare(error, component_);
-    if (auto* attn = models_.attention_mut())
+    if (auto* rt = models_.attention_runtime())
     {
-        attn->sparse_text_rows = layout_.text_rows + layout_.condition_video_rows;
-        attn->sparse_video_rows = std::max(0, layout_.video_rows - layout_.condition_video_rows);
-        attn->sparse_frame_tokens = layout_.frame_tokens;
+        rt->sparse_text_rows = layout_.text_rows + layout_.condition_video_rows;
+        rt->sparse_video_rows = std::max(0, layout_.video_rows - layout_.condition_video_rows);
+        rt->sparse_frame_tokens = layout_.frame_tokens;
         // Keep step 0 100% dense to lock global temporal coherence across all beats,
-        // then activate Radial block-sparse attention on refinement steps >= 1.
-        attn->sparse_window = (step == 0) ? 0 : sparse_window_;
+        // then activate Spark dynamic Top-K (or Radial block-sparse) on refinement steps >= 1.
+        rt->sparse_window = (step == 0) ? 0 : sparse_window_;
+        rt->spark_topk = (step == 0 || rt->sparse_video_rows < 6144) ? 0.f : spark_topk_;
     }
     std::vector<const char*> output_names;
     if (final_hidden)
@@ -319,12 +321,13 @@ bool Transformer::predict_packed(std::string& error, const TransformerLayout& pa
     if (!bank_.bind(error, step, inputs))
         return false;
     const auto* net = models_.prepare(error, component_);
-    if (auto* attn = models_.attention_mut())
+    if (auto* rt = models_.attention_runtime())
     {
-        attn->sparse_text_rows = packed_layout.text_rows + packed_layout.condition_video_rows;
-        attn->sparse_video_rows = std::max(0, packed_layout.video_rows - packed_layout.condition_video_rows);
-        attn->sparse_frame_tokens = 0;
-        attn->sparse_window = 0; // Packed CTU tokens are irregular; use dense Flash/SageAttention.
+        rt->sparse_text_rows = packed_layout.text_rows + packed_layout.condition_video_rows;
+        rt->sparse_video_rows = std::max(0, packed_layout.video_rows - packed_layout.condition_video_rows);
+        rt->sparse_frame_tokens = 0;
+        rt->sparse_window = 0; // Packed tokens are irregular for fixed radial windows; Spark routes by content!
+        rt->spark_topk = (step == 0 || rt->sparse_video_rows < 6144) ? 0.f : spark_topk_;
     }
     std::vector<const char*> output_names = { "video_velocity", "audio_velocity" };
     std::vector<ncnn::Mat> outputs;

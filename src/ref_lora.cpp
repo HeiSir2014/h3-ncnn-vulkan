@@ -195,8 +195,27 @@ void main()
 #endif
 } // namespace
 
+#if NCNN_VULKAN
+static bool ref_lora_has_layer(void* ctx, const std::string& layer_name)
+{
+    return static_cast<const RefRowLoRA*>(ctx)->find(layer_name) != nullptr;
+}
+
+static int ref_lora_apply_vk(void* ctx, const std::string& layer_name, const ncnn::VkMat& bottom, ncnn::VkMat& top,
+    int M_total, int row_start, int row_count, int n_offset, int n_count,
+    ncnn::VkCompute& cmd, const ncnn::Option& opt)
+{
+    return static_cast<const RefRowLoRA*>(ctx)->apply_vk(
+        layer_name, bottom, top, M_total, row_start, row_count, n_offset, n_count, cmd, opt);
+}
+#endif
+
 ActiveRefRowLoRA::ActiveRefRowLoRA(const RefRowLoRA* l, int start, int count)
     : lora(l), ref_start(start), ref_count(count), prev_(g_active_ref_lora)
+#if NCNN_VULKAN
+    , gemm_hook_(l ? &ref_lora_has_layer : nullptr, l ? &ref_lora_apply_vk : nullptr,
+          const_cast<RefRowLoRA*>(l), start, count)
+#endif
 {
     g_active_ref_lora = this;
 }

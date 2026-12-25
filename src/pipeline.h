@@ -62,6 +62,8 @@ struct GenerateRequest
     int upscale_height = 0;
     float upscale_scale = 0.f;
     int sparse_attn = 0;
+    float spark_topk = 0.f;        // Spark dynamic content-adaptive Top-K sparse attention ratio in (0,1), 0=off (e.g. 0.2)
+    std::string spectral = "off";  // 2D-DCT spectral tracing: off (default), on (balanced), speed
     float codec_skip = 0.f;        // CTU dynamic token skip quantile in [0, 0.9] (0=off)
     int codec_gop = 0;             // GOP I/B temporal pyramid: Stage-1 half-FPS I-anchor steps (0=off)
     float codec_ref_prune = 0.f;   // CodecOPSD-style reference token prune ratio in [0, 0.9] (0=off)

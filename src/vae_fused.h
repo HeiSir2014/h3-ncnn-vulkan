@@ -3,6 +3,7 @@
 
 #include "shape_memory.h"
 #include "transformer_graph.h"
+#include "vk_runtime.h"
 
 #include <command.h>
 #include <gpu.h>
@@ -13,11 +14,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace h3
@@ -49,7 +49,7 @@ layout (push_constant) uniform parameter
 } p;
 
 shared float s_x[64];
-shared float s_sq[4];
+shared float s_sq[8]; // supports subgroup_size down to 8 (NVIDIA/AMD/Intel/Mali/Adreno)
 
 void main()
 {
@@ -226,25 +226,16 @@ void main()
 }
 )GLSL";
 
-struct VaeFusedPipelines
-{
-    std::unique_ptr<ncnn::Pipeline> qk_p1, qk_p4;
-    std::unique_ptr<ncnn::Pipeline> v_p1, v_p4;
-    std::unique_ptr<ncnn::Pipeline> bsa_p1, bsa_p4;
-    std::unique_ptr<ncnn::Pipeline> swi_p1, swi_p4;
-};
-
-inline std::mutex& vae_pipe_mutex() { static std::mutex m; return m; }
-inline std::unordered_map<uint64_t, VaeFusedPipelines>& vae_pipe_cache() { static std::unordered_map<uint64_t, VaeFusedPipelines> c; return c; }
-inline void clear_vae_fused_pipeline_cache()
-{
-    std::lock_guard<std::mutex> lock(vae_pipe_mutex());
-    vae_pipe_cache().clear();
-}
-
-inline std::unique_ptr<ncnn::Pipeline> compile_vae_pipe(const ncnn::VulkanDevice* vkdev, const ncnn::Option& opt,
+inline ncnn::Pipeline* get_vae_pipe(const ncnn::VulkanDevice* vkdev, const ncnn::Option& opt,
     const char* src, bool pack4, int lx, int ly, int lz, const char* name)
 {
+    char key_buf[96];
+    std::snprintf(key_buf, sizeof(key_buf), "vaef:%s:%d:%d:%d",
+        name, int(opt.use_fp16_storage), int(opt.use_bf16_storage), int(opt.use_fp16_arithmetic));
+    const std::string key(key_buf);
+    if (auto* cached = vk_pipeline_cache_find(vkdev, key))
+        return cached;
+
     std::string code(src);
     if (pack4)
     {
@@ -261,33 +252,7 @@ inline std::unique_ptr<ncnn::Pipeline> compile_vae_pipe(const ncnn::VulkanDevice
         std::fprintf(stderr, "[VaeFused] failed compiling %s\n", name);
         return nullptr;
     }
-    return p;
-}
-
-inline const VaeFusedPipelines* get_vae_fused_pipelines(const ncnn::VulkanDevice* vkdev, const ncnn::Option& opt)
-{
-    std::lock_guard<std::mutex> lock(vae_pipe_mutex());
-    uint64_t key = reinterpret_cast<uintptr_t>(vkdev);
-    key ^= uint64_t(opt.use_fp16_storage ? 1 : 0) << 1;
-    key ^= uint64_t(opt.use_bf16_storage ? 1 : 0) << 2;
-    key ^= uint64_t(opt.use_fp16_arithmetic ? 1 : 0) << 3;
-    auto it = vae_pipe_cache().find(key);
-    if (it != vae_pipe_cache().end())
-        return &it->second;
-
-    VaeFusedPipelines ps;
-    ps.qk_p1 = compile_vae_pipe(vkdev, opt, k_vae_prep_qk_shader, false, 64, 1, 1, "vae_qk_p1");
-    ps.qk_p4 = compile_vae_pipe(vkdev, opt, k_vae_prep_qk_shader, true, 64, 1, 1, "vae_qk_p4");
-    ps.v_p1 = compile_vae_pipe(vkdev, opt, k_vae_prep_v_shader, false, 64, 4, 1, "vae_v_p1");
-    ps.v_p4 = compile_vae_pipe(vkdev, opt, k_vae_prep_v_shader, true, 64, 4, 1, "vae_v_p4");
-    ps.bsa_p1 = compile_vae_pipe(vkdev, opt, k_vae_bias_scale_add_shader, false, 64, 4, 1, "vae_bsa_p1");
-    ps.bsa_p4 = compile_vae_pipe(vkdev, opt, k_vae_bias_scale_add_shader, true, 64, 4, 1, "vae_bsa_p4");
-    ps.swi_p1 = compile_vae_pipe(vkdev, opt, k_vae_bias_swiglu_shader, false, 64, 4, 1, "vae_swi_p1");
-    ps.swi_p4 = compile_vae_pipe(vkdev, opt, k_vae_bias_swiglu_shader, true, 64, 4, 1, "vae_swi_p4");
-    if (!ps.qk_p1 || !ps.qk_p4 || !ps.v_p1 || !ps.v_p4 || !ps.bsa_p1 || !ps.bsa_p4 || !ps.swi_p1 || !ps.swi_p4)
-        return nullptr;
-    auto [ins, _] = vae_pipe_cache().emplace(key, std::move(ps));
-    return &ins->second;
+    return vk_pipeline_cache_store(vkdev, key, std::move(p));
 }
 
 inline ncnn::VkMat to_pack1(const ncnn::VulkanDevice* vkdev, const ncnn::VkMat& src, ncnn::VkCompute& cmd, const ncnn::Option& opt)
@@ -305,7 +270,12 @@ class VaePrepQK : public ncnn::Layer
 {
 public:
     VaePrepQK() { one_blob_only = false; support_vulkan = true; support_packing = true; support_fp16_storage = true; support_bf16_storage = true; }
-    int create_pipeline(const ncnn::Option& opt) override { pipes_ = get_vae_fused_pipelines(vkdev, opt); return pipes_ ? 0 : -1; }
+    int create_pipeline(const ncnn::Option& opt) override
+    {
+        p1_ = get_vae_pipe(vkdev, opt, k_vae_prep_qk_shader, false, 64, 1, 1, "vae_qk_p1");
+        p4_ = get_vae_pipe(vkdev, opt, k_vae_prep_qk_shader, true, 64, 1, 1, "vae_qk_p4");
+        return (p1_ && p4_) ? 0 : -1;
+    }
     int forward(const std::vector<ncnn::VkMat>& in, std::vector<ncnn::VkMat>& out, ncnn::VkCompute& cmd, const ncnn::Option& opt) const override
     {
         const ncnn::VkMat& x = in[0];
@@ -321,18 +291,24 @@ public:
         std::vector<ncnn::vk_constant_type> c(5);
         c[0].i = T; c[1].i = H; c[2].i = int(out[0].cstep); c[3].i = cos_b.w; c[4].f = 1e-5f;
         ncnn::VkMat disp; disp.w = T * 64; disp.h = H; disp.c = 1;
-        cmd.record_pipeline(x.elempack == 4 ? pipes_->qk_p4.get() : pipes_->qk_p1.get(), b, c, disp);
+        cmd.record_pipeline(x.elempack == 4 ? p4_ : p1_, b, c, disp);
         return 0;
     }
 private:
-    const VaeFusedPipelines* pipes_ = nullptr;
+    const ncnn::Pipeline* p1_ = nullptr;
+    const ncnn::Pipeline* p4_ = nullptr;
 };
 
 class VaePrepV : public ncnn::Layer
 {
 public:
     VaePrepV() { one_blob_only = false; support_vulkan = true; support_packing = true; support_fp16_storage = true; support_bf16_storage = true; }
-    int create_pipeline(const ncnn::Option& opt) override { pipes_ = get_vae_fused_pipelines(vkdev, opt); return pipes_ ? 0 : -1; }
+    int create_pipeline(const ncnn::Option& opt) override
+    {
+        p1_ = get_vae_pipe(vkdev, opt, k_vae_prep_v_shader, false, 64, 4, 1, "vae_v_p1");
+        p4_ = get_vae_pipe(vkdev, opt, k_vae_prep_v_shader, true, 64, 4, 1, "vae_v_p4");
+        return (p1_ && p4_) ? 0 : -1;
+    }
     int forward(const std::vector<ncnn::VkMat>& in, std::vector<ncnn::VkMat>& out, ncnn::VkCompute& cmd, const ncnn::Option& opt) const override
     {
         const ncnn::VkMat& x = in[0];
@@ -346,18 +322,24 @@ public:
         std::vector<ncnn::vk_constant_type> c(3);
         c[0].i = T; c[1].i = H; c[2].i = int(out[0].cstep);
         ncnn::VkMat disp; disp.w = 64; disp.h = T; disp.c = H;
-        cmd.record_pipeline(x.elempack == 4 ? pipes_->v_p4.get() : pipes_->v_p1.get(), b, c, disp);
+        cmd.record_pipeline(x.elempack == 4 ? p4_ : p1_, b, c, disp);
         return 0;
     }
 private:
-    const VaeFusedPipelines* pipes_ = nullptr;
+    const ncnn::Pipeline* p1_ = nullptr;
+    const ncnn::Pipeline* p4_ = nullptr;
 };
 
 class VaeBiasScaleAdd : public ncnn::Layer
 {
 public:
     VaeBiasScaleAdd() { one_blob_only = false; support_vulkan = true; support_packing = true; support_fp16_storage = true; support_bf16_storage = true; }
-    int create_pipeline(const ncnn::Option& opt) override { pipes_ = get_vae_fused_pipelines(vkdev, opt); return pipes_ ? 0 : -1; }
+    int create_pipeline(const ncnn::Option& opt) override
+    {
+        p1_ = get_vae_pipe(vkdev, opt, k_vae_bias_scale_add_shader, false, 64, 4, 1, "vae_bsa_p1");
+        p4_ = get_vae_pipe(vkdev, opt, k_vae_bias_scale_add_shader, true, 64, 4, 1, "vae_bsa_p4");
+        return (p1_ && p4_) ? 0 : -1;
+    }
     int forward(const std::vector<ncnn::VkMat>& in, std::vector<ncnn::VkMat>& out, ncnn::VkCompute& cmd, const ncnn::Option& opt) const override
     {
         ncnn::VkMat res = in[0];
@@ -375,18 +357,24 @@ public:
         std::vector<ncnn::vk_constant_type> c(2);
         c[0].i = x.w; c[1].i = x.h;
         ncnn::VkMat disp; disp.w = x.w; disp.h = x.h; disp.c = 1;
-        cmd.record_pipeline(x.elempack == 4 ? pipes_->bsa_p4.get() : pipes_->bsa_p1.get(), b, c, disp);
+        cmd.record_pipeline(x.elempack == 4 ? p4_ : p1_, b, c, disp);
         return 0;
     }
 private:
-    const VaeFusedPipelines* pipes_ = nullptr;
+    const ncnn::Pipeline* p1_ = nullptr;
+    const ncnn::Pipeline* p4_ = nullptr;
 };
 
 class VaeBiasSwiGLU : public ncnn::Layer
 {
 public:
     VaeBiasSwiGLU() { one_blob_only = false; support_vulkan = true; support_packing = true; support_fp16_storage = true; support_bf16_storage = true; }
-    int create_pipeline(const ncnn::Option& opt) override { pipes_ = get_vae_fused_pipelines(vkdev, opt); return pipes_ ? 0 : -1; }
+    int create_pipeline(const ncnn::Option& opt) override
+    {
+        p1_ = get_vae_pipe(vkdev, opt, k_vae_bias_swiglu_shader, false, 64, 4, 1, "vae_swi_p1");
+        p4_ = get_vae_pipe(vkdev, opt, k_vae_bias_swiglu_shader, true, 64, 4, 1, "vae_swi_p4");
+        return (p1_ && p4_) ? 0 : -1;
+    }
     int forward(const std::vector<ncnn::VkMat>& in, std::vector<ncnn::VkMat>& out, ncnn::VkCompute& cmd, const ncnn::Option& opt) const override
     {
         const ncnn::VkMat& x = in[0];
@@ -398,11 +386,12 @@ public:
         std::vector<ncnn::vk_constant_type> c(2);
         c[0].i = halfD; c[1].i = x.h;
         ncnn::VkMat disp; disp.w = halfD; disp.h = x.h; disp.c = 1;
-        cmd.record_pipeline(x.elempack == 4 ? pipes_->swi_p4.get() : pipes_->swi_p1.get(), b, c, disp);
+        cmd.record_pipeline(x.elempack == 4 ? p4_ : p1_, b, c, disp);
         return 0;
     }
 private:
-    const VaeFusedPipelines* pipes_ = nullptr;
+    const ncnn::Pipeline* p1_ = nullptr;
+    const ncnn::Pipeline* p4_ = nullptr;
 };
 } // namespace vae_fused_detail
 

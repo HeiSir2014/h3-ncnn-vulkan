@@ -223,7 +223,7 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
 
         AttentionPipelines result;
         bool retry_segmented = false;
-        for (int segmented = 0; segmented <= int(kernels.cache != nullptr); segmented++)
+        for (int segmented = 0; segmented <= int(kernels.runtime.cache != nullptr); segmented++)
         {
             const uint32_t buffers = (segmented ? 8 : 4) + (precision != AttentionPrecision::BF16);
             const uint32_t words = segmented ? 24 : 13;
@@ -385,7 +385,7 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
             || limits.maxComputeWorkGroupInvocations < 512 || limits.maxComputeWorkGroupSize[0] < 128
             || limits.maxComputeWorkGroupSize[1] < 4
             || limits.maxComputeSharedMemorySize < 36 * 1024
-            || limits.maxPerStageDescriptorStorageBuffers < 6)
+            || limits.maxPerStageDescriptorStorageBuffers < 8)
             return;
 
         int i8_m = 0, i8_n = 0, i8_k = 0, i8_sg = 0;
@@ -436,7 +436,221 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
                 sage_src.insert(pos + sizeof("#version 450\n") - 1, "#define SAGE_PV_FP16_ACC 0\n");
         }
 
-        std::unique_ptr<ncnn::Pipeline> p_kmean, p_quant, p_v, p_attn;
+        // Spark Dynamic Top-K Centroid Pool: dequantize & average 64-row INT8 Q/K blocks -> [32 vec4, num_tiles, num_heads]
+        static const char* k_sage_spark_pool_shader = R"GLSL(
+#version 450
+layout(binding = 0) readonly buffer src_i8_blob { uint src_data[]; };
+layout(binding = 1) readonly buffer scale_blob { float scale_data[]; };
+layout(binding = 2) writeonly buffer pool_blob { vec4 pool_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    int seqlen;
+    int num_heads;
+    int num_tiles;      // (seqlen + 63) / 64
+    int num_16_blocks;  // (seqlen + 15) / 16
+    int src_cstep_u32;  // src_i8.cstep * 4 (in uint32 units)
+} p;
+
+void main()
+{
+    const int d4 = int(gl_LocalInvocationID.x); // 0..31 (4 dims per thread -> 128 dims)
+    const int tile = int(gl_WorkGroupID.x);
+    const int head = int(gl_WorkGroupID.y);
+    if (tile >= p.num_tiles || head >= p.num_heads)
+        return;
+
+    const int row0 = tile * 64;
+    const int len = min(64, p.seqlen - row0);
+    const int head_u32 = head * p.src_cstep_u32;
+    const int sc_base = head * p.num_16_blocks + tile * 4;
+
+    vec4 acc = vec4(0.0);
+    for (int r = 0; r < len; r++)
+    {
+        const float sc = scale_data[sc_base + (r >> 4)];
+        const int w = int(src_data[head_u32 + (row0 + r) * 32 + d4]);
+        acc += vec4(
+            float(bitfieldExtract(w, 0, 8)),
+            float(bitfieldExtract(w, 8, 8)),
+            float(bitfieldExtract(w, 16, 8)),
+            float(bitfieldExtract(w, 24, 8))
+        ) * sc;
+    }
+    pool_data[(head * p.num_tiles + tile) * 32 + d4] = acc * (1.0 / float(max(len, 1)));
+}
+)GLSL";
+
+        // Spark Dynamic Top-K Block Router: scores all video K-tiles per (q_tile, head) via centroid dot product,
+        // ALWAYS keeps 100% of text+ref+audio sink tiles + self/neighbor tiles + exact Top-K global video tiles!
+        // Local size: (128, 1, 1) (4 warps of 32 lanes), Grid: (num_q_tiles, num_heads, 1).
+        static const char* k_sage_spark_route_shader = R"GLSL(
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(binding = 0) readonly buffer q_pool_blob { vec4 q_pool[]; };
+layout(binding = 1) readonly buffer k_pool_blob { vec4 k_pool[]; };
+layout(binding = 2) writeonly buffer tiles_blob { uint out_tiles[]; };
+layout(binding = 3) writeonly buffer count_blob { uint out_count[]; };
+
+layout(push_constant) uniform parameter
+{
+    int num_q_tiles;
+    int num_k_tiles;
+    int vid_k_begin;   // first purely-video K-tile (all tiles < vid_k_begin are text/ref sinks -> ALWAYS KEPT)
+    int vid_k_end;     // one past last purely-video K-tile (all tiles >= vid_k_end are audio sinks -> ALWAYS KEPT)
+    int topk;          // number of video K-tiles to retain per video Q-tile
+    int stride;        // = num_k_tiles
+} p;
+
+shared vec4 s_q[32];
+shared uint s_code[1024];
+shared uint s_hist[256];
+shared uint s_sel_hi;
+shared uint s_gt_hi;
+
+void main()
+{
+    const int tid = int(gl_LocalInvocationID.x); // 0..127
+    const int warp = tid >> 5;                   // 0..3
+    const int lane = tid & 31;
+    const int qb = int(gl_WorkGroupID.x);
+    const int head = int(gl_WorkGroupID.y);
+    if (qb >= p.num_q_tiles)
+        return;
+
+    const int row_idx = head * p.num_q_tiles + qb;
+    const int out_base = row_idx * p.stride;
+    const int num_vid = p.vid_k_end - p.vid_k_begin;
+
+    // Text, reference, and audio query tiles stay 100% dense for exact cross-modal grounding
+    if (qb < p.vid_k_begin || qb >= p.vid_k_end || p.topk >= num_vid || num_vid <= 0)
+    {
+        for (int kb = tid; kb < p.num_k_tiles; kb += 128)
+            out_tiles[out_base + kb] = uint(kb);
+        if (tid == 0)
+            out_count[row_idx] = uint(p.num_k_tiles);
+        return;
+    }
+
+    if (tid < 32)
+        s_q[tid] = q_pool[(head * p.num_q_tiles + qb) * 32 + tid];
+    barrier();
+
+    // Score all video K-tiles via 4 parallel warps (32 lanes x vec4 = 128 dims)
+    const int k_head_base = head * p.num_k_tiles;
+    for (int vi = warp; vi < num_vid; vi += 4)
+    {
+        const int kb = p.vid_k_begin + vi;
+        const float d = subgroupAdd(dot(s_q[lane], k_pool[(k_head_base + kb) * 32 + lane]));
+        if (lane == 0)
+        {
+            uint code;
+            if (kb == qb || kb + 1 == qb || kb == qb + 1)
+            {
+                code = 0xFFFFu; // Always preserve self & immediate spatial neighbors
+            }
+            else
+            {
+                const uint u = floatBitsToUint(d);
+                const uint ord = ((u & 0x80000000u) != 0u) ? ~u : (u ^ 0x80000000u);
+                code = min(ord >> 16, 0xFFFEu);
+            }
+            s_code[vi] = code;
+        }
+    }
+
+    // Pass 1: 256-bin histogram on high byte (code >> 8)
+    s_hist[tid] = 0u;
+    s_hist[tid + 128] = 0u;
+    barrier();
+
+    for (int vi = tid; vi < num_vid; vi += 128)
+        atomicAdd(s_hist[s_code[vi] >> 8], 1u);
+    barrier();
+
+    if (tid == 0)
+    {
+        uint acc = 0u;
+        uint hi = 0u;
+        uint gt = 0u;
+        for (int b = 255; b >= 0; b--)
+        {
+            const uint c = s_hist[b];
+            if (acc + c >= uint(p.topk))
+            {
+                hi = uint(b);
+                gt = acc;
+                break;
+            }
+            acc += c;
+        }
+        s_sel_hi = hi;
+        s_gt_hi = gt;
+    }
+    barrier();
+
+    // Pass 2: 256-bin histogram on low byte (code & 255) inside s_sel_hi
+    s_hist[tid] = 0u;
+    s_hist[tid + 128] = 0u;
+    barrier();
+
+    const uint target_hi = s_sel_hi;
+    for (int vi = tid; vi < num_vid; vi += 128)
+    {
+        const uint cd = s_code[vi];
+        if ((cd >> 8) == target_hi)
+            atomicAdd(s_hist[cd & 255u], 1u);
+    }
+    barrier();
+
+    if (tid == 0)
+    {
+        uint acc = s_gt_hi;
+        uint lo = 0u;
+        uint gt = acc;
+        for (int b = 255; b >= 0; b--)
+        {
+            const uint c = s_hist[b];
+            if (acc + c >= uint(p.topk))
+            {
+                lo = uint(b);
+                gt = acc;
+                break;
+            }
+            acc += c;
+        }
+        const uint thresh = (target_hi << 8) | lo;
+        const uint ties_left = (uint(p.topk) > gt) ? (uint(p.topk) - gt) : 0u;
+        uint ties_taken = 0u;
+        uint out_n = 0u;
+
+        // Compact all sink tiles + selected Top-K video tiles in ascending kb order for L2 locality
+        for (int kb = 0; kb < p.vid_k_begin; kb++)
+            out_tiles[out_base + out_n++] = uint(kb);
+        for (int vi = 0; vi < num_vid; vi++)
+        {
+            const uint cd = s_code[vi];
+            if (cd > thresh)
+            {
+                out_tiles[out_base + out_n++] = uint(p.vid_k_begin + vi);
+            }
+            else if (cd == thresh && ties_taken < ties_left)
+            {
+                ties_taken++;
+                out_tiles[out_base + out_n++] = uint(p.vid_k_begin + vi);
+            }
+        }
+        for (int kb = p.vid_k_end; kb < p.num_k_tiles; kb++)
+            out_tiles[out_base + out_n++] = uint(kb);
+
+        out_count[row_idx] = out_n;
+    }
+}
+)GLSL";
+
+        std::unique_ptr<ncnn::Pipeline> p_kmean, p_quant, p_v, p_attn, p_spool, p_sroute;
         if (compile_one(attention_sage_kmean_shader, 128, 4, 0, p_kmean)
             && compile_one(attention_sage_quant_shader, 128, 1, 32, p_quant)
             && compile_one(attention_sage_v_fp16_shader, 128, 1, 0, p_v)
@@ -446,12 +660,19 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
             kernels.sage_quant = std::move(p_quant);
             kernels.sage_v_fp16 = std::move(p_v);
             kernels.sage_i8 = std::move(p_attn);
+            if (compile_one(k_sage_spark_pool_shader, 32, 1, 32, p_spool)
+                && compile_one(k_sage_spark_route_shader, 128, 1, 32, p_sroute))
+            {
+                kernels.sage_spark_pool = std::move(p_spool);
+                kernels.sage_spark_route = std::move(p_sroute);
+            }
             static bool logged = false;
             if (!logged)
             {
                 logged = true;
-                std::fprintf(stderr, "[SageAttention] Vulkan INT8 16x16x32 QK + FP16 16x16x16 PV (%s-acc) ACTIVE\n",
-                    pv_fp16_acc ? "FP16" : "FP32");
+                std::fprintf(stderr, "[SageAttention] Vulkan INT8 16x16x32 QK + FP16 16x16x16 PV (%s-acc)%s ACTIVE\n",
+                    pv_fp16_acc ? "FP16" : "FP32",
+                    (kernels.sage_spark_pool && kernels.sage_spark_route) ? " + Spark Top-K" : "");
             }
         }
         else
@@ -930,8 +1151,9 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
     const size_t count_bindings = segmented ? 8 : 4;
     const size_t base_index = segmented ? 16 : 9;
     const size_t sparse_index = base_index + count_bindings;
-    const bool use_sparse = kernels.sparse_window > 0 && kernels.sparse_frame_tokens > 0 && kernels.sparse_video_rows > 0;
-    const auto* pipeline = kernels.pipeline(segmented, kernels.unpack_heads, use_sparse);
+    const auto& rt = kernels.runtime;
+    const bool use_sparse = rt.sparse_window > 0 && rt.sparse_frame_tokens > 0 && rt.sparse_video_rows > 0;
+    const auto* pipeline = kernels.pipeline(segmented, rt.unpack_heads, use_sparse);
     if (!pipeline)
         return -1;
     const bool sparse_active = use_sparse && (pipeline->shader_info().push_constant_count == int(sparse_index + 5));
@@ -942,10 +1164,10 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
     constants[8].u32 = 0;
     if (sparse_active)
     {
-        constants[sparse_index + 0].i = kernels.sparse_text_rows;
-        constants[sparse_index + 1].i = kernels.sparse_video_rows;
-        constants[sparse_index + 2].i = kernels.sparse_frame_tokens;
-        constants[sparse_index + 3].i = kernels.sparse_window;
+        constants[sparse_index + 0].i = rt.sparse_text_rows;
+        constants[sparse_index + 1].i = rt.sparse_video_rows;
+        constants[sparse_index + 2].i = rt.sparse_frame_tokens;
+        constants[sparse_index + 3].i = rt.sparse_window;
         constants[sparse_index + 4].i = 0;
     }
     if (segmented)
@@ -963,12 +1185,12 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
         if (!attention_plane(tensor, geometry[i]))
             return -1;
     }
-    auto dispatch_limits = attention_dispatch_limits(kernels, device, kernels.unpack_heads);
+    auto dispatch_limits = attention_dispatch_limits(kernels, device, rt.unpack_heads);
     std::vector<int> head_counts;
     const auto* scaled = kernels.scaled_fp16.pipeline(segmented);
     const auto* fallback = kernels.range_fallback.pipeline(segmented);
-    const auto scaled_limits = scaled_attention_dispatch_limits(kernels, device, kernels.scaled_heads);
-    const bool emulate = !sparse_active && kernels.use_scaled_fp16 && kernels.convert_fp16 && scaled && fallback
+    const auto scaled_limits = scaled_attention_dispatch_limits(kernels, device, rt.scaled_heads);
+    const bool emulate = !sparse_active && rt.use_scaled_fp16 && kernels.convert_fp16 && scaled && fallback
         && attention_head_groups(geometry, keys, scaled_limits, head_counts);
     if (!emulate && !attention_head_groups(geometry, keys, dispatch_limits, head_counts))
     {
@@ -1034,7 +1256,7 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
 
     auto temporary = opt;
     temporary.blob_vkallocator = opt.workspace_vkallocator;
-    const bool use_sage = !segmented && !sparse_active && !emulate && kernels.sage_i8 != nullptr;
+    const bool use_sage = !segmented && !emulate && kernels.sage_i8 != nullptr;
     int head = 0;
     for (int count : head_counts)
     {
@@ -1094,7 +1316,7 @@ public:
         block_ = params.get(19, -1);
         if (block_ < -1 || block_ >= kDiTBlocks)
             return -1;
-        if (block_ >= 0 && (!kernels_ || !kernels_->cache || !kernels_->supports_segmented(kernels_->unpack_heads, kernels_->use_scaled_fp16)))
+        if (block_ >= 0 && (!kernels_ || !kernels_->runtime.cache || !kernels_->supports_segmented(kernels_->runtime.unpack_heads, kernels_->runtime.use_scaled_fp16)))
             return -1;
         scale_ = params.get(6, 0.f);
         if (scale_ == 0.f)
@@ -1145,7 +1367,7 @@ public:
                 return -1;
         if (k.h != v.h)
             return -1;
-        if (kernels_ && kernels_->pipeline(false, kernels_->unpack_heads) && (opt.use_bf16_storage || opt.use_bf16_packed)
+        if (kernels_ && kernels_->pipeline(false, kernels_->runtime.unpack_heads) && (opt.use_bf16_storage || opt.use_bf16_packed)
             && std::all_of(in.begin(), in.end(), [](const ncnn::VkMat& x)
             {
                 return direct_attention_plane(x.w, uint64_t(x.c) * x.elempack, x.n, x.elemsize / x.elempack, x.elempack);
@@ -1154,7 +1376,7 @@ public:
             ReferenceKVInputs kv;
             if (block_ >= 0)
             {
-                const int ret = kernels_->cache->prepare(block_, k, v, kv, *crop_, cmd, opt, kernels_->unpack_heads && kernels_->unpacked.segmented, kernels_);
+                const int ret = kernels_->runtime.cache->prepare(block_, k, v, kv, *crop_, cmd, opt, kernels_->runtime.unpack_heads && kernels_->unpacked.segmented, kernels_);
                 if (ret)
                     return ret;
             }
@@ -1251,6 +1473,93 @@ ncnn::Layer* create_attention_tiles(void* kernels)
 }
 }
 
+namespace
+{
+// Unified SageAttention INT8 QK + FP16 PV dispatcher with optional Spark Dynamic Content-Adaptive Top-K Routing
+int dispatch_sage_i8_core(const AttentionKernels& kernels, const ncnn::VkMat& q_i8, const ncnn::VkMat& sq,
+    const ncnn::VkMat& k_i8, const ncnn::VkMat& sk, const ncnn::VkMat& v_f16, const ncnn::VkMat& out_view,
+    int out_cstep_v4, uint32_t out_base_v4, int T_q, int T_k, int num_heads,
+    ncnn::VkCompute& cmd, const ncnn::Option& opt, float scale)
+{
+    const int num_q_blocks = (T_q + 15) / 16;
+    const int num_k_blocks = (T_k + 15) / 16;
+    const int num_q_tiles = (T_q + 63) / 64;
+    const int num_k_tiles = (T_k + 63) / 64;
+
+    const auto& rt = kernels.runtime;
+    const int vid_k_begin = (rt.sparse_text_rows + 63) / 64;
+    const int vid_k_end = (rt.sparse_text_rows + rt.sparse_video_rows) / 64;
+    const int num_vid_tiles = vid_k_end - vid_k_begin;
+    const bool use_spark = (rt.spark_topk > 0.f && rt.spark_topk < 1.f)
+        && kernels.sage_spark_pool && kernels.sage_spark_route
+        && (T_q == T_k) && (num_k_tiles <= 1024) && (num_vid_tiles >= 16);
+
+    ncnn::VkMat q_pool, k_pool, spark_tiles, spark_count;
+    int spark_stride = 0;
+    if (use_spark)
+    {
+        const int topk = std::clamp(int(std::lround(double(rt.spark_topk) * double(num_vid_tiles))), 4, num_vid_tiles - 1);
+        q_pool.create(num_heads * num_q_tiles * 32, size_t(16), 1, opt.workspace_vkallocator);
+        k_pool.create(num_heads * num_k_tiles * 32, size_t(16), 1, opt.workspace_vkallocator);
+        spark_tiles.create(num_heads * num_q_tiles * num_k_tiles, size_t(4), 1, opt.workspace_vkallocator);
+        spark_count.create(num_heads * num_q_tiles, size_t(4), 1, opt.workspace_vkallocator);
+        if (q_pool.empty() || k_pool.empty() || spark_tiles.empty() || spark_count.empty())
+            return -100;
+
+        // 1. Pool 64-row Q & K centroids
+        {
+            std::vector<ncnn::vk_constant_type> c(5);
+            c[0].i = T_q; c[1].i = num_heads; c[2].i = num_q_tiles; c[3].i = num_q_blocks; c[4].i = int(q_i8.cstep * 4);
+            ncnn::VkMat disp; disp.w = num_q_tiles * 32; disp.h = num_heads; disp.c = 1;
+            cmd.record_pipeline(kernels.sage_spark_pool.get(), { q_i8, sq, q_pool }, c, disp);
+        }
+        {
+            std::vector<ncnn::vk_constant_type> c(5);
+            c[0].i = T_k; c[1].i = num_heads; c[2].i = num_k_tiles; c[3].i = num_k_blocks; c[4].i = int(k_i8.cstep * 4);
+            ncnn::VkMat disp; disp.w = num_k_tiles * 32; disp.h = num_heads; disp.c = 1;
+            cmd.record_pipeline(kernels.sage_spark_pool.get(), { k_i8, sk, k_pool }, c, disp);
+        }
+        // 2. Content-adaptive exact Top-K routing per (q_tile, head)
+        {
+            std::vector<ncnn::vk_constant_type> c(6);
+            c[0].i = num_q_tiles; c[1].i = num_k_tiles; c[2].i = vid_k_begin; c[3].i = vid_k_end;
+            c[4].i = topk; c[5].i = num_k_tiles;
+            ncnn::VkMat disp; disp.w = num_q_tiles * 128; disp.h = num_heads; disp.c = 1;
+            cmd.record_pipeline(kernels.sage_spark_route.get(), { q_pool, k_pool, spark_tiles, spark_count }, c, disp);
+        }
+        spark_stride = num_k_tiles;
+    }
+
+    const bool use_sparse = !use_spark && (rt.sparse_window > 0 && rt.sparse_frame_tokens > 0 && rt.sparse_video_rows > 0);
+    std::vector<ncnn::vk_constant_type> c(17);
+    c[0].f = scale * 1.4426950408889634f;
+    c[1].i = T_q;
+    c[2].i = T_k;
+    c[3].i = num_heads;
+    c[4].i = int(q_i8.cstep);
+    c[5].i = int(k_i8.cstep);
+    c[6].i = int(v_f16.cstep);
+    c[7].i = out_cstep_v4;
+    c[8].i = num_q_blocks;
+    c[9].i = num_k_blocks;
+    c[10].u32 = out_base_v4;
+    c[11].i = 0;
+    c[12].i = use_sparse ? rt.sparse_text_rows : 0;
+    c[13].i = use_sparse ? rt.sparse_video_rows : 0;
+    c[14].i = use_sparse ? rt.sparse_frame_tokens : 0;
+    c[15].i = use_sparse ? rt.sparse_window : 0;
+    c[16].i = spark_stride;
+    ncnn::VkMat disp;
+    disp.w = num_q_tiles * 128;
+    disp.h = 1;
+    disp.c = num_heads;
+    cmd.record_pipeline(kernels.sage_i8.get(),
+        { q_i8, k_i8, v_f16, out_view, sq, sk, use_spark ? spark_tiles : sq, use_spark ? spark_count : sk },
+        c, disp);
+    return 0;
+}
+} // namespace
+
 int run_direct_attention_group(const AttentionKernels& kernels, const ncnn::VulkanDevice* device,
     const ncnn::VkMat& q, const ncnn::VkMat& k, const ncnn::VkMat& v, ncnn::VkMat& output,
     int num_heads, ncnn::VkCompute& cmd, const ncnn::Option& opt, float scale)
@@ -1265,15 +1574,16 @@ int run_direct_attention_group(const AttentionKernels& kernels, const ncnn::Vulk
             return -100;
     }
 
+    const auto& rt = kernels.runtime;
     const int keys = k.h;
-    const bool use_sparse = kernels.sparse_window > 0 && kernels.sparse_frame_tokens > 0 && kernels.sparse_video_rows > 0;
+    const bool use_sparse = rt.sparse_window > 0 && rt.sparse_frame_tokens > 0 && rt.sparse_video_rows > 0;
     const auto* pipeline = kernels.pipeline(false, 1, use_sparse);
     if (!pipeline)
         return -1;
     const bool sparse_active = use_sparse && (pipeline->shader_info().push_constant_count == 18);
 
-    // Fast path: Vulkan SageAttention (INT8 16x16x32 QK + FP16 16x16x16 PV)
-    if (!sparse_active && kernels.sage_i8 && kernels.sage_kmean && kernels.sage_quant && kernels.sage_v_fp16
+    // Fast path: Vulkan SageAttention (INT8 16x16x32 QK + FP16 16x16x16 PV + Online PV-Skip + Optional Radial Sparse)
+    if (kernels.sage_i8 && kernels.sage_kmean && kernels.sage_quant && kernels.sage_v_fp16
         && q.w == kDiTHeadWidth && k.w == kDiTHeadWidth && v.w == kDiTHeadWidth && output.w == kDiTHeadWidth
         && q.elemsize == 2 && k.elemsize == 2 && v.elemsize == 2 && output.elemsize == 2)
     {
@@ -1368,28 +1678,9 @@ int run_direct_attention_group(const AttentionKernels& kernels, const ncnn::Vulk
                 disp.c = 1;
                 cmd.record_pipeline(kernels.sage_v_fp16.get(), { v_view, v_f16 }, c, disp);
             }
-            // 5. SageAttention INT8 QK + FP16 PV
-            {
-                std::vector<ncnn::vk_constant_type> c(12);
-                c[0].f = scale;
-                c[1].i = T_q;
-                c[2].i = T_k;
-                c[3].i = num_heads;
-                c[4].i = int(q_i8.cstep);
-                c[5].i = int(k_i8.cstep);
-                c[6].i = int(v_f16.cstep);
-                c[7].i = int(output.cstep / 8);
-                c[8].i = num_q_blocks;
-                c[9].i = num_k_blocks;
-                c[10].u32 = out_base_v4;
-                c[11].i = 0;
-                ncnn::VkMat disp;
-                disp.w = ((T_q + 63) / 64) * 128;
-                disp.h = 1;
-                disp.c = num_heads;
-                cmd.record_pipeline(kernels.sage_i8.get(), { q_i8, k_i8, v_f16, out_view, sq, sk }, c, disp);
-            }
-            return 0;
+            // 5. SageAttention INT8 QK + FP16 PV (exp2 + optional Spark Top-K / radial sparse)
+            return dispatch_sage_i8_core(kernels, q_i8, sq, k_i8, sk, v_f16, out_view,
+                int(output.cstep / 8), out_base_v4, T_q, T_k, num_heads, cmd, opt, scale);
         }
     }
     std::vector<ncnn::vk_constant_type> constants(sparse_active ? 18 : 13);
@@ -1400,10 +1691,10 @@ int run_direct_attention_group(const AttentionKernels& kernels, const ncnn::Vulk
     constants[8].u32 = 0;
     if (sparse_active)
     {
-        constants[13].i = kernels.sparse_text_rows;
-        constants[14].i = kernels.sparse_video_rows;
-        constants[15].i = kernels.sparse_frame_tokens;
-        constants[16].i = kernels.sparse_window;
+        constants[13].i = rt.sparse_text_rows;
+        constants[14].i = rt.sparse_video_rows;
+        constants[15].i = rt.sparse_frame_tokens;
+        constants[16].i = rt.sparse_window;
         constants[17].i = 0;
     }
 
@@ -1452,5 +1743,78 @@ int run_direct_attention_group(const AttentionKernels& kernels, const ncnn::Vulk
 bool register_attention_tiles(ncnn::Net& net, AttentionKernels* kernels)
 {
     return net.register_custom_layer("H3AttentionTiles", create_attention_tiles, nullptr, kernels) == 0;
+}
+
+int run_direct_sage_prequant(const AttentionKernels& kernels, const ncnn::VulkanDevice* device,
+    const ncnn::VkMat& q_i8, const ncnn::VkMat& sq, const ncnn::VkMat& k, const ncnn::VkMat& v_f16,
+    ncnn::VkMat& output, int T_q, int num_heads, ncnn::VkCompute& cmd, const ncnn::Option& opt, float scale)
+{
+    if (!device || !kernels.sage_i8 || !kernels.sage_kmean || !kernels.sage_quant
+        || num_heads <= 0 || k.elempack != 1 || k.c != num_heads || k.w != kDiTHeadWidth || k.elemsize != 2)
+        return -1;
+    if (output.empty() || output.w != kDiTHeadWidth || output.h != T_q || output.c != num_heads || output.elempack != 1)
+    {
+        output.create(kDiTHeadWidth, T_q, num_heads, size_t(2), 1, opt.workspace_vkallocator);
+        if (output.empty())
+            return -100;
+    }
+
+    const uint64_t align = std::max<uint64_t>(16, device->info.physicalDeviceProperties().limits.minStorageBufferOffsetAlignment);
+    auto make_aligned_view = [&](const ncnn::VkMat& src, uint32_t& base_v4) -> ncnn::VkMat
+    {
+        ncnn::VkMat view = src;
+        const uint64_t rem = uint64_t(src.offset) % align;
+        view.offset = src.offset - size_t(rem);
+        base_v4 = uint32_t(rem / 16);
+        return view;
+    };
+
+    uint32_t k_base_v4 = 0, out_base_v4 = 0;
+    const ncnn::VkMat k_view = make_aligned_view(k, k_base_v4);
+    const ncnn::VkMat out_view = make_aligned_view(output, out_base_v4);
+
+    const int T_k = k.h;
+    const int num_k_blocks = (T_k + 15) / 16;
+    const int T_k_pad = num_k_blocks * 16;
+
+    ncnn::VkMat k_mean, k_i8, sk;
+    k_mean.create(kDiTHeadWidth, num_heads, size_t(4), 1, opt.workspace_vkallocator);
+    k_i8.create(8, T_k_pad, num_heads, size_t(16), 1, opt.workspace_vkallocator);
+    sk.create(num_k_blocks, num_heads, size_t(4), 1, opt.workspace_vkallocator);
+    if (k_mean.empty() || k_i8.empty() || sk.empty())
+        return -100;
+
+    // 1. K per-head per-channel mean (for Smooth K)
+    {
+        std::vector<ncnn::vk_constant_type> c(4);
+        c[0].i = T_k;
+        c[1].i = num_heads;
+        c[2].i = int(k.cstep);
+        c[3].u32 = k_base_v4;
+        ncnn::VkMat disp;
+        disp.w = 128;
+        disp.h = num_heads * 4;
+        disp.c = 1;
+        cmd.record_pipeline(kernels.sage_kmean.get(), { k_view, k_mean }, c, disp);
+    }
+    // 2. Smooth & Quantize K -> INT8 per-16-row block
+    {
+        std::vector<ncnn::vk_constant_type> c(7);
+        c[0].i = T_k;
+        c[1].i = num_heads;
+        c[2].i = num_k_blocks;
+        c[3].i = int(k.cstep / 8);
+        c[4].u32 = k_base_v4;
+        c[5].i = int(k_i8.cstep);
+        c[6].i = 1; // subtract_mean = true
+        ncnn::VkMat disp;
+        disp.w = num_k_blocks * 128;
+        disp.h = num_heads;
+        disp.c = 1;
+        cmd.record_pipeline(kernels.sage_quant.get(), { k_view, k_mean, k_i8, sk }, c, disp);
+    }
+    // 3. SageAttention INT8 QK + FP16 PV (pre-quantized Q_i8 & FP16 V + optional Spark Top-K)
+    return dispatch_sage_i8_core(kernels, q_i8, sq, k_i8, sk, v_f16, out_view,
+        int(output.cstep / 8), out_base_v4, T_q, T_k, num_heads, cmd, opt, scale);
 }
 }

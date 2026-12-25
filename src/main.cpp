@@ -50,6 +50,8 @@ void print_usage()
         "  --upscale-size W,H                target pixel dimensions after 3D latent upscaling (multiples of 32)\n"
         "  --upscale-scale VALUE             upscale multiplier for 3D latent upscaler (e.g. 1.5, 2.0)\n"
         "  --sparse-attn N                   Radial block-sparse attention temporal window in latent frames (0=off)\n"
+        "  --spark VALUE                     Spark dynamic content-adaptive Top-K sparse attention ratio in (0,1) (0=off, e.g. 0.2)\n"
+        "  --spectral off|on|speed           Orthonormal 2D-DCT spectral tracing coarse-to-fine denoising (default: off)\n"
         "  --codec-skip VALUE                CTU dynamic static-token pooling ratio in (0,0.9], 0=off (default: 0)\n"
         "  --codec-gop N                     GOP I/B temporal pyramid: Stage-1 half-FPS I-anchor steps (0=off)\n"
         "  --codec-ref-prune VALUE           CodecOPSD reference token prune ratio in [0,0.9] for ref2va (0=off, e.g. 0.65)\n"
@@ -246,6 +248,17 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
         }
         else if (option == "--sparse-attn")
             request.sparse_attn = number<int>(error, value, option);
+        else if (option == "--spark")
+        {
+            if (!h3::parse_float(std::string(value), request.spark_topk) || request.spark_topk < 0.f || request.spark_topk >= 1.f)
+                return fail("--spark expects a ratio in [0, 1) (e.g. 0.2)");
+        }
+        else if (option == "--spectral")
+        {
+            if (value != "off" && value != "on" && value != "speed")
+                return fail("--spectral expects off, on, or speed");
+            request.spectral = std::string(value);
+        }
         else if (option == "--codec-skip")
         {
             if (!h3::parse_float(std::string(value), request.codec_skip) || request.codec_skip < 0.f || request.codec_skip > 0.9f)

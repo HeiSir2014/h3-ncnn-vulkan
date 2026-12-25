@@ -61,7 +61,7 @@ const uint N = 16u;
 const uint UNROLL_WG_M = 4u;    // 4 subgroups = 128 threads, 64 Q rows/WG
 const uint UNROLL_P_N  = 4u;    // 4 K/V tiles = 64 K/V rows/iter
 const uint MAX_OUT_CHUNKS = 8u; // D=128 -> 8 * 16
-const uint UNROLL_V_N  = 2u;    // 2 chunks (32 FP16 cols) per V load
+const uint UNROLL_V_N  = 2u;    // 2 chunks (32 FP16 cols) per V load -> keeps SMEM 17 KB & zero reg spill
 const uint LOCAL_SIZE  = 128u;  // 4 * 32
 const uint QK_STRIDE_U32 = 36u; // 32 uints (128 int8s) + 4 uints padding = 144 bytes
 
@@ -71,21 +71,28 @@ layout(binding = 2) readonly buffer V_f16_blob { uvec4 V_f16_data[]; };
 layout(binding = 3) writeonly buffer top_blob { uvec4 top_blob_data[]; };
 layout(binding = 4) readonly buffer SQ_blob { float SQ_data[]; };
 layout(binding = 5) readonly buffer SK_blob { float SK_data[]; };
+layout(binding = 6) readonly buffer SparkTiles_blob { uint SparkTiles_data[]; };
+layout(binding = 7) readonly buffer SparkCount_blob { uint SparkCount_data[]; };
 
 layout(push_constant) uniform parameter
 {
-    float scale;
+    float scale;        // pre-multiplied by log2(e) for native exp2()
     int src_seqlen;
     int dst_seqlen;
     int num_heads;
-    int Q_cstep_v4;    // int8 uvec4 units per head
-    int K_cstep_v4;    // int8 uvec4 units per head
-    int V_cstep_v4;    // fp16 uvec4 units per head
-    int out_cstep_v4;  // bf16 uvec4 units per head
+    int Q_cstep_v4;     // int8 uvec4 units per head
+    int K_cstep_v4;     // int8 uvec4 units per head
+    int V_cstep_v4;     // fp16 uvec4 units per head
+    int out_cstep_v4;   // bf16 uvec4 units per head
     int num_q_blocks;
     int num_k_blocks;
     uint out_base_v4;
     int q_row_offset;
+    int sparse_text_rows;
+    int sparse_video_rows;
+    int sparse_frame_tokens;
+    int sparse_window;
+    int spark_stride;   // 0=off, >0=Spark dynamic Top-K active (stride = num_k_tiles)
 } p;
 
 // 64 rows * 36 uints = 9,216 bytes (used once for Q, then reused every iteration for K)
@@ -146,7 +153,7 @@ void online_softmax(uint j, uint mi, uint sgi, uint si,
 
         const float old_max = row_max[r];
         const float new_max = max(old_max, reduceN_max(tile_max, lanes_per_row));
-        const float correction = exp(old_max - new_max);
+        const float correction = exp2(old_max - new_max);
         row_max[r] = new_max;
 
         float sum_acc = 0.0;
@@ -155,7 +162,7 @@ void online_softmax(uint j, uint mi, uint sgi, uint si,
             const uint n = e * lanes_per_row + lane;
             const uint idx = ((sgi * UNROLL_P_N + (n >> 4)) * M + local_row) * N + (n & 15u);
             const bool valid = valid_row && (j * N + n < uint(p.dst_seqlen));
-            const float prob = valid ? exp(scores[e] - new_max) : 0.f;
+            const float prob = valid ? exp2(scores[e] - new_max) : 0.f;
             sum_acc += prob;
             tmp_s[idx] = prob;
         }
@@ -178,7 +185,7 @@ void rescale_output(inout MAT_ACC om[MAX_OUT_CHUNKS], uint sgi)
 float coopmat_reduce_max(const in float a, const in float b) { return max(a, b); }
 float coopmat_reduce_add(const in float a, const in float b) { return a + b; }
 float coopmat_max(const in uint row, const in uint col, const in float a, const in float b) { return max(a, b); }
-float coopmat_correction(const in uint row, const in uint col, const in float old_max, const in float new_max) { return exp(old_max - new_max); }
+float coopmat_correction(const in uint row, const in uint col, const in float old_max, const in float new_max) { return exp2(old_max - new_max); }
 
 float coopmat_mask_tail(const in uint row, const in uint col, const in float value, const in uint row_base, const in uint col_base)
 {
@@ -191,7 +198,7 @@ float coopmat_softmax(const in uint row, const in uint col, const in float value
 {
     if (row_base + row >= uint(p.src_seqlen) || col_base + col >= uint(p.dst_seqlen))
         return 0.f;
-    return exp(value - row_max);
+    return exp2(value - row_max);
 }
 #endif
 
@@ -259,10 +266,37 @@ void main()
 #endif
 
     const uint dst_tiles = (uint(p.dst_seqlen) + 15u) >> 4;
+    const bool use_spark = (p.spark_stride > 0);
+    const bool use_sparse = !use_spark && (p.sparse_window > 0 && p.sparse_frame_tokens > 0 && p.sparse_video_rows > 0);
+    const int v_begin = p.sparse_text_rows;
+    const int v_end = p.sparse_text_rows + p.sparse_video_rows;
+    const int wg_q0 = int(wgi * 64u) + p.q_row_offset;
+    const int wg_q1 = min(wg_q0 + 63, p.src_seqlen - 1 + p.q_row_offset);
+    const bool wg_in_video = use_sparse && (wg_q0 >= v_begin) && (wg_q1 < v_end);
+    const int qf_min = wg_in_video ? ((wg_q0 - v_begin) / p.sparse_frame_tokens) : 0;
+    const int qf_max = wg_in_video ? ((wg_q1 - v_begin) / p.sparse_frame_tokens) : 0;
 
-    // 3. Main FlashAttention loop: 64 K/V rows per iteration
-    [[dont_unroll]] for (uint j = 0u; j < dst_tiles; j += UNROLL_P_N)
+    const uint spark_row = gz * wgmm + wgi;
+    const uint spark_base = spark_row * uint(p.spark_stride);
+    const uint num_iters = use_spark ? SparkCount_data[spark_row] : ((dst_tiles + UNROLL_P_N - 1u) / UNROLL_P_N);
+
+    // 3. Main FlashAttention loop: 64 K/V rows per iteration (dense, radial sparse, or Spark Top-K indirect)
+    [[dont_unroll]] for (uint iter = 0u; iter < num_iters; iter++)
     {
+        const uint j = use_spark ? (SparkTiles_data[spark_base + iter] * UNROLL_P_N) : (iter * UNROLL_P_N);
+        if (wg_in_video)
+        {
+            const int k0 = int(j * 16u);
+            const int k1 = min(k0 + 63, p.dst_seqlen - 1);
+            if (k0 >= v_begin && k1 < v_end)
+            {
+                const int kf_min = (k0 - v_begin) / p.sparse_frame_tokens;
+                const int kf_max = (k1 - v_begin) / p.sparse_frame_tokens;
+                if (kf_max < qf_min - p.sparse_window || kf_min > qf_max + p.sparse_window)
+                    continue;
+            }
+        }
+
         // Load 64x128 K_i8 into tmp_qk
         [[unroll]] for (uint q = 0u; q < 4u; q++)
         {
@@ -295,7 +329,7 @@ void main()
             }
         }
 
-        // Dequantize INT32 -> FP32 scores using per-16-row block scales
+        // Dequantize INT32 -> FP32 scores (already scaled by log2(e)) using per-16-row block scales
         MAT_ACC qkm[UNROLL_P_N];
         [[unroll]] for (uint zp = 0u; zp < UNROLL_P_N; zp++)
         {
@@ -304,7 +338,7 @@ void main()
                 qkm[zp][i] = float(qkm_i32[zp][i]) * factor;
         }
 
-        // Online Softmax
+        // Online Softmax (native exp2, zero workgroup barriers in softmax)
 #if coopmat_reductions
         [[unroll]] for (uint zp = 0u; zp < UNROLL_P_N; zp++)
         {
@@ -315,22 +349,20 @@ void main()
 #endif
         }
 
-        MAT_ACC tile_maxm = qkm[0];
+        MAT_ACC new_maxm = qkm[0];
         [[unroll]] for (uint zp = 1u; zp < UNROLL_P_N; zp++)
         {
 #if ncnn_VK_EXT_cooperative_matrix_maintenance1
-            coopMatPerElementEXT(tile_maxm, tile_maxm, coopmat_max, qkm[zp]);
+            coopMatPerElementEXT(new_maxm, new_maxm, coopmat_max, qkm[zp]);
 #elif ncnn_VK_NV_cooperative_matrix2
-            coopMatPerElementNV(tile_maxm, tile_maxm, coopmat_max, qkm[zp]);
+            coopMatPerElementNV(new_maxm, new_maxm, coopmat_max, qkm[zp]);
 #endif
         }
-
-        MAT_ACC new_maxm;
 #if ncnn_VK_EXT_cooperative_matrix_maintenance1
-        coopMatReduceEXT(new_maxm, tile_maxm, gl_CooperativeMatrixReduceRowEXT, coopmat_reduce_max);
+        coopMatReduceEXT(new_maxm, new_maxm, gl_CooperativeMatrixReduceRowEXT, coopmat_reduce_max);
         coopMatPerElementEXT(new_maxm, new_maxm, coopmat_max, row_maxm);
 #elif ncnn_VK_NV_cooperative_matrix2
-        coopMatReduceNV(new_maxm, tile_maxm, gl_CooperativeMatrixReduceRowNV, coopmat_reduce_max);
+        coopMatReduceNV(new_maxm, new_maxm, gl_CooperativeMatrixReduceRowNV, coopmat_reduce_max);
         coopMatPerElementNV(new_maxm, new_maxm, coopmat_max, row_maxm);
 #endif
 
@@ -355,35 +387,15 @@ void main()
 
         [[unroll]] for (uint c = 0u; c < MAX_OUT_CHUNKS; c++)
             om[c] = om[c] * correction;
-#else
-        [[unroll]] for (uint zp = 0u; zp < UNROLL_P_N; zp++)
-        {
-            coopMatStore(qkm[zp], tmp_s, (sgi * UNROLL_P_N + zp) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
-        }
-        subgroupBarrier();
-        online_softmax(j, mi, sgi, si, row_max, row_sum);
-        subgroupBarrier();
-        rescale_output(om, sgi);
-#endif
 
-        // Convert P from FP32 -> FP16 MatrixA
         MAT_P_F16 pm[UNROLL_P_N];
         [[unroll]] for (uint zp = 0u; zp < UNROLL_P_N; zp++)
         {
-            MAT_ACC a;
-#if coopmat_reductions
-            a = qkm[zp];
-#else
-            coopMatLoad(a, tmp_s, (sgi * UNROLL_P_N + zp) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
-#endif
 #if coopmat_conversions
-            pm[zp] = MAT_P_F16(a);
+            pm[zp] = MAT_P_F16(qkm[zp]);
 #else
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> b
-                = coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(a);
-#if !coopmat_reductions
-            subgroupBarrier();
-#endif
+                = coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(qkm[zp]);
             coopMatStore(b, tmp_s, (sgi * UNROLL_P_N + zp) * 256u, 16u * coopmat_16bit_stride_scale,
                 gl_CooperativeMatrixLayoutRowMajor);
 #endif
@@ -395,6 +407,40 @@ void main()
             coopMatLoad(pm[zp], tmp_s, (sgi * UNROLL_P_N + zp) * 256u, 16u * coopmat_16bit_stride_scale,
                 gl_CooperativeMatrixLayoutRowMajor);
         }
+#endif
+#else
+        [[unroll]] for (uint zp = 0u; zp < UNROLL_P_N; zp++)
+        {
+            coopMatStore(qkm[zp], tmp_s, (sgi * UNROLL_P_N + zp) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        subgroupBarrier();
+        online_softmax(j, mi, sgi, si, row_max, row_sum);
+        subgroupBarrier();
+        rescale_output(om, sgi);
+
+        MAT_P_F16 pm[UNROLL_P_N];
+        [[unroll]] for (uint zp = 0u; zp < UNROLL_P_N; zp++)
+        {
+            MAT_ACC a;
+            coopMatLoad(a, tmp_s, (sgi * UNROLL_P_N + zp) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+#if coopmat_conversions
+            pm[zp] = MAT_P_F16(a);
+#else
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> b
+                = coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(a);
+            subgroupBarrier();
+            coopMatStore(b, tmp_s, (sgi * UNROLL_P_N + zp) * 256u, 16u * coopmat_16bit_stride_scale,
+                gl_CooperativeMatrixLayoutRowMajor);
+#endif
+        }
+#if !coopmat_conversions
+        subgroupBarrier();
+        [[unroll]] for (uint zp = 0u; zp < UNROLL_P_N; zp++)
+        {
+            coopMatLoad(pm[zp], tmp_s, (sgi * UNROLL_P_N + zp) * 256u, 16u * coopmat_16bit_stride_scale,
+                gl_CooperativeMatrixLayoutRowMajor);
+        }
+#endif
 #endif
 
         // Prefetch first V_f16 chunk (64 rows x 32 FP16s = 256 uvec4s -> 2 uvec4s/thread)

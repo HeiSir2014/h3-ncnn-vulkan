@@ -18,6 +18,7 @@ namespace h3
 {
 class ReferenceKVCache;
 struct AttentionKernels;
+struct AttentionRuntimeConfig;
 class Lora;
 
 class H3ModelSet
@@ -33,7 +34,7 @@ public:
     const ncnn::VulkanDevice* device() const;
     ReferenceKVCache* reference_cache() const { return cache_.get(); }
     const AttentionKernels* attention() const { return attention_.get(); }
-    AttentionKernels* attention_mut() const { return attention_.get(); }
+    AttentionRuntimeConfig* attention_runtime() const;
     ncnn::Net* prepare(std::string& error, Component component);
     ncnn::Net* prepare_sidecar_vae(std::string& error);
     void release_sidecar_vae();

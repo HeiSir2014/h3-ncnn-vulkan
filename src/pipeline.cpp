@@ -3,6 +3,7 @@
 #include "audio_io.h"
 #include "audio_vae.h"
 #include "codec_pruner.h"
+#include "spectral.h"
 #include "ref_lora.h"
 #include "taeh3.h"
 #include "condition_tables.h"
@@ -1023,7 +1024,8 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
     bool dpb_refresh_beat, bool dpb_idr_beat, const std::string& checkpoint_dir, const std::string& preview_dir,
     Sampler sampler, Clip& clip, const RefRowLoRA* ref_lora = nullptr,
     bool stream_vae = false, const std::string& stream_rgb_path = "",
-    const std::string& live_webm_path = "", const std::vector<int>& reroll_wins = {})
+    const std::string& live_webm_path = "", const std::vector<int>& reroll_wins = {},
+    const SpectralPlan* spectral_plan = nullptr, float spark_topk = 0.f)
 {
     const auto& workload = clip.workload;
     const int width = workload.width, height = workload.height;
@@ -1156,6 +1158,8 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
     Clock::time_point denoise_start = Clock::now();
     int start_step = 0;
 
+    const bool use_spectral = spectral_plan && spectral_plan->active && !two_stage;
+    ncnn::Mat spectral_eps_dct, spectral_coarse_init;
     if (two_stage)
     {
         auto draft_layout = make_transformer_layout(
@@ -1198,7 +1202,7 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
             return false;
         }
         {
-            Transformer draft_transformer(models, component, draft_layout, bank, sparse_attn);
+            Transformer draft_transformer(models, component, draft_layout, bank, sparse_attn, nullptr, spark_topk);
             denoise_start = Clock::now();
             for (int i = 0; i < draft_steps; i++)
             {
@@ -1276,6 +1280,15 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
             return false;
         }
         fill_video_noise(noise, initial, false);
+        if (use_spectral)
+        {
+            if (!spectral_init_coarse(initial, spectral_eps_dct, spectral_coarse_init,
+                    spectral_plan->coarse_lw, spectral_plan->coarse_lh))
+            {
+                error = "cannot initialize 2D-DCT spectral coarse latent";
+                return false;
+            }
+        }
         patchify_video(initial, video, video_start);
         initial.release();
         std::fprintf(stderr, "packed rows %d text + %d video + %d audio\n", layout.text_rows, video.h, audio.h);
@@ -1435,7 +1448,7 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
             beat_layouts.push_back(make_transformer_layout(
                 tags_b, conditions, latent_w, latent_h, win_lat, win_audio, reference));
             beat_transformers.push_back(
-                std::make_unique<Transformer>(models, component, beat_layouts.back(), bank, sparse_attn));
+                std::make_unique<Transformer>(models, component, beat_layouts.back(), bank, sparse_attn, nullptr, spark_topk));
         }
         auto beat_for_win = [&](int w) -> int {
             return num_beats > 0 ? win_to_beat[std::clamp(w, 0, num_win - 1)] : 0;
@@ -1608,7 +1621,7 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                 }
                 for (int b = 0; b < beat_count; b++)
                     dpb_transformers.push_back(
-                        std::make_unique<Transformer>(models, component, dpb_layouts[b], bank, sparse_attn));
+                        std::make_unique<Transformer>(models, component, dpb_layouts[b], bank, sparse_attn, nullptr, spark_topk));
                 dpb_video.create(video.w, ltp_rows + win_lat * hw_tok);
                 if (dpb_video.empty())
                 {
@@ -1939,7 +1952,7 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
                     const auto& tags0 = num_beats > 0 ? clip.md_prompts[b_idx].tags : base_tags;
                     auto win0_layout = make_transformer_layout(
                         tags0, md_win0_conditions, latent_w, latent_h, win_lat, win_audio, reference);
-                    Transformer win0_transformer(models, component, win0_layout, bank, sparse_attn);
+                    Transformer win0_transformer(models, component, win0_layout, bank, sparse_attn, nullptr, spark_topk);
                     ncnn::Mat win0_video(video.w, video_start + win_lat * hw_tok);
                     std::memcpy(win0_video.row(0), video.row(0), size_t(video_start) * video.w * sizeof(float));
                     std::memcpy(win0_video.row(video_start), video.row(video_start),
@@ -2615,10 +2628,143 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
     }
     else
     {
-        Transformer transformer(models, component, layout, bank, sparse_attn, ref_lora);
+        Transformer transformer(models, component, layout, bank, sparse_attn, ref_lora, spark_topk);
         std::vector<float> old_video_denoised, old_audio_denoised;
         GaussianNoise lcm_noise(seed ^ 0x9e3779b97f4a7c15ull);
         int refine_start_step = start_step;
+
+        // Orthonormal 2D-DCT Spectral Tracing: run early high-noise steps on a coarse pixel-center-aligned
+        // grid, then orthonormal-DCT expand & variance-align onto the full-res canvas for detail refinement.
+        if (use_spectral && start_step == 0 && spectral_plan->coarse_steps > 0)
+        {
+            const int c_lw = spectral_plan->coarse_lw;
+            const int c_lh = spectral_plan->coarse_lh;
+            const int c_steps = spectral_plan->coarse_steps;
+            const int c_hw_tok = (c_lw / 2) * (c_lh / 2);
+            const int c_gen_rows = latent_frames * c_hw_tok;
+            const auto c_layout = make_spectral_layout(layout, latent_w, latent_h, c_lw, c_lh, latent_frames);
+
+            ncnn::Mat c_video(video.w, video_start + c_gen_rows);
+            if (c_video.empty())
+            {
+                error = "cannot allocate spectral coarse video buffer";
+                return false;
+            }
+            if (video_start > 0)
+                std::memcpy(c_video.row(0), video.row(0), size_t(video_start) * video.w * sizeof(float));
+            patchify_video(spectral_coarse_init, c_video, video_start);
+            spectral_coarse_init.release();
+
+            std::fprintf(stderr, "[Spectral %s] Stage 1 coarse %dx%d -> %dx%d lat (%d -> %d video tok, steps 1..%d/%d, r=%.3f)\n",
+                spectral_plan->mode.c_str(), c_lw, c_lh, latent_w, latent_h,
+                video.h - video_start, c_gen_rows, c_steps, total_steps, spectral_plan->grow_ratio);
+
+            const int generated_audio = audio.h - audio_start;
+            const size_t a_count = size_t(audio.w) * generated_audio;
+            const size_t c_v_count = size_t(c_gen_rows) * video.w;
+
+            for (int i = 0; i < c_steps; i++)
+            {
+                const auto step_t = Clock::now();
+                ncnn::Mat c_v_vel, a_vel;
+                const float video_time = 1.f - video_sigmas[i], audio_time = 1.f - audio_sigmas[i];
+                if (!transformer.predict_packed(error, c_layout, c_video, audio, clip.text, i,
+                        video_time, audio_time, c_v_vel, a_vel, 0,
+                        has_drive_audio ? audio_frames : 0, has_drive_audio))
+                    return false;
+
+                const float* v_vel = c_v_vel.row(c_v_vel.h - c_gen_rows);
+                const float* a_vel_p = a_vel.row(a_vel.h - generated_audio);
+                const bool is_grow = (i + 1 == c_steps);
+
+                if (sampler == Sampler::Lcm)
+                {
+                    if (is_grow)
+                    {
+                        // Extract clean coarse x0_hat, orthonormal 2D-DCT expand with scale r, then re-noise at sigma_next
+                        ncnn::Mat c_x0_patch(video.w, c_gen_rows);
+                        if (c_x0_patch.empty())
+                        {
+                            error = "cannot allocate spectral LCM x0 buffer";
+                            return false;
+                        }
+                        const float sigma = video_sigmas[i];
+                        const float* x_ptr = c_video.row(video_start);
+                        float* x0_ptr = c_x0_patch.row(0);
+                        for (size_t k = 0; k < c_v_count; k++)
+                            x0_ptr[k] = x_ptr[k] + sigma * v_vel[k];
+
+                        ncnn::Mat c_x0 = unpatchify_video(c_x0_patch, 0, c_lw, c_lh, latent_frames);
+                        ncnn::Mat full_x0;
+                        if (c_x0.empty() || !spectral_expand_and_align(c_x0, spectral_eps_dct, full_x0, 0.f, spectral_plan->grow_ratio))
+                        {
+                            error = "cannot expand spectral LCM x0 latent";
+                            return false;
+                        }
+                        const float sigma_next = video_sigmas[i + 1];
+                        if (sigma_next > 0.f)
+                        {
+                            const float keep = 1.f - sigma_next;
+                            const size_t plane = size_t(full_x0.w) * full_x0.h * full_x0.d;
+                            std::vector<float> step_eps(plane * full_x0.c);
+                            lcm_noise.fill(step_eps.data(), step_eps.size());
+                            for (int ch = 0; ch < full_x0.c; ch++)
+                            {
+                                float* dst = full_x0.channel(ch);
+                                const float* ep = step_eps.data() + size_t(ch) * plane;
+                                for (size_t k = 0; k < plane; k++)
+                                    dst[k] = keep * dst[k] + sigma_next * ep[k];
+                            }
+                        }
+                        patchify_video(full_x0, video, video_start);
+                    }
+                    else
+                    {
+                        lcm_step(c_video.row(video_start), v_vel, c_v_count, video_sigmas[i], video_sigmas[i + 1], lcm_noise);
+                    }
+                    if (!has_drive_audio)
+                        lcm_step(audio.row(audio_start), a_vel_p, a_count, audio_sigmas[i], audio_sigmas[i + 1], lcm_noise);
+                }
+                else
+                {
+                    const float target_sigma = is_grow ? spectral_plan->base_sigma_at_grow : video_sigmas[i + 1];
+                    if (sampler == Sampler::ResMultistep)
+                    {
+                        const float v_prev = i > 0 ? video_sigmas[i - 1] : 0.f;
+                        const float a_prev = i > 0 ? audio_sigmas[i - 1] : 0.f;
+                        res_multistep_step(c_video.row(video_start), v_vel, c_v_count, video_sigmas[i], target_sigma,
+                            v_prev, old_video_denoised);
+                        if (!has_drive_audio)
+                            res_multistep_step(audio.row(audio_start), a_vel_p, a_count, audio_sigmas[i], audio_sigmas[i + 1],
+                                a_prev, old_audio_denoised);
+                    }
+                    else
+                    {
+                        euler_step(c_video.row(video_start), v_vel, c_v_count, video_sigmas[i], target_sigma);
+                        if (!has_drive_audio)
+                            euler_step(audio.row(audio_start), a_vel_p, a_count, audio_sigmas[i], audio_sigmas[i + 1]);
+                    }
+                    if (is_grow)
+                    {
+                        const double t_next = double(target_sigma);
+                        const double r = double(spectral_plan->grow_ratio);
+                        const float scale_k = static_cast<float>(r / (1.0 + (r - 1.0) * t_next));
+                        ncnn::Mat c_x = unpatchify_video(c_video, video_start, c_lw, c_lh, latent_frames);
+                        ncnn::Mat full_x;
+                        if (c_x.empty() || !spectral_expand_and_align(c_x, spectral_eps_dct, full_x, target_sigma, scale_k))
+                        {
+                            error = "cannot expand spectral latent to full resolution";
+                            return false;
+                        }
+                        patchify_video(full_x, video, video_start);
+                        old_video_denoised.clear();
+                    }
+                }
+                std::fprintf(stderr, "DiT[spectral %dx%d] %d/%d %.2f s\n", c_lw, c_lh, i + 1, total_steps, elapsed_seconds(step_t));
+            }
+            spectral_eps_dct.release();
+            refine_start_step = c_steps;
+        }
 
         // Stage 1 + 2 (GOP I/B Temporal Pyramid): denoise half-rate I-frame anchors at native 3D RoPE
         // timestamps, synthesize missing B-frames via 24-ch latent bidirectional MV warping, then hand off
@@ -2940,6 +3086,7 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
         int pi_steps = 0;
         std::vector<float> video_sigmas;
         std::vector<float> audio_sigmas;
+        SpectralPlan spectral_plan;
         std::array<Bank, 4> banks;
     };
 
@@ -3003,6 +3150,34 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
         };
         item.video_sigmas = schedule_for(video_shift);
         item.audio_sigmas = schedule_for(audio_shift);
+        if (!request.spectral.empty() && request.spectral != "off")
+        {
+            if (request.spectral != "on" && request.spectral != "speed")
+            {
+                error = "--spectral expects off, on, or speed";
+                return false;
+            }
+            if (request.md_window > 0)
+            {
+                error = "--spectral is incompatible with --md-window";
+                return false;
+            }
+            if (request.codec_gop > 0)
+            {
+                error = "--spectral is incompatible with --codec-gop";
+                return false;
+            }
+            if (request.draft_scale > 0.f)
+            {
+                error = "--spectral is incompatible with --draft-scale";
+                return false;
+            }
+            if (item.steps - 1 < 3)
+            {
+                error = "--spectral requires at least 3 denoising steps";
+                return false;
+            }
+        }
 
         clips.resize(item.clip_offset + item.clip_count);
         for (size_t i = 0; i < item.clip_count; i++)
@@ -3314,6 +3489,13 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
                         uint64_t(block.width) * block.height * 3 * (block.frames[0].data == block.frames[1].data ? 1 : 2));
                 }
             }
+            if (i == 0 && !bake_only && !request.spectral.empty() && request.spectral != "off")
+            {
+                const bool is_lcm = (request.sampler == "lcm");
+                item.spectral_plan = make_spectral_plan(request.spectral,
+                    item.width / kSpatialScale, item.height / kSpatialScale,
+                    item.steps - 1, is_lcm, item.video_sigmas);
+            }
             clip.bank = int(has_video) + 2 * int(has_audio);
             auto& bank = item.banks[clip.bank];
             if (bank.schedule.empty())
@@ -3322,9 +3504,10 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
                     bank.schedule.push_back(
                         modulation_times(1.f - item.video_sigmas[step], 1.f - item.audio_sigmas[step], has_video, has_audio));
 
-                const bool base_schedule = !item.pi_steps && video_shift == default_video_shift
+                const bool spectral_shifted = item.spectral_plan.active && (request.sampler != "lcm");
+                const bool base_schedule = !spectral_shifted && !item.pi_steps && video_shift == default_video_shift
                     && (!lora || (!lora->simple_schedule() && lora->modulation_key().empty()));
-                const bool pi_schedule = (item.pi_steps == 2 || item.pi_steps == 4) && item.steps == item.pi_steps + 1
+                const bool pi_schedule = !spectral_shifted && (item.pi_steps == 2 || item.pi_steps == 4) && item.steps == item.pi_steps + 1
                     && video_shift == default_video_shift && !has_audio;
                 bank.preset = base_schedule || pi_schedule ? clip.bank : -1;
                 if (!bank.data.prepare(error, models, reference, bank.schedule, bank.preset,
@@ -3504,7 +3687,9 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
                     request.stream_vae && request.latent_upscaler.empty() && item.clip_count == 1,
                     request.output + ".stream.rgb",
                     request.live_webm,
-                    request.reroll_wins))
+                    request.reroll_wins,
+                    item.spectral_plan.active ? &item.spectral_plan : nullptr,
+                    request.spark_topk))
                 return false;
         }
     }
@@ -3577,6 +3762,7 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
         std::vector<ncnn::Mat> lq_frames;
         if (use_vsr)
             lq_frames.reserve(item.total_frames);
+        RelayVSRPrefetcher vsr_prefetch;
         for (size_t i = 0; i < item.clip_count; i++)
         {
             auto& clip = clips[item.clip_offset + i];
@@ -3627,7 +3813,11 @@ bool generate_batch(std::string& error, const std::vector<BatchJob>& jobs)
             }
             else
             {
-                if (!decode_video(error, models, clip.video, write_frame))
+                auto on_vae_loaded = [&]() {
+                    if (use_vsr)
+                        vsr_prefetch.start(request.vsr_wan_path);
+                };
+                if (!decode_video(error, models, clip.video, write_frame, on_vae_loaded))
                     return false;
                 clip.video.release();
             }

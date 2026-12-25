@@ -9,49 +9,79 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 
 namespace h3
 {
 namespace
 {
+bool get_video_tile_rope(std::string& error, int frames, int x_size, int y_size, ncnn::Mat& out_cos, ncnn::Mat& out_sin)
+{
+    static std::mutex rope_mu;
+    static int cached_f = 0, cached_x = 0, cached_y = 0;
+    static ncnn::Mat cached_cos, cached_sin;
+    std::lock_guard<std::mutex> lock(rope_mu);
+    if (cached_f != frames || cached_x != x_size || cached_y != y_size || cached_cos.empty() || cached_sin.empty())
+    {
+        const int rows = frames * x_size * y_size;
+        ncnn::Mat cosine(48, rows + 5, 1), sine(48, rows + 5, 1);
+        if (cosine.empty() || sine.empty())
+        {
+            error = "cannot allocate video decoder RoPE tables";
+            return false;
+        }
+        float frequency[8];
+        for (int i = 0; i < 8; i++)
+            frequency[i] = 1.f / std::pow(100.f, (float)i / 8);
+        for (int row = 0; row < rows + 5; row++)
+        {
+            float* cos_row = cosine.channel(0).row(row);
+            float* sin_row = sine.channel(0).row(row);
+            float pos[3] = {};
+            if (row < rows)
+            {
+                const int t = row / (x_size * y_size), h = (row / x_size) % y_size, w = row % x_size;
+                pos[0] = 2.f * ((t + 0.5f) / frames) - 1.f;
+                pos[1] = 2.f * ((h + 0.5f) / y_size) - 1.f;
+                pos[2] = 2.f * ((w + 0.5f) / x_size) - 1.f;
+            }
+            for (int axis = 0; axis < 3; axis++)
+                for (int f = 0; f < 8; f++)
+                {
+                    const int j = axis * 8 + f;
+                    const float angle = (6.28318530717958647692f * pos[axis]) * frequency[f];
+                    cos_row[j] = cos_row[j + 24] = std::cos(angle);
+                    sin_row[j] = sin_row[j + 24] = std::sin(angle);
+                }
+        }
+        cached_f = frames; cached_x = x_size; cached_y = y_size;
+        cached_cos = cosine; cached_sin = sine;
+    }
+    out_cos = cached_cos;
+    out_sin = cached_sin;
+    return true;
+}
+
 ncnn::Mat decode_video_tile(std::string& error, const ncnn::Net& net, const ncnn::Mat& video, int start,
     const TileSpan& x, const TileSpan& y, ReusableWorkspace* workspace)
 {
     const int frames = kVaeClipLatents + kVaeTailLatents;
     const int rows = frames * x.size * y.size;
-    ncnn::Mat input(kVideoLatentChannels, rows), cosine(48, rows + 5, 1), sine(48, rows + 5, 1);
-    if (input.empty() || cosine.empty() || sine.empty())
+    ncnn::Mat cosine, sine;
+    if (!get_video_tile_rope(error, frames, x.size, y.size, cosine, sine))
+        return {};
+    ncnn::Mat input(kVideoLatentChannels, rows);
+    if (input.empty())
     {
         error = "cannot allocate video decoder inputs";
         return {};
     }
-
-    float frequency[8];
-    for (int i = 0; i < 8; i++)
-        frequency[i] = 1.f / std::pow(100.f, (float)i / 8);
-    for (int row = 0; row < rows + 5; row++)
+    for (int row = 0; row < rows; row++)
     {
-        float* cos_row = cosine.channel(0).row(row);
-        float* sin_row = sine.channel(0).row(row);
-        float pos[3] = {};
-        if (row < rows)
-        {
-            const int t = row / (x.size * y.size), h = (row / x.size) % y.size, w = row % x.size;
-            pos[0] = 2.f * ((t + 0.5f) / frames) - 1.f;
-            pos[1] = 2.f * ((h + 0.5f) / y.size) - 1.f;
-            pos[2] = 2.f * ((w + 0.5f) / x.size) - 1.f;
-            float* values = input.row(row);
-            for (int c = 0; c < kVideoLatentChannels; c++)
-                values[c] = video.channel(c).depth(start + t).row(y.start + h)[x.start + w];
-        }
-        for (int axis = 0; axis < 3; axis++)
-            for (int f = 0; f < 8; f++)
-            {
-                const int j = axis * 8 + f;
-                const float angle = (6.28318530717958647692f * pos[axis]) * frequency[f];
-                cos_row[j] = cos_row[j + 24] = std::cos(angle);
-                sin_row[j] = sin_row[j + 24] = std::sin(angle);
-            }
+        const int t = row / (x.size * y.size), h = (row / x.size) % y.size, w = row % x.size;
+        float* values = input.row(row);
+        for (int c = 0; c < kVideoLatentChannels; c++)
+            values[c] = video.channel(c).depth(start + t).row(y.start + h)[x.start + w];
     }
 
     std::vector<ncnn::Mat> outputs;
@@ -87,7 +117,8 @@ ncnn::Mat decode_video_tile(std::string& error, const ncnn::Net& net, const ncnn
 }
 }
 
-bool decode_video(std::string& error, H3ModelSet& models, ncnn::Mat& video, const WriteFrame& write_frame)
+bool decode_video(std::string& error, H3ModelSet& models, ncnn::Mat& video, const WriteFrame& write_frame,
+    const std::function<void()>& on_loaded)
 {
     using Clock = std::chrono::steady_clock;
     const auto t_vae_load = Clock::now();
@@ -95,6 +126,8 @@ bool decode_video(std::string& error, H3ModelSet& models, ncnn::Mat& video, cons
     if (!net)
         return false;
     const double vae_load_s = std::chrono::duration<double>(Clock::now() - t_vae_load).count();
+    if (on_loaded)
+        on_loaded();
     double vae_gpu_s = 0.0, vae_enc_s = 0.0;
     for (int c = 0; c < kVideoLatentChannels; c++)
     {

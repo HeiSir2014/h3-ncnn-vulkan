@@ -47,7 +47,21 @@ struct AttentionPipelines
     }
 };
 
-// All transformer blocks on a device share the same D=128 pipelines.
+// Per-run / per-step mutable attention execution config (separated from immutable device pipelines).
+struct AttentionRuntimeConfig
+{
+    bool use_scaled_fp16 = true;
+    int unpack_heads = 0;
+    int scaled_heads = 0;
+    ReferenceKVCache* cache = nullptr;
+    int sparse_text_rows = 0;
+    int sparse_video_rows = 0;
+    int sparse_frame_tokens = 0;
+    int sparse_window = 0;
+    float spark_topk = 0.f; // 0=off, (0,1)=Spark content-adaptive Top-K ratio for video blocks
+};
+
+// All transformer blocks on a device share the same D=128 immutable pipelines.
 struct AttentionKernels
 {
     AttentionKernels();
@@ -60,20 +74,17 @@ struct AttentionKernels
     std::unique_ptr<ncnn::Pipeline> convert_fp16;
     std::unique_ptr<ncnn::Pipeline> permute;
     std::unique_ptr<ncnn::Pipeline> concat;
-    // Vulkan SageAttention (INT8 16x16x32 QK + FP16 16x16x16 PV)
+    // Vulkan SageAttention (INT8 16x16x32 QK + FP16 16x16x16 PV) + Spark Dynamic Top-K Router
     std::unique_ptr<ncnn::Pipeline> sage_kmean;
     std::unique_ptr<ncnn::Pipeline> sage_quant;
     std::unique_ptr<ncnn::Pipeline> sage_v_fp16;
     std::unique_ptr<ncnn::Pipeline> sage_i8;
+    std::unique_ptr<ncnn::Pipeline> sage_spark_pool;
+    std::unique_ptr<ncnn::Pipeline> sage_spark_route;
     bool prefer_native = false;
-    bool use_scaled_fp16 = true;
-    int unpack_heads = 0;
-    int scaled_heads = 0;
-    ReferenceKVCache* cache = nullptr;
-    int sparse_text_rows = 0;
-    int sparse_video_rows = 0;
-    int sparse_frame_tokens = 0;
-    int sparse_window = 0;
+
+    // Mutable per-run/per-step runtime state (callers mutate only `runtime`, never compiled pipelines).
+    AttentionRuntimeConfig runtime;
 
     const ncnn::Pipeline* pipeline(bool split, int unpack, bool sparse = false) const
     {
@@ -115,6 +126,9 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
 int run_direct_attention_group(const AttentionKernels& kernels, const ncnn::VulkanDevice* device,
     const ncnn::VkMat& q, const ncnn::VkMat& k, const ncnn::VkMat& v, ncnn::VkMat& output,
     int num_heads, ncnn::VkCompute& cmd, const ncnn::Option& opt, float scale);
+int run_direct_sage_prequant(const AttentionKernels& kernels, const ncnn::VulkanDevice* device,
+    const ncnn::VkMat& q_i8, const ncnn::VkMat& sq, const ncnn::VkMat& k, const ncnn::VkMat& v_f16,
+    ncnn::VkMat& output, int T_q, int num_heads, ncnn::VkCompute& cmd, const ncnn::Option& opt, float scale);
 bool direct_attention_plane(uint64_t width, uint64_t heads, uint64_t batch, size_t scalar_bytes, unsigned pack);
 AttentionTile attention_tile(int queries, int keys, int heads, size_t scalar_bytes, bool flash, bool packed);
 bool register_attention_tiles(ncnn::Net& net, AttentionKernels* kernels = nullptr);

@@ -387,12 +387,28 @@ struct VsrEngine
     std::unique_ptr<ncnn::Pipeline> p_elem;
     std::unique_ptr<ncnn::Pipeline> p_copy_f32;
     std::unique_ptr<ncnn::Pipeline> p_conv3x3_s2;
+    std::unique_ptr<ncnn::Pipeline> p_im2col_3x3_s2;
     std::unique_ptr<ncnn::Pipeline> p_bicubic_ps16;
 
     ncnn::VkMat dummy_f32;
 
     bool init(std::string& error, const ncnn::VulkanDevice* dev)
     {
+        if (!dev)
+        {
+            error = "RelayVSR requires a Vulkan GPU device";
+            return false;
+        }
+        const auto& info = dev->info;
+        const bool sg32 = (info.subgroup_size() == 32)
+            || (info.support_VK_EXT_subgroup_size_control()
+                && info.min_subgroup_size() <= 32 && info.max_subgroup_size() >= 32);
+        if (!info.support_VK_KHR_cooperative_matrix() || !info.support_int8_cooperative_matrix()
+            || !info.support_fp16_arithmetic() || !sg32)
+        {
+            error = "RelayVSR 2x requires Vulkan VK_KHR_cooperative_matrix (INT8 + FP16) with subgroup_size=32";
+            return false;
+        }
         vkdev = dev;
         opt.use_vulkan_compute = true;
         opt.vulkan_device_index = dev->info.device_index();
@@ -434,12 +450,13 @@ struct VsrEngine
             || !build(vsr_shaders::k_window_attn, 32, 32, p_win_attn, "window_attn")
             || !build(vsr_shaders::k_window_attn_flash_cm, 128, 32, p_win_attn_flash_cm, "window_attn_flash_cm")
             || !build(vsr_shaders::k_window_attn_wan_cm, 128, 32, p_win_attn_wan_cm, "window_attn_wan_cm")
-            || !build(vsr_shaders::k_cross_attn, 32, 32, p_cross_attn, "cross_attn")
+            || !build(vsr_shaders::k_cross_attn, 128, 32, p_cross_attn, "cross_attn")
             || !build(vsr_shaders::k_layernorm_mod, 128, 32, p_ln_mod, "layernorm_mod")
             || !build(vsr_shaders::k_apply_rope, 128, 0, p_rope, "apply_rope")
             || !build(vsr_shaders::k_elem_op, 128, 0, p_elem, "elem_op")
             || !build(vsr_shaders::k_copy_f32, 128, 0, p_copy_f32, "copy_f32")
             || !build(vsr_shaders::k_conv2d_3x3_s2_silu, 128, 0, p_conv3x3_s2, "conv2d_3x3_s2_silu")
+            || !build(vsr_shaders::k_im2col_3x3_s2_hwc, 64, 0, p_im2col_3x3_s2, "im2col_3x3_s2_hwc")
             || !build(vsr_shaders::k_bicubic2x_ps16, 16, 0, p_bicubic_ps16, "bicubic2x_ps16"))
             return false;
 
@@ -594,7 +611,7 @@ struct VsrEngine
     {
         std::vector<ncnn::vk_constant_type> c(5);
         c[0].i = Sq; c[1].i = Sk; c[2].i = nh; c[3].i = D; c[4].f = 1.f / std::sqrt(float(D));
-        ncnn::VkMat disp; disp.w = Sq * 32; disp.h = nh; disp.c = 1;
+        ncnn::VkMat disp; disp.w = ((Sq + 63) / 64) * 128; disp.h = nh; disp.c = 1;
         cmd.record_pipeline(p_cross_attn.get(), { q, k, v, o }, c, disp);
     }
 
@@ -613,6 +630,15 @@ struct VsrEngine
         c[0].i = inC; c[1].i = inH; c[2].i = inW; c[3].i = outC; c[4].i = out_hwc;
         ncnn::VkMat disp; disp.w = outC * (inH / 2) * (inW / 2); disp.h = 1; disp.c = 1;
         cmd.record_pipeline(p_conv3x3_s2.get(), { src, w_f16, bias, dst }, c, disp);
+    }
+
+    void record_im2col_3x3_s2(ncnn::VkCompute& cmd, const ncnn::VkMat& src_hwc, ncnn::VkMat& dst_col,
+        int inH, int inW, int C, int oH, int oW)
+    {
+        std::vector<ncnn::vk_constant_type> c(5);
+        c[0].i = inH; c[1].i = inW; c[2].i = C; c[3].i = oH; c[4].i = oW;
+        ncnn::VkMat disp; disp.w = C; disp.h = oH * oW; disp.c = 1;
+        cmd.record_pipeline(p_im2col_3x3_s2.get(), { src_hwc, dst_col }, c, disp);
     }
 
     void record_bicubic_ps16(ncnn::VkCompute& cmd, const ncnn::VkMat& lr_chw, const ncnn::VkMat& res,
@@ -702,6 +728,14 @@ struct I8Linear
     ncnn::VkMat w_i8, w_sc, bias;
     int N = 0, K = 0;
     bool has_bias = false;
+    void release()
+    {
+        w_i8.release();
+        w_sc.release();
+        bias.release();
+        N = K = 0;
+        has_bias = false;
+    }
 };
 
 struct F16Linear
@@ -711,7 +745,8 @@ struct F16Linear
     bool has_bias = false;
 };
 
-bool record_load_i8_linear(std::string& error, VsrEngine& eng, ncnn::VkCompute& cmd,
+template <typename Cmd>
+bool record_load_i8_linear(std::string& error, const ncnn::Option& up_opt, Cmd& cmd,
     const MappedSafeTensors& st, const std::string& prefix, I8Linear& out,
     std::vector<std::vector<float>>& keep_f32)
 {
@@ -725,7 +760,7 @@ bool record_load_i8_linear(std::string& error, VsrEngine& eng, ncnn::VkCompute& 
     out.K = wt->shape[1];
     {
         ncnn::Mat host(int(wt->bytes / 4), (void*)st.ptr(*wt), size_t(4), 1);
-        cmd.record_upload(host, out.w_i8, eng.opt);
+        cmd.record_upload(host, out.w_i8, up_opt);
     }
     keep_f32.emplace_back();
     if (!st.read_f32(error, prefix + ".weight_scale", keep_f32.back()))
@@ -733,7 +768,7 @@ bool record_load_i8_linear(std::string& error, VsrEngine& eng, ncnn::VkCompute& 
     {
         auto& sc = keep_f32.back();
         ncnn::Mat host(int(sc.size()), (void*)sc.data(), size_t(4), 1);
-        cmd.record_upload(host, out.w_sc, eng.opt);
+        cmd.record_upload(host, out.w_sc, up_opt);
     }
     if (st.tensors.count(prefix + ".bias"))
     {
@@ -742,7 +777,7 @@ bool record_load_i8_linear(std::string& error, VsrEngine& eng, ncnn::VkCompute& 
             return false;
         auto& b = keep_f32.back();
         ncnn::Mat host(int(b.size()), (void*)b.data(), size_t(4), 1);
-        cmd.record_upload(host, out.bias, eng.opt);
+        cmd.record_upload(host, out.bias, up_opt);
         out.has_bias = true;
     }
     return true;
@@ -865,12 +900,21 @@ bool run_wan_keyframes(std::string& error, VsrEngine& eng, const std::string& wa
     }
     vk_pc.release(); vk_ctx1.release();
 
-    // 4. Build initial hidden = lq_proj_in(lq_keyframes) + patch_embedding(x_noise) [S_total, 3072]
+    // 4. Build initial hidden = lq_proj_in(lq_keyframes) + patch_embedding(x_noise) [S_total, 3072] 100% on GPU!
+    const auto t_lq0 = Clock::now();
     ncnn::VkMat vk_lq_n1, vk_lq_n2;
     eng.upload_f32(lq_n1_v.data(), lq_n1_v.size(), vk_lq_n1);
     eng.upload_f32(lq_n2_v.data(), lq_n2_v.size(), vk_lq_n2);
 
-    std::vector<float> hidden_cpu(size_t(S_total) * D, 0.f);
+    ncnn::VkMat vk_hidden = eng.alloc_f32(size_t(S_total) * D);
+    ncnn::VkMat vk_c1 = eng.alloc_f32(size_t(lat_h) * lat_w * 768);
+    ncnn::VkMat vk_n1 = eng.alloc_f32(size_t(lat_h) * lat_w * 768);
+    ncnn::VkMat vk_col2 = eng.alloc_f32(size_t(S_frame) * 768 * 9);
+    ncnn::VkMat vk_c2 = eng.alloc_f32(size_t(S_frame) * D);
+    ncnn::VkMat vk_n2 = eng.alloc_f32(size_t(S_frame) * D);
+    ncnn::VkMat vk_lq_out = eng.alloc_f32(size_t(S_frame) * D);
+    ncnn::VkMat vk_pe = eng.alloc_f32(size_t(S_frame) * D);
+
     for (int fi = 0; fi < F_kf; fi++)
     {
         const ncnn::Mat& rgb = lq_frames[keyframes[fi]];
@@ -893,24 +937,6 @@ bool run_wan_keyframes(std::string& error, VsrEngine& eng, const std::string& wa
                         }
                     }
             }
-        ncnn::VkMat vk_u, vk_c1 = eng.alloc_f32(size_t(lat_h) * lat_w * 768), vk_n1 = eng.alloc_f32(size_t(lat_h) * lat_w * 768);
-        eng.upload_f32(unshuf.data(), unshuf.size(), vk_u);
-        {
-            ncnn::VkCompute cmd(eng.vkdev);
-            eng.record_gemm_f16(cmd, vk_u, lq_c1.w_f16, lq_c1.bias, vk_c1, lat_h * lat_w, 768, 192, 1, 0);
-            eng.record_ln_mod(cmd, vk_c1, vk_lq_n1, eng.dummy_f32, eng.dummy_f32, eng.dummy_f32, vk_n1, lat_h * lat_w, 768, kEps, 3); // RMSNorm + SiLU
-            if (cmd.submit_and_wait() != 0) { error = "lq_proj_in conv1 failed"; return false; }
-        }
-        std::vector<float> n1_hwc;
-        eng.download_f32(vk_n1, n1_hwc);
-        // Transpose HWC -> CHW for im2col(3x3, s=2, p=1)
-        std::vector<float> n1_chw(size_t(768) * lat_h * lat_w);
-        for (int p = 0; p < lat_h * lat_w; p++)
-            for (int c = 0; c < 768; c++)
-                n1_chw[size_t(c) * lat_h * lat_w + p] = n1_hwc[size_t(p) * 768 + c];
-        std::vector<float> col2;
-        im2col_2d(n1_chw.data(), 768, lat_h, lat_w, 3, 2, 1, col2);
-
         // Patchify x_noise[fi] [48, lat_h, lat_w] -> [S_frame, 192]
         const float* xf = x_noise.data() + size_t(fi) * lat_frame_elems;
         std::vector<float> x_patch(size_t(S_frame) * 192);
@@ -924,31 +950,34 @@ bool run_wan_keyframes(std::string& error, VsrEngine& eng, const std::string& wa
                             dst[c * 4 + dy * 2 + dx] = xf[(size_t(c) * lat_h + gy * 2 + dy) * lat_w + gx * 2 + dx];
             }
 
-        ncnn::VkMat vk_col2, vk_c2 = eng.alloc_f32(size_t(S_frame) * D), vk_n2 = eng.alloc_f32(size_t(S_frame) * D);
-        ncnn::VkMat vk_lq_out = eng.alloc_f32(size_t(S_frame) * D), vk_xp, vk_pe = eng.alloc_f32(size_t(S_frame) * D);
-        eng.upload_f32(col2.data(), col2.size(), vk_col2);
-        eng.upload_f32(x_patch.data(), x_patch.size(), vk_xp);
+        ncnn::VkCompute cmd(eng.vkdev);
+        ncnn::VkMat vk_u, vk_xp;
         {
-            ncnn::VkCompute cmd(eng.vkdev);
-            eng.record_gemm_f16(cmd, vk_col2, lq_c2.w_f16, lq_c2.bias, vk_c2, S_frame, D, 768 * 9, 1, 0);
-            eng.record_ln_mod(cmd, vk_c2, vk_lq_n2, eng.dummy_f32, eng.dummy_f32, eng.dummy_f32, vk_n2, S_frame, D, kEps, 3);
-            eng.record_gemm_f16(cmd, vk_n2, lq_lin.w_f16, lq_lin.bias, vk_lq_out, S_frame, D, D, 1, 0);
-            eng.record_gemm_f16(cmd, vk_xp, patch_emb.w_f16, patch_emb.bias, vk_pe, S_frame, D, 192, 1, 0);
-            eng.record_elem(cmd, vk_lq_out, vk_pe, eng.dummy_f32, S_frame, D, 0);
-            if (cmd.submit_and_wait() != 0) { error = "lq_proj_in + patch_emb failed"; return false; }
+            ncnn::Mat hu(int(unshuf.size()), (void*)unshuf.data(), size_t(4), 1);
+            ncnn::Mat hx(int(x_patch.size()), (void*)x_patch.data(), size_t(4), 1);
+            cmd.record_upload(hu, vk_u, eng.opt);
+            cmd.record_upload(hx, vk_xp, eng.opt);
         }
-        std::vector<float> h_f;
-        eng.download_f32(vk_lq_out, h_f);
-        std::memcpy(hidden_cpu.data() + size_t(fi) * S_frame * D, h_f.data(), size_t(S_frame) * D * sizeof(float));
+        eng.record_gemm_f16(cmd, vk_u, lq_c1.w_f16, lq_c1.bias, vk_c1, lat_h * lat_w, 768, 192, 1, 0);
+        eng.record_ln_mod(cmd, vk_c1, vk_lq_n1, eng.dummy_f32, eng.dummy_f32, eng.dummy_f32, vk_n1, lat_h * lat_w, 768, kEps, 3);
+        eng.record_im2col_3x3_s2(cmd, vk_n1, vk_col2, lat_h, lat_w, 768, gH, gW);
+        eng.record_gemm_f16(cmd, vk_col2, lq_c2.w_f16, lq_c2.bias, vk_c2, S_frame, D, 768 * 9, 1, 0);
+        eng.record_ln_mod(cmd, vk_c2, vk_lq_n2, eng.dummy_f32, eng.dummy_f32, eng.dummy_f32, vk_n2, S_frame, D, kEps, 3);
+        eng.record_gemm_f16(cmd, vk_n2, lq_lin.w_f16, lq_lin.bias, vk_lq_out, S_frame, D, D, 1, 0);
+        eng.record_gemm_f16(cmd, vk_xp, patch_emb.w_f16, patch_emb.bias, vk_pe, S_frame, D, 192, 1, 0);
+        eng.record_elem(cmd, vk_lq_out, vk_pe, eng.dummy_f32, S_frame, D, 0);
+        eng.record_copy_f32(cmd, vk_lq_out, vk_hidden, S_frame * D, 0, fi * S_frame * D);
+        if (cmd.submit_and_wait() != 0) { error = "lq_proj_in + patch_emb failed"; return false; }
     }
+    vk_c1.release(); vk_n1.release(); vk_col2.release(); vk_c2.release(); vk_n2.release(); vk_lq_out.release(); vk_pe.release();
+    const double lq_proj_s = std::chrono::duration<double>(Clock::now() - t_lq0).count();
 
     // 5. Build 3D RoPE for Wan [S_total, 64, 4]
     const int wan_axes[3] = { 44, 42, 42 };
     std::vector<float> wan_rope_cpu;
     build_rope_3d(F_kf, gH, gW, 0, wan_axes, 10000.f, wan_rope_cpu);
-    ncnn::VkMat vk_rope, vk_hidden;
+    ncnn::VkMat vk_rope;
     eng.upload_f32(wan_rope_cpu.data(), wan_rope_cpu.size(), vk_rope);
-    eng.upload_f32(hidden_cpu.data(), hidden_cpu.size(), vk_hidden);
 
     // Reusable scratch buffers for all 30 blocks
     ncnn::VkMat vk_norm = eng.alloc_f32(size_t(S_total) * D);
@@ -974,110 +1003,212 @@ bool run_wan_keyframes(std::string& error, VsrEngine& eng, const std::string& wa
         if (cmd.submit_and_wait() != 0) { error = "Wan ctx quant failed"; return false; }
     }
 
-    // 6. Stream 30 Wan blocks (batched single-submit upload + compute per block -> peak VRAM < 2 GB, zero sync stalls!)
+    // 6. Async double-buffered DMA streaming for 30 Wan blocks (dedicated VkTransfer queue overlaps block N+1 PCIe upload with block N GPU compute!)
+    struct WanBlockSlot
+    {
+        I8Linear sa_q, sa_k, sa_v, sa_o, ca_q, ca_k, ca_v, ca_o, ffn0, ffn2;
+        ncnn::VkMat vk_e_blk[6];
+        ncnn::VkMat vk_n3w, vk_n3b, vk_sqn, vk_skn, vk_cqn, vk_ckn;
+        void release()
+        {
+            sa_q.release(); sa_k.release(); sa_v.release(); sa_o.release();
+            ca_q.release(); ca_k.release(); ca_v.release(); ca_o.release();
+            ffn0.release(); ffn2.release();
+            for (int m = 0; m < 6; m++) vk_e_blk[m].release();
+            vk_n3w.release(); vk_n3b.release(); vk_sqn.release(); vk_skn.release(); vk_cqn.release(); vk_ckn.release();
+        }
+    };
+    WanBlockSlot slots[2];
+    std::unique_ptr<ncnn::VkBlobAllocator> slot_blob[2];
+    std::unique_ptr<ncnn::VkStagingAllocator> slot_stage[2];
+    ncnn::Option slot_opt[2];
+    for (int s = 0; s < 2; s++)
+    {
+        slot_blob[s] = std::make_unique<ncnn::VkBlobAllocator>(eng.vkdev);
+        slot_stage[s] = std::make_unique<ncnn::VkStagingAllocator>(eng.vkdev);
+        slot_opt[s] = eng.opt;
+        slot_opt[s].blob_vkallocator = slot_blob[s].get();
+        slot_opt[s].workspace_vkallocator = slot_blob[s].get();
+        slot_opt[s].staging_vkallocator = slot_stage[s].get();
+    }
+
+    std::mutex slot_mtx;
+    std::condition_variable slot_cv;
+    int slot_state[2] = { 0, 0 }; // 0=free for upload, 1=ready for compute
+    bool abort_upload = false;
+    std::string upload_err;
+
+    std::thread upload_thread([&]()
+    {
+        ncnn::VkTransfer tr(eng.vkdev);
+        for (int bi = 0; bi < NUM_BLOCKS; bi++)
+        {
+            const int s = bi & 1;
+            {
+                std::unique_lock<std::mutex> lk(slot_mtx);
+                slot_cv.wait(lk, [&]() { return slot_state[s] == 0 || abort_upload; });
+                if (abort_upload)
+                    return;
+            }
+            slots[s].release();
+            if (bi > 0)
+                tr.reset();
+
+            const std::string pfx = "blocks." + std::to_string(bi);
+            std::vector<std::vector<float>> keep_f32;
+            keep_f32.reserve(32);
+            std::string err;
+
+            bool ok = record_load_i8_linear(err, slot_opt[s], tr, st, pfx + ".self_attn.q", slots[s].sa_q, keep_f32)
+                && record_load_i8_linear(err, slot_opt[s], tr, st, pfx + ".self_attn.k", slots[s].sa_k, keep_f32)
+                && record_load_i8_linear(err, slot_opt[s], tr, st, pfx + ".self_attn.v", slots[s].sa_v, keep_f32)
+                && record_load_i8_linear(err, slot_opt[s], tr, st, pfx + ".self_attn.o", slots[s].sa_o, keep_f32)
+                && record_load_i8_linear(err, slot_opt[s], tr, st, pfx + ".cross_attn.q", slots[s].ca_q, keep_f32)
+                && record_load_i8_linear(err, slot_opt[s], tr, st, pfx + ".cross_attn.k", slots[s].ca_k, keep_f32)
+                && record_load_i8_linear(err, slot_opt[s], tr, st, pfx + ".cross_attn.v", slots[s].ca_v, keep_f32)
+                && record_load_i8_linear(err, slot_opt[s], tr, st, pfx + ".cross_attn.o", slots[s].ca_o, keep_f32)
+                && record_load_i8_linear(err, slot_opt[s], tr, st, pfx + ".ffn.0", slots[s].ffn0, keep_f32)
+                && record_load_i8_linear(err, slot_opt[s], tr, st, pfx + ".ffn.2", slots[s].ffn2, keep_f32);
+
+            std::vector<float> mod_v, n3w_v, n3b_v, sqn_v, skn_v, cqn_v, ckn_v;
+            if (ok)
+            {
+                ok = st.read_f32(err, pfx + ".modulation", mod_v)
+                    && st.read_f32(err, pfx + ".norm3.weight", n3w_v)
+                    && st.read_f32(err, pfx + ".norm3.bias", n3b_v)
+                    && st.read_f32(err, pfx + ".self_attn.norm_q.weight", sqn_v)
+                    && st.read_f32(err, pfx + ".self_attn.norm_k.weight", skn_v)
+                    && st.read_f32(err, pfx + ".cross_attn.norm_q.weight", cqn_v)
+                    && st.read_f32(err, pfx + ".cross_attn.norm_k.weight", ckn_v);
+            }
+
+            std::vector<float> e_blk_cpu[6];
+            if (ok)
+            {
+                auto rec_up = [&](const std::vector<float>& v, ncnn::VkMat& dst) {
+                    ncnn::Mat host(int(v.size()), (void*)v.data(), size_t(4), 1);
+                    tr.record_upload(host, dst, slot_opt[s]);
+                };
+                for (int m = 0; m < 6; m++)
+                {
+                    e_blk_cpu[m].resize(D);
+                    for (int d = 0; d < D; d++) e_blk_cpu[m][d] = mod_v[m * D + d] + e0_cpu[m * D + d];
+                    rec_up(e_blk_cpu[m], slots[s].vk_e_blk[m]);
+                }
+                rec_up(n3w_v, slots[s].vk_n3w);
+                rec_up(n3b_v, slots[s].vk_n3b);
+                rec_up(sqn_v, slots[s].vk_sqn);
+                rec_up(skn_v, slots[s].vk_skn);
+                rec_up(cqn_v, slots[s].vk_cqn);
+                rec_up(ckn_v, slots[s].vk_ckn);
+
+                if (tr.submit_and_wait() != 0)
+                {
+                    ok = false;
+                    err = "RelayVSR Wan DMA upload block " + std::to_string(bi) + " failed";
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(slot_mtx);
+                if (!ok)
+                {
+                    upload_err = err;
+                    abort_upload = true;
+                }
+                else
+                {
+                    slot_state[s] = 1;
+                }
+            }
+            slot_cv.notify_all();
+            if (!ok)
+                return;
+        }
+    });
+
+    double wait_dma_s = 0.0, gpu_blk_s = 0.0;
+    bool compute_ok = true;
     for (int bi = 0; bi < NUM_BLOCKS; bi++)
     {
-        const std::string pfx = "blocks." + std::to_string(bi);
-        ncnn::VkCompute cmd(eng.vkdev);
-        std::vector<std::vector<float>> keep_f32;
-        keep_f32.reserve(32);
-
-        I8Linear sa_q, sa_k, sa_v, sa_o, ca_q, ca_k, ca_v, ca_o, ffn0, ffn2;
-        if (!record_load_i8_linear(error, eng, cmd, st, pfx + ".self_attn.q", sa_q, keep_f32)
-            || !record_load_i8_linear(error, eng, cmd, st, pfx + ".self_attn.k", sa_k, keep_f32)
-            || !record_load_i8_linear(error, eng, cmd, st, pfx + ".self_attn.v", sa_v, keep_f32)
-            || !record_load_i8_linear(error, eng, cmd, st, pfx + ".self_attn.o", sa_o, keep_f32)
-            || !record_load_i8_linear(error, eng, cmd, st, pfx + ".cross_attn.q", ca_q, keep_f32)
-            || !record_load_i8_linear(error, eng, cmd, st, pfx + ".cross_attn.k", ca_k, keep_f32)
-            || !record_load_i8_linear(error, eng, cmd, st, pfx + ".cross_attn.v", ca_v, keep_f32)
-            || !record_load_i8_linear(error, eng, cmd, st, pfx + ".cross_attn.o", ca_o, keep_f32)
-            || !record_load_i8_linear(error, eng, cmd, st, pfx + ".ffn.0", ffn0, keep_f32)
-            || !record_load_i8_linear(error, eng, cmd, st, pfx + ".ffn.2", ffn2, keep_f32))
-            return false;
-
-        std::vector<float> mod_v, n3w_v, n3b_v, sqn_v, skn_v, cqn_v, ckn_v;
-        if (!st.read_f32(error, pfx + ".modulation", mod_v)
-            || !st.read_f32(error, pfx + ".norm3.weight", n3w_v)
-            || !st.read_f32(error, pfx + ".norm3.bias", n3b_v)
-            || !st.read_f32(error, pfx + ".self_attn.norm_q.weight", sqn_v)
-            || !st.read_f32(error, pfx + ".self_attn.norm_k.weight", skn_v)
-            || !st.read_f32(error, pfx + ".cross_attn.norm_q.weight", cqn_v)
-            || !st.read_f32(error, pfx + ".cross_attn.norm_k.weight", ckn_v))
-            return false;
-
-        auto rec_up = [&](const std::vector<float>& v, ncnn::VkMat& dst) {
-            ncnn::Mat host(int(v.size()), (void*)v.data(), size_t(4), 1);
-            cmd.record_upload(host, dst, eng.opt);
-        };
-        // e_blk[6][3072] = modulation + e0
-        std::vector<float> e_blk_cpu[6];
-        ncnn::VkMat vk_e_blk[6];
-        for (int m = 0; m < 6; m++)
+        const int s = bi & 1;
+        const auto tw0 = Clock::now();
         {
-            e_blk_cpu[m].resize(D);
-            for (int d = 0; d < D; d++) e_blk_cpu[m][d] = mod_v[m * D + d] + e0_cpu[m * D + d];
-            rec_up(e_blk_cpu[m], vk_e_blk[m]);
+            std::unique_lock<std::mutex> lk(slot_mtx);
+            slot_cv.wait(lk, [&]() { return slot_state[s] == 1 || abort_upload; });
+            if (abort_upload)
+            {
+                error = upload_err.empty() ? "RelayVSR Wan upload aborted" : upload_err;
+                compute_ok = false;
+                break;
+            }
         }
-        ncnn::VkMat vk_n3w, vk_n3b, vk_sqn, vk_skn, vk_cqn, vk_ckn;
-        rec_up(n3w_v, vk_n3w);
-        rec_up(n3b_v, vk_n3b);
-        rec_up(sqn_v, vk_sqn);
-        rec_up(skn_v, vk_skn);
-        rec_up(cqn_v, vk_cqn);
-        rec_up(ckn_v, vk_ckn);
+        wait_dma_s += std::chrono::duration<double>(Clock::now() - tw0).count();
+
+        const auto tg0 = Clock::now();
+        auto& blk = slots[s];
+        ncnn::VkCompute cmd(eng.vkdev);
 
         // Self-Attention: modulate(x, norm1, e[0], e[1])
-        eng.record_ln_mod(cmd, vk_hidden, eng.dummy_f32, eng.dummy_f32, vk_e_blk[0], vk_e_blk[1], vk_norm, S_total, D, kEps, 0);
+        eng.record_ln_mod(cmd, vk_hidden, eng.dummy_f32, eng.dummy_f32, blk.vk_e_blk[0], blk.vk_e_blk[1], vk_norm, S_total, D, kEps, 0);
         eng.record_convrot_quant(cmd, vk_norm, S_total, D, vk_act_i8, vk_act_sc);
-        eng.record_gemm_i8(cmd, vk_act_i8, vk_act_sc, sa_q.w_i8, sa_q.w_sc, sa_q.bias, vk_q, S_total, D, D, sa_q.has_bias, 0);
-        eng.record_gemm_i8(cmd, vk_act_i8, vk_act_sc, sa_k.w_i8, sa_k.w_sc, sa_k.bias, vk_k, S_total, D, D, sa_k.has_bias, 0);
-        eng.record_gemm_i8(cmd, vk_act_i8, vk_act_sc, sa_v.w_i8, sa_v.w_sc, sa_v.bias, vk_v, S_total, D, D, sa_v.has_bias, 0);
-        // RMSNorm across all 3072 dims + 3D RoPE
-        eng.record_ln_mod(cmd, vk_q, vk_sqn, eng.dummy_f32, eng.dummy_f32, eng.dummy_f32, vk_qn, S_total, D, kEps, 2);
-        eng.record_ln_mod(cmd, vk_k, vk_skn, eng.dummy_f32, eng.dummy_f32, eng.dummy_f32, vk_kn, S_total, D, kEps, 2);
+        eng.record_gemm_i8(cmd, vk_act_i8, vk_act_sc, blk.sa_q.w_i8, blk.sa_q.w_sc, blk.sa_q.bias, vk_q, S_total, D, D, blk.sa_q.has_bias, 0);
+        eng.record_gemm_i8(cmd, vk_act_i8, vk_act_sc, blk.sa_k.w_i8, blk.sa_k.w_sc, blk.sa_k.bias, vk_k, S_total, D, D, blk.sa_k.has_bias, 0);
+        eng.record_gemm_i8(cmd, vk_act_i8, vk_act_sc, blk.sa_v.w_i8, blk.sa_v.w_sc, blk.sa_v.bias, vk_v, S_total, D, D, blk.sa_v.has_bias, 0);
+        eng.record_ln_mod(cmd, vk_q, blk.vk_sqn, eng.dummy_f32, eng.dummy_f32, eng.dummy_f32, vk_qn, S_total, D, kEps, 2);
+        eng.record_ln_mod(cmd, vk_k, blk.vk_skn, eng.dummy_f32, eng.dummy_f32, eng.dummy_f32, vk_kn, S_total, D, kEps, 2);
         eng.record_rope(cmd, vk_qn, vk_rope, S_total, NH, HD);
         eng.record_rope(cmd, vk_kn, vk_rope, S_total, NH, HD);
-        // Window Attention (22x40, temporal_window=4, clamp=1)
         eng.record_win_attn(cmd, vk_qn, vk_kn, vk_v, vk_ao, F_kf, F_kf, gH, gW, NH, NH, HD, 4, 22, 40, 22, 40, 0, 1);
         eng.record_convrot_quant(cmd, vk_ao, S_total, D, vk_act_i8, vk_act_sc);
-        eng.record_gemm_i8(cmd, vk_act_i8, vk_act_sc, sa_o.w_i8, sa_o.w_sc, sa_o.bias, vk_norm, S_total, D, D, sa_o.has_bias, 0);
-        eng.record_elem(cmd, vk_hidden, vk_norm, vk_e_blk[2], S_total, D, 1); // x += o * e[2]
+        eng.record_gemm_i8(cmd, vk_act_i8, vk_act_sc, blk.sa_o.w_i8, blk.sa_o.w_sc, blk.sa_o.bias, vk_norm, S_total, D, D, blk.sa_o.has_bias, 0);
+        eng.record_elem(cmd, vk_hidden, vk_norm, blk.vk_e_blk[2], S_total, D, 1);
 
-        // Submit Self-Attention before Cross-Attention + FFN so each GPU submission stays well under Windows 2s WDDM TDR.
-        if (cmd.submit_and_wait() != 0)
-        {
-            error = "RelayVSR Wan block " + std::to_string(bi) + " self-attn failed";
-            return false;
-        }
-
-        ncnn::VkCompute cmd2(eng.vkdev);
         // Cross-Attention: norm3(x)
-        eng.record_ln_mod(cmd2, vk_hidden, vk_n3w, vk_n3b, eng.dummy_f32, eng.dummy_f32, vk_norm, S_total, D, kEps, 1);
-        eng.record_convrot_quant(cmd2, vk_norm, S_total, D, vk_act_i8, vk_act_sc);
-        eng.record_gemm_i8(cmd2, vk_act_i8, vk_act_sc, ca_q.w_i8, ca_q.w_sc, ca_q.bias, vk_q, S_total, D, D, ca_q.has_bias, 0);
-        eng.record_gemm_i8(cmd2, vk_ctx_i8, vk_ctx_sc, ca_k.w_i8, ca_k.w_sc, ca_k.bias, vk_ck, 512, D, D, ca_k.has_bias, 0);
-        eng.record_gemm_i8(cmd2, vk_ctx_i8, vk_ctx_sc, ca_v.w_i8, ca_v.w_sc, ca_v.bias, vk_cv, 512, D, D, ca_v.has_bias, 0);
-        eng.record_ln_mod(cmd2, vk_q, vk_cqn, eng.dummy_f32, eng.dummy_f32, eng.dummy_f32, vk_qn, S_total, D, kEps, 2);
-        eng.record_ln_mod(cmd2, vk_ck, vk_ckn, eng.dummy_f32, eng.dummy_f32, eng.dummy_f32, vk_ckn, 512, D, kEps, 2);
-        eng.record_cross_attn(cmd2, vk_qn, vk_ckn, vk_cv, vk_ao, S_total, 512, NH, HD);
-        eng.record_convrot_quant(cmd2, vk_ao, S_total, D, vk_act_i8, vk_act_sc);
-        eng.record_gemm_i8(cmd2, vk_act_i8, vk_act_sc, ca_o.w_i8, ca_o.w_sc, ca_o.bias, vk_norm, S_total, D, D, ca_o.has_bias, 0);
-        eng.record_elem(cmd2, vk_hidden, vk_norm, eng.dummy_f32, S_total, D, 0); // x += o
+        eng.record_ln_mod(cmd, vk_hidden, blk.vk_n3w, blk.vk_n3b, eng.dummy_f32, eng.dummy_f32, vk_norm, S_total, D, kEps, 1);
+        eng.record_convrot_quant(cmd, vk_norm, S_total, D, vk_act_i8, vk_act_sc);
+        eng.record_gemm_i8(cmd, vk_act_i8, vk_act_sc, blk.ca_q.w_i8, blk.ca_q.w_sc, blk.ca_q.bias, vk_q, S_total, D, D, blk.ca_q.has_bias, 0);
+        eng.record_gemm_i8(cmd, vk_ctx_i8, vk_ctx_sc, blk.ca_k.w_i8, blk.ca_k.w_sc, blk.ca_k.bias, vk_ck, 512, D, D, blk.ca_k.has_bias, 0);
+        eng.record_gemm_i8(cmd, vk_ctx_i8, vk_ctx_sc, blk.ca_v.w_i8, blk.ca_v.w_sc, blk.ca_v.bias, vk_cv, 512, D, D, blk.ca_v.has_bias, 0);
+        eng.record_ln_mod(cmd, vk_q, blk.vk_cqn, eng.dummy_f32, eng.dummy_f32, eng.dummy_f32, vk_qn, S_total, D, kEps, 2);
+        eng.record_ln_mod(cmd, vk_ck, blk.vk_ckn, eng.dummy_f32, eng.dummy_f32, eng.dummy_f32, vk_ckn, 512, D, kEps, 2);
+        eng.record_cross_attn(cmd, vk_qn, vk_ckn, vk_cv, vk_ao, S_total, 512, NH, HD);
+        eng.record_convrot_quant(cmd, vk_ao, S_total, D, vk_act_i8, vk_act_sc);
+        eng.record_gemm_i8(cmd, vk_act_i8, vk_act_sc, blk.ca_o.w_i8, blk.ca_o.w_sc, blk.ca_o.bias, vk_norm, S_total, D, D, blk.ca_o.has_bias, 0);
+        eng.record_elem(cmd, vk_hidden, vk_norm, eng.dummy_f32, S_total, D, 0);
 
         // FFN: modulate(x, norm2, e[3], e[4]) -> Linear(3072->14336) + GELU-tanh -> Linear(14336->3072)
-        eng.record_ln_mod(cmd2, vk_hidden, eng.dummy_f32, eng.dummy_f32, vk_e_blk[3], vk_e_blk[4], vk_norm, S_total, D, kEps, 0);
-        eng.record_convrot_quant(cmd2, vk_norm, S_total, D, vk_act_i8, vk_act_sc);
-        eng.record_gemm_i8(cmd2, vk_act_i8, vk_act_sc, ffn0.w_i8, ffn0.w_sc, ffn0.bias, vk_ffn, S_total, FFN, D, ffn0.has_bias, 1); // GELU-tanh
-        eng.record_convrot_quant(cmd2, vk_ffn, S_total, FFN, vk_act_i8, vk_act_sc);
-        eng.record_gemm_i8(cmd2, vk_act_i8, vk_act_sc, ffn2.w_i8, ffn2.w_sc, ffn2.bias, vk_norm, S_total, D, FFN, ffn2.has_bias, 0);
-        eng.record_elem(cmd2, vk_hidden, vk_norm, vk_e_blk[5], S_total, D, 1); // x += ffn * e[5]
+        eng.record_ln_mod(cmd, vk_hidden, eng.dummy_f32, eng.dummy_f32, blk.vk_e_blk[3], blk.vk_e_blk[4], vk_norm, S_total, D, kEps, 0);
+        eng.record_convrot_quant(cmd, vk_norm, S_total, D, vk_act_i8, vk_act_sc);
+        eng.record_gemm_i8(cmd, vk_act_i8, vk_act_sc, blk.ffn0.w_i8, blk.ffn0.w_sc, blk.ffn0.bias, vk_ffn, S_total, FFN, D, blk.ffn0.has_bias, 1);
+        eng.record_convrot_quant(cmd, vk_ffn, S_total, FFN, vk_act_i8, vk_act_sc);
+        eng.record_gemm_i8(cmd, vk_act_i8, vk_act_sc, blk.ffn2.w_i8, blk.ffn2.w_sc, blk.ffn2.bias, vk_norm, S_total, D, FFN, blk.ffn2.has_bias, 0);
+        eng.record_elem(cmd, vk_hidden, vk_norm, blk.vk_e_blk[5], S_total, D, 1);
 
-        if (cmd2.submit_and_wait() != 0)
+        if (cmd.submit_and_wait() != 0)
         {
-            error = "RelayVSR Wan block " + std::to_string(bi) + " ffn failed";
-            return false;
+            error = "RelayVSR Wan block " + std::to_string(bi) + " failed";
+            compute_ok = false;
+            {
+                std::lock_guard<std::mutex> lk(slot_mtx);
+                abort_upload = true;
+            }
+            slot_cv.notify_all();
+            break;
         }
+        gpu_blk_s += std::chrono::duration<double>(Clock::now() - tg0).count();
+
+        {
+            std::lock_guard<std::mutex> lk(slot_mtx);
+            slot_state[s] = 0;
+        }
+        slot_cv.notify_all();
     }
+    upload_thread.join();
+    slots[0].release();
+    slots[1].release();
+    if (!compute_ok)
+        return false;
 
     // 7. Head: modulate(hidden, LN, head_mod[0]+e, head_mod[1]+e) -> Linear(3072->192) -> unpatchify
     std::vector<float> hm0(D), hm1(D);
@@ -1115,7 +1246,8 @@ bool run_wan_keyframes(std::string& error, VsrEngine& eng, const std::string& wa
     }
 
     const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
-    std::fprintf(stderr, "[RelayVSR] Wan 1-step (%d keyframes, %dx%d grid) %.2f s\n", F_kf, gW, gH, sec);
+    std::fprintf(stderr, "[RelayVSR] Wan 1-step (%d keyframes, %dx%d grid) %.2f s (lq_proj %.2f, wait_dma %.2f, gpu_blk %.2f)\n",
+        F_kf, gW, gH, sec, lq_proj_s, wait_dma_s, gpu_blk_s);
     return true;
 }
 
@@ -1272,8 +1404,14 @@ bool run_flash_decoder(std::string& error, VsrEngine& eng, const std::string& va
         return cmd.submit_and_wait() == 0;
     };
 
-    ncnn::VkMat vk_cat_k = eng.alloc_f32(4 * plane_elems);
-    ncnn::VkMat vk_cat_v = eng.alloc_f32(4 * plane_elems);
+    // Per-block persistent 4-plane KV buffers: start_cond (slot 0) and end_cond (slot 1) are populated
+    // ONCE per 15-frame window instead of copied 2,920+ times per clip!
+    ncnn::VkMat vk_cat_k[DEPTH], vk_cat_v[DEPTH];
+    for (int bi = 0; bi < DEPTH; bi++)
+    {
+        vk_cat_k[bi] = eng.alloc_f32(4 * plane_elems);
+        vk_cat_v[bi] = eng.alloc_f32(4 * plane_elems);
+    }
     ncnn::VkMat vk_past_k = eng.alloc_f32(plane_elems);
     ncnn::VkMat vk_c0 = eng.alloc_f32(size_t(64) * (pH / 2) * (pW / 2));
     ncnn::VkMat vk_c2 = eng.alloc_f32(size_t(128) * (pH / 4) * (pW / 4));
@@ -1384,6 +1522,23 @@ bool run_flash_decoder(std::string& error, VsrEngine& eng, const std::string& va
             error = "RelayFlash prepare_cond failed";
             return false;
         }
+        // Populate persistent slots 0 (start_cond) and 1 (end_cond) ONCE for all frames in this window
+        {
+            ncnn::VkCompute init_cmd(eng.vkdev);
+            const int pe = int(plane_elems);
+            for (int bi = 0; bi < DEPTH; bi++)
+            {
+                eng.record_copy_f32(init_cmd, start_cond.k[bi], vk_cat_k[bi], pe, 0, 0);
+                eng.record_copy_f32(init_cmd, start_cond.v[bi], vk_cat_v[bi], pe, 0, 0);
+                eng.record_copy_f32(init_cmd, end_cond.k[bi], vk_cat_k[bi], pe, 0, pe);
+                eng.record_copy_f32(init_cmd, end_cond.v[bi], vk_cat_v[bi], pe, 0, pe);
+            }
+            if (init_cmd.submit_and_wait() != 0)
+            {
+                error = "RelayFlash window cond KV copy failed";
+                return false;
+            }
+        }
         bool has_past = false;
 
         for (int f = first; f <= last; f++)
@@ -1432,27 +1587,23 @@ bool run_flash_decoder(std::string& error, VsrEngine& eng, const std::string& va
                 eng.record_ln_mod(cmd, vk_k, b.k_norm, eng.dummy_f32, eng.dummy_f32, eng.dummy_f32, vk_kn, S * KVH, HD, kEps, 2);
                 eng.record_ln_mod(cmd, vk_v, b.v_norm, eng.dummy_f32, eng.dummy_f32, eng.dummy_f32, vk_vn, S * KVH, HD, kEps, 2);
 
-                eng.record_copy_f32(cmd, start_cond.k[bi], vk_cat_k, pe, 0, 0);
-                eng.record_copy_f32(cmd, start_cond.v[bi], vk_cat_v, pe, 0, 0);
-                eng.record_copy_f32(cmd, end_cond.k[bi], vk_cat_k, pe, 0, pe);
-                eng.record_copy_f32(cmd, end_cond.v[bi], vk_cat_v, pe, 0, pe);
                 int idx_cur = 2;
                 if (has_past)
                 {
                     eng.record_copy_f32(cmd, hist_kv.k[bi], vk_past_k, pe, 0, 0);
                     eng.record_rope(cmd, vk_past_k, vk_ropem1, S, KVH, HD);
-                    eng.record_copy_f32(cmd, vk_past_k, vk_cat_k, pe, 0, 2 * pe);
-                    eng.record_copy_f32(cmd, hist_kv.v[bi], vk_cat_v, pe, 0, 2 * pe);
+                    eng.record_copy_f32(cmd, vk_past_k, vk_cat_k[bi], pe, 0, 2 * pe);
+                    eng.record_copy_f32(cmd, hist_kv.v[bi], vk_cat_v[bi], pe, 0, 2 * pe);
                     idx_cur = 3;
                 }
                 // Save unrotated (k, v) to history before rotating cur_k in-place
                 eng.record_copy_f32(cmd, vk_kn, hist_kv.k[bi], pe, 0, 0);
                 eng.record_copy_f32(cmd, vk_vn, hist_kv.v[bi], pe, 0, 0);
                 eng.record_rope(cmd, vk_kn, vk_rope0, S, KVH, HD);
-                eng.record_copy_f32(cmd, vk_kn, vk_cat_k, pe, 0, idx_cur * pe);
-                eng.record_copy_f32(cmd, vk_vn, vk_cat_v, pe, 0, idx_cur * pe);
+                eng.record_copy_f32(cmd, vk_kn, vk_cat_k[bi], pe, 0, idx_cur * pe);
+                eng.record_copy_f32(cmd, vk_vn, vk_cat_v[bi], pe, 0, idx_cur * pe);
 
-                eng.record_win_attn(cmd, vk_q, vk_cat_k, vk_cat_v, vk_ao, 1, tk, lat_h, lat_w, NH, KVH, HD, tk, 48, 48, 24, 24, 2, 0);
+                eng.record_win_attn(cmd, vk_q, vk_cat_k[bi], vk_cat_v[bi], vk_ao, 1, tk, lat_h, lat_w, NH, KVH, HD, tk, 48, 48, 24, 24, 2, 0);
                 eng.record_gemm_f16(cmd, vk_ao, b.o_w, b.o_b, vk_o, S, D, D, 1, 0);
                 eng.record_elem(cmd, vk_x, vk_o, eng.dummy_f32, S, D, 0);
                 eng.record_ln_mod(cmd, vk_x, b.ffn_norm, eng.dummy_f32, eng.dummy_f32, eng.dummy_f32, vk_xn, S, D, kEps, 2);
@@ -1504,6 +1655,42 @@ bool run_flash_decoder(std::string& error, VsrEngine& eng, const std::string& va
     return true;
 }
 } // namespace
+
+struct RelayVSRPrefetcher::Impl
+{
+    MappedSafeTensors mapped;
+};
+
+RelayVSRPrefetcher::RelayVSRPrefetcher() = default;
+RelayVSRPrefetcher::~RelayVSRPrefetcher() { stop(); }
+
+void RelayVSRPrefetcher::start(const std::string& path)
+{
+    stop();
+#ifdef _WIN32
+    if (path.empty())
+        return;
+    impl_ = new Impl();
+    std::string ignored;
+    if (!impl_->mapped.open(ignored, path))
+    {
+        delete impl_;
+        impl_ = nullptr;
+    }
+#else
+    (void)path; // On POSIX/macOS MappedSafeTensors owns a heap buffer; avoid duplicating 4.9 GB RAM.
+#endif
+}
+
+void RelayVSRPrefetcher::stop()
+{
+    if (impl_)
+    {
+        impl_->mapped.close();
+        delete impl_;
+        impl_ = nullptr;
+    }
+}
 
 bool run_relay_vsr_2x(std::string& error, const ncnn::VulkanDevice* vkdev,
     const RelayVSRConfig& cfg, const std::vector<ncnn::Mat>& lq_frames,

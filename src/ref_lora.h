@@ -10,6 +10,7 @@
 #include <vector>
 
 #if NCNN_VULKAN
+#include "quant_gemm.h"
 #include <command.h>
 #include <gpu.h>
 #include <pipeline.h>
@@ -71,7 +72,8 @@ private:
 #endif
 };
 
-// Thread-local active RefRowLoRA scope used by QuantGemm during Transformer::predict / predict_packed.
+// Thread-local active RefRowLoRA scope used during Transformer::predict / predict_packed.
+// Bridges cleanly to qwenimage::QuantGemmRowPatchHook so QuantGemm stays decoupled from H3 LoRA types.
 struct ActiveRefRowLoRA
 {
     const RefRowLoRA* lora = nullptr;
@@ -85,5 +87,8 @@ struct ActiveRefRowLoRA
 
 private:
     const ActiveRefRowLoRA* prev_ = nullptr;
+#if NCNN_VULKAN
+    qwenimage::QuantGemmRowPatchHook gemm_hook_;
+#endif
 };
 } // namespace h3

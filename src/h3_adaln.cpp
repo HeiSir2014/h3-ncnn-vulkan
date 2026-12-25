@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "h3_adaln.h"
+#include "vk_runtime.h"
 
 #include <command.h>
 #include <gpu.h>
@@ -10,9 +11,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace h3
@@ -163,29 +162,16 @@ void main()
 }
 )GLSL";
 
-struct AdaLNPipelines
-{
-    std::unique_ptr<ncnn::Pipeline> affine_p1;
-    std::unique_ptr<ncnn::Pipeline> affine_p4;
-    std::unique_ptr<ncnn::Pipeline> gate_p1;
-    std::unique_ptr<ncnn::Pipeline> gate_p4;
-};
-
-std::mutex g_adaln_mutex;
-std::unordered_map<uint64_t, AdaLNPipelines> g_adaln_cache;
-
-uint64_t pipeline_key(const ncnn::VulkanDevice* vkdev, const ncnn::Option& opt)
-{
-    uint64_t key = reinterpret_cast<uintptr_t>(vkdev);
-    key ^= uint64_t(opt.use_fp16_storage ? 1 : 0) << 1;
-    key ^= uint64_t(opt.use_bf16_storage ? 1 : 0) << 2;
-    key ^= uint64_t(opt.use_fp16_arithmetic ? 1 : 0) << 3;
-    return key;
-}
-
-std::unique_ptr<ncnn::Pipeline> compile_adaln_pipeline(
+ncnn::Pipeline* get_adaln_pipeline(
     const ncnn::VulkanDevice* vkdev, const ncnn::Option& opt, const char* src, bool pack4, const char* name)
 {
+    char key_buf[96];
+    std::snprintf(key_buf, sizeof(key_buf), "adaln:%s:%d:%d:%d",
+        name, int(opt.use_fp16_storage), int(opt.use_bf16_storage), int(opt.use_fp16_arithmetic));
+    const std::string key(key_buf);
+    if (auto* cached = vk_pipeline_cache_find(vkdev, key))
+        return cached;
+
     std::string code(src);
     if (pack4)
     {
@@ -207,26 +193,7 @@ std::unique_ptr<ncnn::Pipeline> compile_adaln_pipeline(
         std::fprintf(stderr, "[H3AdaLN] failed to create pipeline %s\n", name);
         return nullptr;
     }
-    return p;
-}
-
-const AdaLNPipelines* get_adaln_pipelines(const ncnn::VulkanDevice* vkdev, const ncnn::Option& opt)
-{
-    std::lock_guard<std::mutex> lock(g_adaln_mutex);
-    const uint64_t key = pipeline_key(vkdev, opt);
-    auto it = g_adaln_cache.find(key);
-    if (it != g_adaln_cache.end())
-        return &it->second;
-
-    AdaLNPipelines pipes;
-    pipes.affine_p1 = compile_adaln_pipeline(vkdev, opt, k_adaln_affine_shader, false, "adaln_affine_p1");
-    pipes.affine_p4 = compile_adaln_pipeline(vkdev, opt, k_adaln_affine_shader, true, "adaln_affine_p4");
-    pipes.gate_p1 = compile_adaln_pipeline(vkdev, opt, k_adaln_gate_shader, false, "adaln_gate_p1");
-    pipes.gate_p4 = compile_adaln_pipeline(vkdev, opt, k_adaln_gate_shader, true, "adaln_gate_p4");
-    if (!pipes.affine_p1 || !pipes.affine_p4 || !pipes.gate_p1 || !pipes.gate_p4)
-        return nullptr;
-    auto [ins, _] = g_adaln_cache.emplace(key, std::move(pipes));
-    return &ins->second;
+    return vk_pipeline_cache_store(vkdev, key, std::move(p));
 }
 
 class H3AdaLNAffine : public ncnn::Layer
@@ -286,14 +253,15 @@ public:
 #if NCNN_VULKAN
     int create_pipeline(const ncnn::Option& opt) override
     {
-        pipes_ = get_adaln_pipelines(vkdev, opt);
-        return pipes_ ? 0 : -1;
+        pipe_p1_ = get_adaln_pipeline(vkdev, opt, k_adaln_affine_shader, false, "adaln_affine_p1");
+        pipe_p4_ = get_adaln_pipeline(vkdev, opt, k_adaln_affine_shader, true, "adaln_affine_p4");
+        return (pipe_p1_ && pipe_p4_) ? 0 : -1;
     }
 
     int forward(const std::vector<ncnn::VkMat>& bottom_blobs, std::vector<ncnn::VkMat>& top_blobs,
         ncnn::VkCompute& cmd, const ncnn::Option& opt) const override
     {
-        if (!pipes_)
+        if (!pipe_p1_ || !pipe_p4_)
             return -1;
         const ncnn::VkMat& x = bottom_blobs[0];
         ncnn::VkMat sel = bottom_blobs[1];
@@ -331,7 +299,7 @@ public:
         disp.w = D;
         disp.h = H;
         disp.c = 1;
-        cmd.record_pipeline(elempack == 4 ? pipes_->affine_p4.get() : pipes_->affine_p1.get(), bindings, c, disp);
+        cmd.record_pipeline(elempack == 4 ? pipe_p4_ : pipe_p1_, bindings, c, disp);
         return 0;
     }
 #endif
@@ -339,7 +307,8 @@ public:
 private:
     int slot_ = 0;
 #if NCNN_VULKAN
-    const AdaLNPipelines* pipes_ = nullptr;
+    const ncnn::Pipeline* pipe_p1_ = nullptr;
+    const ncnn::Pipeline* pipe_p4_ = nullptr;
 #endif
 };
 
@@ -398,14 +367,15 @@ public:
 #if NCNN_VULKAN
     int create_pipeline(const ncnn::Option& opt) override
     {
-        pipes_ = get_adaln_pipelines(vkdev, opt);
-        return pipes_ ? 0 : -1;
+        pipe_p1_ = get_adaln_pipeline(vkdev, opt, k_adaln_gate_shader, false, "adaln_gate_p1");
+        pipe_p4_ = get_adaln_pipeline(vkdev, opt, k_adaln_gate_shader, true, "adaln_gate_p4");
+        return (pipe_p1_ && pipe_p4_) ? 0 : -1;
     }
 
     int forward(const std::vector<ncnn::VkMat>& bottom_blobs, std::vector<ncnn::VkMat>& top_blobs,
         ncnn::VkCompute& cmd, const ncnn::Option& opt) const override
     {
-        if (!pipes_)
+        if (!pipe_p1_ || !pipe_p4_)
             return -1;
         ncnn::VkMat res = bottom_blobs[0];
         ncnn::VkMat x = bottom_blobs[1];
@@ -450,7 +420,7 @@ public:
         disp.w = D;
         disp.h = H;
         disp.c = 1;
-        cmd.record_pipeline(elempack == 4 ? pipes_->gate_p4.get() : pipes_->gate_p1.get(), bindings, c, disp);
+        cmd.record_pipeline(elempack == 4 ? pipe_p4_ : pipe_p1_, bindings, c, disp);
         return 0;
     }
 #endif
@@ -458,7 +428,8 @@ public:
 private:
     int slot_ = 2;
 #if NCNN_VULKAN
-    const AdaLNPipelines* pipes_ = nullptr;
+    const ncnn::Pipeline* pipe_p1_ = nullptr;
+    const ncnn::Pipeline* pipe_p4_ = nullptr;
 #endif
 };
 
@@ -470,11 +441,5 @@ bool register_h3_adaln(ncnn::Net& net)
 {
     return net.register_custom_layer("H3AdaLNAffine", create_adaln_affine, nullptr, nullptr) == 0
         && net.register_custom_layer("H3AdaLNGate", create_adaln_gate, nullptr, nullptr) == 0;
-}
-
-void clear_h3_adaln_pipeline_cache()
-{
-    std::lock_guard<std::mutex> lock(g_adaln_mutex);
-    g_adaln_cache.clear();
 }
 } // namespace h3

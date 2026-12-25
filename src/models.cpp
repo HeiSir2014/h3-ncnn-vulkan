@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "models.h"
 #include "runtime.h"
+#include "vk_runtime.h"
 #include "lora.h"
 #include "reference_kv.h"
 #include "attention_tiles.h"
 #include "headgroup_attention.h"
-#include "h3_adaln.h"
 #include "transformer_graph.h"
 #include "transformer_tiles.h"
 #include "vae_fused.h"
@@ -125,7 +125,7 @@ H3ModelSet::H3ModelSet(std::string& error, const std::string& directory, int gpu
     if (kv_cache_limit)
         cache_ = std::make_unique<ReferenceKVCache>(rough_mode, kv_cache_limit);
     attention_ = std::make_unique<AttentionKernels>();
-    attention_->cache = cache_.get();
+    attention_->runtime.cache = cache_.get();
     create_attention_kernels(*attention_, device());
 }
 
@@ -231,21 +231,24 @@ struct H3ModelSet::MappedWeights
 H3ModelSet::~H3ModelSet()
 {
     release();
-    qwenimage::clear_quant_gemm_pipeline_cache();
-    clear_headgroup_pipeline_cache();
-    clear_h3_adaln_pipeline_cache();
-    vae_fused_detail::clear_vae_fused_pipeline_cache();
+    if (gpu_ >= 0)
+        vk_clear_device_pipelines(device());
     attention_.reset();
     cache_.reset();
     if (gpu_ >= 0)
         ncnn::destroy_gpu_instance();
 }
 
+AttentionRuntimeConfig* H3ModelSet::attention_runtime() const
+{
+    return attention_ ? &attention_->runtime : nullptr;
+}
+
 void H3ModelSet::set_memory_plan(MemoryPlan plan)
 {
-    attention_->unpack_heads = plan.attention_unpack_heads;
-    attention_->scaled_heads = plan.attention_scaled_heads;
-    attention_->use_scaled_fp16 = plan.scaled_fp16;
+    attention_->runtime.unpack_heads = plan.attention_unpack_heads;
+    attention_->runtime.scaled_heads = plan.attention_scaled_heads;
+    attention_->runtime.use_scaled_fp16 = plan.scaled_fp16;
     memory_plan_ = std::move(plan);
 }
 
@@ -319,6 +322,7 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
             : plan.vram_workspace - after_upload.vram_available;
         const uint64_t forward = plan.vram_weights + plan.vram_workspace;
         const uint64_t vram = forward - std::min(forward, deficit);
+        unregister_headgroup_attention(net.get());
         net.reset();
         mapped_weights_.reset();
         error.clear();
@@ -399,14 +403,14 @@ std::unique_ptr<ncnn::Net> H3ModelSet::load(std::string& error, Component compon
         if (transformer)
         {
             auto* attention = memory_plan_.native_attention ? nullptr : attention_.get();
-            if (attention && !attention->pipeline(false, attention->unpack_heads))
+            if (attention && !attention->pipeline(false, attention->runtime.unpack_heads))
                 attention = nullptr;
             if (!register_transformer_tiles(*net, attention))
             {
                 error = "cannot register transformer tiles";
                 return nullptr;
             }
-            const bool segmented = attention && attention->supports_segmented(attention->unpack_heads, memory_plan_.scaled_fp16);
+            const bool segmented = attention && attention->supports_segmented(attention->runtime.unpack_heads, memory_plan_.scaled_fp16);
             const bool headgroup_qkv = !rough && !lora_ && attention && device_supports_headgroup_qkv(device());
             prepare_transformer_graph(error, graph, rough, plan.ffn_rows, plan.ffn_keep_weights, segmented,
                 attention && attention->pack_keys_values(), memory_plan_.scaled_fp16, headgroup_qkv);
@@ -535,6 +539,7 @@ void H3ModelSet::release()
     if (!net_)
         return;
 
+    unregister_headgroup_attention(net_.get());
     net_.reset();
     mapped_weights_.reset();
     released_ = true;

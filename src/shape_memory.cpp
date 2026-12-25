@@ -3,6 +3,7 @@
 #include "attention_tiles.h"
 #include "headgroup_attention.h"
 #include "h3_config.h"
+#include "h3_quant_ffn.h"
 #include "h3ffn.h"
 #include "transformer_tiles.h"
 #include "filesystem_utils.h"
@@ -924,7 +925,7 @@ private:
         }
         if (node.type == "ResourceImageRows")
             return { first };
-        if (node.type == "H3AdaLNAffine" || node.type == "H3AdaLNGate")
+        if (node.type == "H3AdaLNAffine" || node.type == "H3AdaLNGate" || node.type == "H3QuantFFN")
             return { first };
         if (node.type == "H3HeadGroupAttention")
         {
@@ -1551,6 +1552,7 @@ private:
             {
                 auto desired = node.type == "Gemm" || node.type == "H3AttentionTiles" || node.type == "H3FFN"
                     || node.type == "H3AttentionLayout" || node.type == "H3HeadGroupAttention"
+                    || node.type == "H3QuantFFN"
                     ? input_shapes[i] : input_shapes[i].packed(node.type != "SDPA");
                 if (layout_.bf16 && (node.integer(error, 31) & 4) && node.type != "Packing")
                     desired.scalar_bytes = 4;
@@ -1606,6 +1608,43 @@ private:
                 add_scratch(shape({ K, T }, 1, false), " act_i8");
                 add_scratch(shape({ T }, 4, false), " act_scale");
             }
+            for (const auto& s : scratch)
+                release(error, s);
+            if (!error.empty())
+                return;
+        }
+        else if (layout_.gpu && !request_.external_operators && node.type == "H3QuantFFN")
+        {
+            const auto& x = checked_at(error, input_shapes, 0);
+            if (!error.empty())
+                return;
+            const uint64_t T = checked_at(error, x.dimensions, 1);
+            const uint64_t K = checked_at(error, x.dimensions, 0);
+            const uint64_t ffn_w = static_cast<uint64_t>(node.integer(error, 2, kDiTFfnWidth));
+            if (!error.empty())
+                return;
+            const uint64_t tile = static_cast<uint64_t>(std::min<int>(choose_quant_ffn_tile_rows(static_cast<int>(T)), static_cast<int>(T)));
+            const uint32_t scalar = layout_.bf16 ? 2 : 4;
+            auto out_shape = shape({ K, T }, scalar, false);
+            out_shape.packing = x.packing;
+            result.push_back(allocate(error, out_shape, node.name));
+            if (!error.empty())
+                return;
+
+            std::vector<Value> scratch;
+            auto add_scratch = [&](MemoryShape s, const char* label)
+            {
+                if (!error.empty())
+                    return;
+                scratch.push_back(allocate(error, std::move(s), node.name + label));
+            };
+            add_scratch(shape({ K, T }, 1, false), " x_i8");
+            add_scratch(shape({ T }, 4, false), " x_scale");
+            auto fc1_out = shape({ 2 * ffn_w, tile }, scalar, false);
+            fc1_out.packing = x.packing;
+            add_scratch(fc1_out, " fc1_out");
+            add_scratch(shape({ ffn_w, tile }, 1, false), " mid_i8");
+            add_scratch(shape({ tile }, 4, false), " mid_scale");
             for (const auto& s : scratch)
                 release(error, s);
             if (!error.empty())

@@ -12,5 +12,4 @@ namespace h3
 // directly from the tiny [32256, K] adaln_raw table instead of materializing
 // [32256, T] adaln_expanded + 6x[5376, T] slices (~2.3 GiB at 124 frames).
 bool register_h3_adaln(ncnn::Net& net);
-void clear_h3_adaln_pipeline_cache();
 } // namespace h3

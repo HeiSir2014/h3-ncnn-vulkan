@@ -10,7 +10,8 @@ namespace h3
 {
 using WriteFrame = std::function<bool(std::string&, const ncnn::Mat&)>;
 
-bool decode_video(std::string& error, H3ModelSet& models, ncnn::Mat& video, const WriteFrame& write_frame);
+bool decode_video(std::string& error, H3ModelSet& models, ncnn::Mat& video, const WriteFrame& write_frame,
+    const std::function<void()>& on_loaded = {});
 
 // Per-GOP progressive streaming Video VAE decoder (stateless across chunks except `previous` blend clip).
 class StreamingVideoVae
