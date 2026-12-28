@@ -524,12 +524,22 @@ public:
         const ncnn::Pipeline* swiglu_q_pipe = (elempack == 4) ? pipe_swiglu_q_p4_ : pipe_swiglu_q_p1_;
         const bool fc2_smooth = fc2_->has_smooth();
 
+        // Retain paged fc1/fc2 weights once across row tiles to avoid redundant PCIe uploads.
+        qwenimage::QuantGemm::RetainedWeights rw_fc1, rw_fc2;
+        const bool retain_ffn = (tile_rows < T);
+        if (retain_ffn)
+        {
+            fc1_->retain_weights(rw_fc1, cmd, opt);
+            fc2_->retain_weights(rw_fc2, cmd, opt);
+        }
+
         for (int row0 = 0; row0 < T; row0 += tile_rows)
         {
             const int count = std::min(tile_rows, T - row0);
 
             // 2a. fc1 on rows [row0, row0+count) -> fc1_out [2*FFN, count]
-            if (fc1_->forward_row_slice_quantized(x_i8, x_scale, fc1_out, count, elempack, row0, 0, cmd, opt) != 0)
+            if (fc1_->forward_row_slice_quantized(x_i8, x_scale, fc1_out, count, elempack, row0, 0, cmd, opt,
+                    retain_ffn ? &rw_fc1 : nullptr) != 0)
                 return -1;
 
             // 2b. Fused Slice + Swish + Mul + SmoothQuant + INT8 Quantize -> mid_i8, mid_scale
@@ -539,7 +549,7 @@ public:
                 b[1] = mid_i8;
                 b[2] = mid_scale;
                 if (fc2_smooth)
-                    b[3] = fc2_->smooth_inv_s_vk();
+                    b[3] = (retain_ffn && !rw_fc2.smooth_inv_s.empty()) ? rw_fc2.smooth_inv_s : fc2_->smooth_inv_s_vk();
                 std::vector<ncnn::vk_constant_type> c(2);
                 c[0].i = count;
                 c[1].i = ffn_width_;
@@ -551,7 +561,8 @@ public:
             }
 
             // 2c. fc2 directly into top_blob at row offset row0 (ZERO clone!)
-            if (fc2_->forward_row_slice_quantized(mid_i8, mid_scale, top_blob, count, elempack, 0, row0, cmd, opt) != 0)
+            if (fc2_->forward_row_slice_quantized(mid_i8, mid_scale, top_blob, count, elempack, 0, row0, cmd, opt,
+                    retain_ffn ? &rw_fc2 : nullptr) != 0)
                 return -1;
         }
         return 0;

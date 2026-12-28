@@ -3518,8 +3518,38 @@ int QuantGemm::quantize_activation(const ncnn::VkMat& bottom_blob, ncnn::VkMat& 
     return 0;
 }
 
+int QuantGemm::retain_weights(RetainedWeights& out, ncnn::VkCompute& cmd, const ncnn::Option& opt) const
+{
+    auto ws = opt;
+    ws.blob_vkallocator = opt.workspace_vkallocator;
+    auto clone_if_paged = [&](const ncnn::VkMat& src, ncnn::VkMat& dst)
+    {
+        if (src.empty())
+        {
+            dst.release();
+            return;
+        }
+        if (src.data && src.data->storage_type != 0)
+        {
+            cmd.record_clone(src, dst, ws);
+            if (dst.empty())
+                dst = src;
+        }
+        else
+        {
+            dst = src;
+        }
+    };
+    clone_if_paged(qdata_vk_, out.qdata);
+    clone_if_paged(scales_vk_, out.scales);
+    clone_if_paged(sub_scales_vk_, out.sub_scales);
+    clone_if_paged(smooth_inv_s_vk_, out.smooth_inv_s);
+    return 0;
+}
+
 int QuantGemm::forward_slice_quantized(const ncnn::VkMat& act_i8, const ncnn::VkMat& act_scale, ncnn::VkMat& top_blob,
-    int M, int elempack, int n_offset, int n_count, ncnn::VkCompute& cmd, const ncnn::Option& opt) const
+    int M, int elempack, int n_offset, int n_count, ncnn::VkCompute& cmd, const ncnn::Option& opt,
+    const RetainedWeights* rw) const
 {
     if ((!use_w8a8_int8_ && !use_w4a8_int8_) || n_offset < 0 || n_count <= 0 || n_offset + n_count > N_)
         return -1;
@@ -3540,10 +3570,10 @@ int QuantGemm::forward_slice_quantized(const ncnn::VkMat& act_i8, const ncnn::Vk
     bindings[0] = act_i8;
     bindings[1] = act_scale;
     bindings[2] = top_blob;
-    bindings[3] = qdata_vk_;
-    bindings[4] = scales_vk_;
+    bindings[3] = (rw && !rw->qdata.empty()) ? rw->qdata : qdata_vk_;
+    bindings[4] = (rw && !rw->scales.empty()) ? rw->scales : scales_vk_;
     if (use_w4a8_int8_)
-        bindings[5] = sub_scales_vk_;
+        bindings[5] = (rw && !rw->sub_scales.empty()) ? rw->sub_scales : sub_scales_vk_;
 
     std::vector<ncnn::vk_constant_type> constants(6);
     constants[0].i = M;
@@ -3564,7 +3594,8 @@ int QuantGemm::forward_slice_quantized(const ncnn::VkMat& act_i8, const ncnn::Vk
 }
 
 int QuantGemm::forward_row_slice_quantized(const ncnn::VkMat& act_i8, const ncnn::VkMat& act_scale, ncnn::VkMat& top_blob,
-    int count, int elempack, int a_m_offset, int out_m_offset, ncnn::VkCompute& cmd, const ncnn::Option& opt) const
+    int count, int elempack, int a_m_offset, int out_m_offset, ncnn::VkCompute& cmd, const ncnn::Option& opt,
+    const RetainedWeights* rw) const
 {
     if ((!use_w8a8_int8_ && !use_w4a8_int8_) || count <= 0 || a_m_offset < 0 || out_m_offset < 0)
         return -1;
@@ -3595,10 +3626,10 @@ int QuantGemm::forward_row_slice_quantized(const ncnn::VkMat& act_i8, const ncnn
     bindings[0] = act_i8;
     bindings[1] = act_scale;
     bindings[2] = top_blob;
-    bindings[3] = qdata_vk_;
-    bindings[4] = scales_vk_;
+    bindings[3] = (rw && !rw->qdata.empty()) ? rw->qdata : qdata_vk_;
+    bindings[4] = (rw && !rw->scales.empty()) ? rw->scales : scales_vk_;
     if (use_w4a8_int8_)
-        bindings[5] = sub_scales_vk_;
+        bindings[5] = (rw && !rw->sub_scales.empty()) ? rw->sub_scales : sub_scales_vk_;
 
     std::vector<ncnn::vk_constant_type> constants(6);
     constants[0].i = count;

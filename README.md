@@ -1,5 +1,7 @@
 # MiniMax-H3 ncnn Vulkan
 
+> **Part of [ncnn-image-studio](https://github.com/HeiSir2014/ncnn-image-studio)** — Zero-Python local AI Image, Video & Speech Studio powered by `ncnn-vulkan` + Rust + Bun.
+
 :exclamation: :exclamation: :exclamation: More features and optimizations in progress
 
 ![CI](https://github.com/nihui/h3-ncnn-vulkan/workflows/CI/badge.svg)

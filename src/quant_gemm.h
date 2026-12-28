@@ -67,12 +67,23 @@ public:
     int input_width() const { return K_; }
     bool is_unit_smooth() const { return unit_smooth_; }
     bool shares_smooth_with(const QuantGemm& other) const;
+    struct RetainedWeights
+    {
+        ncnn::VkMat qdata;
+        ncnn::VkMat scales;
+        ncnn::VkMat sub_scales;
+        ncnn::VkMat smooth_inv_s;
+    };
+
+    int retain_weights(RetainedWeights& out, ncnn::VkCompute& cmd, const ncnn::Option& opt) const;
     int quantize_activation(const ncnn::VkMat& bottom_blob, ncnn::VkMat& act_i8, ncnn::VkMat& act_scale,
         ncnn::VkCompute& cmd, const ncnn::Option& opt) const;
     int forward_slice_quantized(const ncnn::VkMat& act_i8, const ncnn::VkMat& act_scale, ncnn::VkMat& top_blob,
-        int M, int elempack, int n_offset, int n_count, ncnn::VkCompute& cmd, const ncnn::Option& opt) const;
+        int M, int elempack, int n_offset, int n_count, ncnn::VkCompute& cmd, const ncnn::Option& opt,
+        const RetainedWeights* rw = nullptr) const;
     int forward_row_slice_quantized(const ncnn::VkMat& act_i8, const ncnn::VkMat& act_scale, ncnn::VkMat& top_blob,
-        int count, int elempack, int a_m_offset, int out_m_offset, ncnn::VkCompute& cmd, const ncnn::Option& opt) const;
+        int count, int elempack, int a_m_offset, int out_m_offset, ncnn::VkCompute& cmd, const ncnn::Option& opt,
+        const RetainedWeights* rw = nullptr) const;
 #endif
 
 private:

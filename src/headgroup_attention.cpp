@@ -600,6 +600,16 @@ public:
         const ncnn::Pipeline* v_pipe = (elempack == 4) ? pipe_v_p4_ : pipe_v_p1_;
         const ncnn::Pipeline* out_pipe = (elempack == 4) ? pipe_out_p4_ : pipe_out_p1_;
 
+        // Retain paged Q/K/V weights once across head groups to avoid redundant PCIe uploads.
+        qwenimage::QuantGemm::RetainedWeights rw_q, rw_k, rw_v;
+        const bool retain_qkv = (G < total_heads_);
+        if (retain_qkv)
+        {
+            q_gemm_->retain_weights(rw_q, cmd, opt);
+            k_gemm_->retain_weights(rw_k, cmd, opt);
+            v_gemm_->retain_weights(rw_v, cmd, opt);
+        }
+
         for (int h0 = 0; h0 < total_heads_; h0 += G)
         {
             const int n_off = h0 * kDiTHeadWidth;
@@ -607,7 +617,8 @@ public:
             // 1. Q slice -> fused RMSNorm + RoPE (+ INT8 Quantize when SageAttention active)
             if (!cache_all_act && q_gemm_->quantize_activation(x, act_q, scale_q, cmd, opt) != 0)
                 return -1;
-            if (q_gemm_->forward_slice_quantized(act_q, scale_q, raw_g, T, elempack, n_off, g_cols, cmd, opt) != 0)
+            if (q_gemm_->forward_slice_quantized(act_q, scale_q, raw_g, T, elempack, n_off, g_cols, cmd, opt,
+                    retain_qkv ? &rw_q : nullptr) != 0)
                 return -1;
             if (use_sage_prequant)
             {
@@ -630,7 +641,7 @@ public:
             if (!cache_all_act && k_gemm_->quantize_activation(x, act_q, scale_q, cmd, opt) != 0)
                 return -1;
             if (k_gemm_->forward_slice_quantized(cache_all_act ? act_k : act_q, cache_all_act ? scale_k : scale_q,
-                    raw_g, T, elempack, n_off, g_cols, cmd, opt) != 0)
+                    raw_g, T, elempack, n_off, g_cols, cmd, opt, retain_qkv ? &rw_k : nullptr) != 0)
                 return -1;
             {
                 std::vector<ncnn::VkMat> b = { raw_g, gamma_k_vk_, cos_blob, sin_blob, k_g };
@@ -644,7 +655,7 @@ public:
             if (!cache_all_act && v_gemm_->quantize_activation(x, act_q, scale_q, cmd, opt) != 0)
                 return -1;
             if (v_gemm_->forward_slice_quantized(cache_all_act ? act_v : act_q, cache_all_act ? scale_v : scale_q,
-                    raw_g, T, elempack, n_off, g_cols, cmd, opt) != 0)
+                    raw_g, T, elempack, n_off, g_cols, cmd, opt, retain_qkv ? &rw_v : nullptr) != 0)
                 return -1;
             if (use_sage_prequant)
             {

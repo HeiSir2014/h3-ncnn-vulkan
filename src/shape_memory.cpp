@@ -1608,6 +1608,30 @@ private:
                 add_scratch(shape({ K, T }, 1, false), " act_i8");
                 add_scratch(shape({ T }, 4, false), " act_scale");
             }
+            if (placements_ && G < heads)
+            {
+                for (int p_id = 0; p_id < 3; p_id++)
+                {
+                    const int64_t gidx = node.integer(error, p_id, -1);
+                    if (!error.empty() || gidx < 0 || static_cast<size_t>(gidx) >= graph_.nodes.size())
+                        continue;
+                    const auto& qnode = graph_.nodes[static_cast<size_t>(gidx)];
+                    const auto pit = placements_->find(qnode.name);
+                    if (pit == placements_->end())
+                        continue;
+                    bool any_paged = false;
+                    for (uint8_t pl : pit->second)
+                        if (pl != 0) { any_paged = true; break; }
+                    if (any_paged && qnode.type == "QuantGemm")
+                    {
+                        const uint64_t qt = static_cast<uint64_t>(qnode.integer(error, 0, 0));
+                        const uint64_t qn = static_cast<uint64_t>(qnode.integer(error, 1, 0));
+                        const uint64_t qk = static_cast<uint64_t>(qnode.integer(error, 2, 0));
+                        const uint64_t qb = (qt == 3 || qt == 5) ? (qn * (qk / 2)) : (qn * qk);
+                        add_scratch(shape({ qb }, 1, false), " retained qkv weight");
+                    }
+                }
+            }
             for (const auto& s : scratch)
                 release(error, s);
             if (!error.empty())
@@ -1645,6 +1669,30 @@ private:
             add_scratch(fc1_out, " fc1_out");
             add_scratch(shape({ ffn_w, tile }, 1, false), " mid_i8");
             add_scratch(shape({ tile }, 4, false), " mid_scale");
+            if (placements_ && tile < T)
+            {
+                for (int p_id = 0; p_id < 2; p_id++)
+                {
+                    const int64_t gidx = node.integer(error, p_id, -1);
+                    if (!error.empty() || gidx < 0 || static_cast<size_t>(gidx) >= graph_.nodes.size())
+                        continue;
+                    const auto& qnode = graph_.nodes[static_cast<size_t>(gidx)];
+                    const auto pit = placements_->find(qnode.name);
+                    if (pit == placements_->end())
+                        continue;
+                    bool any_paged = false;
+                    for (uint8_t pl : pit->second)
+                        if (pl != 0) { any_paged = true; break; }
+                    if (any_paged && qnode.type == "QuantGemm")
+                    {
+                        const uint64_t qt = static_cast<uint64_t>(qnode.integer(error, 0, 0));
+                        const uint64_t qn = static_cast<uint64_t>(qnode.integer(error, 1, 0));
+                        const uint64_t qk = static_cast<uint64_t>(qnode.integer(error, 2, 0));
+                        const uint64_t qb = (qt == 3 || qt == 5) ? (qn * (qk / 2)) : (qn * qk);
+                        add_scratch(shape({ qb }, 1, false), " retained ffn weight");
+                    }
+                }
+            }
             for (const auto& s : scratch)
                 release(error, s);
             if (!error.empty())
